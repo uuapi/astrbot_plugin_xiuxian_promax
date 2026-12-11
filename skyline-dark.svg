@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="203" height="182" viewBox="0 0 203 182" role="img" aria-labelledby="t d">
+<title id="t">23 commits · 3D</title>
+<desc id="d">Isometric 3D chart of commits per day from 2026-10-18 to 2026-12-11.</desc>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif}.b{transform-box:fill-box;transform-origin:50% 100%;animation:grow .7s cubic-bezier(.2,.9,.3,1.15) both}@keyframes grow{from{transform:scaleY(0);opacity:.2}to{transform:scaleY(1);opacity:1}}@media (prefers-reduced-motion:reduce){*{animation:none!important}}</style>
+<text x="12" y="22" font-size="15" font-weight="600" fill="#e6edf3">23 commits · 3D</text>
+<text x="12" y="40" font-size="11" fill="#9198a1">2026-10-18 → 2026-12-11</text>
+<polygon points="69.6,79 75.65,82.53 69.6,86.06 63.55,82.53" fill="#21262d"/>
+<polygon points="62.4,83.2 68.45,86.73 62.4,90.26 56.35,86.73" fill="#21262d"/>
+<polygon points="76.8,83.2 82.85,86.73 76.8,90.26 70.75,86.73" fill="#21262d"/>
+<polygon points="55.2,87.4 61.25,90.93 55.2,94.46 49.15,90.93" fill="#21262d"/>
+<polygon points="69.6,87.4 75.65,90.93 69.6,94.46 63.55,90.93" fill="#21262d"/>
+<polygon points="84,87.4 90.05,90.93 84,94.46 77.95,90.93" fill="#21262d"/>
+<polygon points="48,91.6 54.05,95.13 48,98.66 41.95,95.13" fill="#21262d"/>
+<polygon points="62.4,91.6 68.45,95.13 62.4,98.66 56.35,95.13" fill="#21262d"/>
+<polygon points="76.8,91.6 82.85,95.13 76.8,98.66 70.75,95.13" fill="#21262d"/>
+<g class="b" style="animation-delay:96ms"><title>2 on 2026-11-08</title><polygon points="85.15,78.14 91.2,81.67 91.2,98.66 85.15,95.13" fill="#0b3520"/><polygon points="91.2,81.67 97.25,78.14 97.25,95.13 91.2,98.66" fill="#082919"/><polygon points="91.2,74.61 97.25,78.14 91.2,81.67 85.15,78.14" fill="#0e4429"/></g>
+<polygon points="40.8,95.8 46.85,99.33 40.8,102.86 34.75,99.33" fill="#21262d"/>
+<polygon points="55.2,95.8 61.25,99.33 55.2,102.86 49.15,99.33" fill="#21262d"/>
+<polygon points="69.6,95.8 75.65,99.33 69.6,102.86 63.55,99.33" fill="#21262d"/>
+<polygon points="84,95.8 90.05,99.33 84,102.86 77.95,99.33" fill="#21262d"/>
+<polygon points="98.4,95.8 104.45,99.33 98.4,102.86 92.35,99.33" fill="#21262d"/>
+<polygon points="33.6,100 39.65,103.53 33.6,107.06 27.55,103.53" fill="#21262d"/>
+<polygon points="48,100 54.05,103.53 48,107.06 41.95,103.53" fill="#21262d"/>
+<polygon points="62.4,100 68.45,103.53 62.4,107.06 56.35,103.53" fill="#21262d"/>
+<polygon points="76.8,100 82.85,103.53 76.8,107.06 70.75,103.53" fill="#21262d"/>
+<polygon points="91.2,100 97.25,103.53 91.2,107.06 85.15,103.53" fill="#21262d"/>
+<g class="b" style="animation-delay:160ms"><title>5 on 2026-11-22</title><polygon points="99.55,76.29 105.6,79.82 105.6,107.06 99.55,103.53" fill="#1e8133"/><polygon points="105.6,79.82 111.65,76.29 111.65,103.53 105.6,107.06" fill="#176427"/><polygon points="105.6,72.76 111.65,76.29 105.6,79.82 99.55,76.29" fill="#26a641"/></g>
+<polygon points="26.4,104.2 32.45,107.73 26.4,111.26 20.35,107.73" fill="#21262d"/>
+<polygon points="40.8,104.2 46.85,107.73 40.8,111.26 34.75,107.73" fill="#21262d"/>
+<polygon points="55.2,104.2 61.25,107.73 55.2,111.26 49.15,107.73" fill="#21262d"/>
+<polygon points="69.6,104.2 75.65,107.73 69.6,111.26 63.55,107.73" fill="#21262d"/>
+<g class="b" style="animation-delay:128ms"><title>13 on 2026-11-17</title><polygon points="77.95,61.73 84,65.26 84,111.26 77.95,107.73" fill="#2ca541"/><polygon points="84,65.26 90.05,61.73 90.05,107.73 84,111.26" fill="#227f32"/><polygon points="84,58.2 90.05,61.73 84,65.26 77.95,61.73" fill="#39d353"/></g>
+<g class="b" style="animation-delay:160ms"><title>3 on 2026-11-23</title><polygon points="92.35,86.89 98.4,90.42 98.4,111.26 92.35,107.73" fill="#005527"/><polygon points="98.4,90.42 104.45,86.89 104.45,107.73 98.4,111.26" fill="#00411e"/><polygon points="98.4,83.36 104.45,86.89 98.4,90.42 92.35,86.89" fill="#006d32"/></g>
+<polygon points="112.8,104.2 118.85,107.73 112.8,111.26 106.75,107.73" fill="#21262d"/>
+<polygon points="33.6,108.4 39.65,111.93 33.6,115.46 27.55,111.93" fill="#21262d"/>
+<polygon points="48,108.4 54.05,111.93 48,115.46 41.95,111.93" fill="#21262d"/>
+<polygon points="62.4,108.4 68.45,111.93 62.4,115.46 56.35,111.93" fill="#21262d"/>
+<polygon points="76.8,108.4 82.85,111.93 76.8,115.46 70.75,111.93" fill="#21262d"/>
+<polygon points="91.2,108.4 97.25,111.93 91.2,115.46 85.15,111.93" fill="#21262d"/>
+<polygon points="105.6,108.4 111.65,111.93 105.6,115.46 99.55,111.93" fill="#21262d"/>
+<polygon points="120,108.4 126.05,111.93 120,115.46 113.95,111.93" fill="#21262d"/>
+<polygon points="40.8,112.6 46.85,116.13 40.8,119.66 34.75,116.13" fill="#21262d"/>
+<polygon points="55.2,112.6 61.25,116.13 55.2,119.66 49.15,116.13" fill="#21262d"/>
+<polygon points="69.6,112.6 75.65,116.13 69.6,119.66 63.55,116.13" fill="#21262d"/>
+<polygon points="84,112.6 90.05,116.13 84,119.66 77.95,116.13" fill="#21262d"/>
+<polygon points="98.4,112.6 104.45,116.13 98.4,119.66 92.35,116.13" fill="#21262d"/>
+<polygon points="112.8,112.6 118.85,116.13 112.8,119.66 106.75,116.13" fill="#21262d"/>
+<polygon points="48,116.8 54.05,120.33 48,123.86 41.95,120.33" fill="#21262d"/>
+<polygon points="62.4,116.8 68.45,120.33 62.4,123.86 56.35,120.33" fill="#21262d"/>
+<polygon points="76.8,116.8 82.85,120.33 76.8,123.86 70.75,120.33" fill="#21262d"/>
+<polygon points="91.2,116.8 97.25,120.33 91.2,123.86 85.15,120.33" fill="#21262d"/>
+<polygon points="105.6,116.8 111.65,120.33 105.6,123.86 99.55,120.33" fill="#21262d"/>
+<polygon points="55.2,121 61.25,124.53 55.2,128.06 49.15,124.53" fill="#21262d"/>
+<polygon points="69.6,121 75.65,124.53 69.6,128.06 63.55,124.53" fill="#21262d"/>
+<polygon points="84,121 90.05,124.53 84,128.06 77.95,124.53" fill="#21262d"/>
+<polygon points="98.4,121 104.45,124.53 98.4,128.06 92.35,124.53" fill="#21262d"/>
+<polygon points="62.4,125.2 68.45,128.73 62.4,132.26 56.35,128.73" fill="#21262d"/>
+<polygon points="76.8,125.2 82.85,128.73 76.8,132.26 70.75,128.73" fill="#21262d"/>
+<polygon points="91.2,125.2 97.25,128.73 91.2,132.26 85.15,128.73" fill="#21262d"/>
+<polygon points="69.6,129.4 75.65,132.93 69.6,136.46 63.55,132.93" fill="#21262d"/>
+<polygon points="84,129.4 90.05,132.93 84,136.46 77.95,132.93" fill="#21262d"/>
+<text x="12" y="154" font-size="11" fill="#9198a1">Busiest day 2026-11-17 (13)</text>
+<text x="12" y="170" font-size="11" fill="#9198a1">Active on 4 of 55 days</text>
+</svg>
