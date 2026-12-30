@@ -424,6 +424,9 @@ class XiuXianPlugin(Star):
         self.samsara_mgr = SamsaraManager(self.db)
         self.garden_mgr = GroupGardenManager(self.db)
         self.couple_quest_mgr = CoupleQuestManager(self.db)
+        # v3.57.0 结义系统：2~5 人义结金兰，每日同心积累义气值
+        from .managers.brotherhood_manager import BrotherhoodManager
+        self.brotherhood_mgr = BrotherhoodManager(self.db)
         self.stronghold_mgr = StrongholdManager(self.db)
         self.rift_enhance_mgr = RiftEnhanceManager(self.db)
         self.pblty_mgr = PlayerBountyManager(self.db)
@@ -3736,6 +3739,79 @@ class XiuXianPlugin(Star):
             yield event.plain_result("❌ 道友尚未踏入仙途。")
             return
         msg = await self.couple_quest_mgr.handle_quest(player, event)
+        yield event.plain_result(msg)
+
+    # ===== v3.57.0 结义系统 =====
+    @filter.command("结义创建", "创建结义：/结义创建 <名称>（消耗2000灵石，2~5人）")
+    @require_whitelist
+    async def handle_bh_create(self, event: AstrMessageEvent, arg: str = ""):
+        player = await self.db.get_player_by_id(event.get_sender_id())
+        if not player:
+            yield event.plain_result("❌ 道友尚未踏入仙途。")
+            return
+        ok, msg = await self.brotherhood_mgr.create_brotherhood(player, arg or "")
+        yield event.plain_result(msg)
+
+    @filter.command("结义加入", "加入结义：/结义加入 <名称>（上限5人）")
+    @require_whitelist
+    async def handle_bh_join(self, event: AstrMessageEvent, arg: str = ""):
+        player = await self.db.get_player_by_id(event.get_sender_id())
+        if not player:
+            yield event.plain_result("❌ 道友尚未踏入仙途。")
+            return
+        ok, msg = await self.brotherhood_mgr.join_brotherhood(player, arg or "")
+        yield event.plain_result(msg)
+
+    @filter.command("结义同心", "结义每日同心：积累义气值并领取个人奖励（每日1次）")
+    @require_whitelist
+    async def handle_bh_contribute(self, event: AstrMessageEvent):
+        player = await self.db.get_player_by_id(event.get_sender_id())
+        if not player:
+            yield event.plain_result("❌ 道友尚未踏入仙途。")
+            return
+        ok, msg = await self.brotherhood_mgr.contribute(player)
+        yield event.plain_result(msg)
+
+    @filter.command("结义信息", "查看结义等级、义气进度、成员与今日同心情况")
+    @require_whitelist
+    async def handle_bh_info(self, event: AstrMessageEvent):
+        player = await self.db.get_player_by_id(event.get_sender_id())
+        if not player:
+            yield event.plain_result("❌ 道友尚未踏入仙途。")
+            return
+        msg = await self.brotherhood_mgr.get_info_text(player)
+        yield event.plain_result(msg)
+
+    @filter.command("结义列表", "查看全部结义（按义气值排序）")
+    @require_whitelist
+    async def handle_bh_list(self, event: AstrMessageEvent):
+        msg = await self.brotherhood_mgr.get_list_text()
+        yield event.plain_result(msg)
+
+    @filter.command("结义榜", "查看全服结义义气排行")
+    @require_whitelist
+    async def handle_bh_rank(self, event: AstrMessageEvent):
+        msg = await self.brotherhood_mgr.get_ranking_text()
+        yield event.plain_result(msg)
+
+    @filter.command("结义退出", "退出当前结义（大哥退出自动传位）")
+    @require_whitelist
+    async def handle_bh_leave(self, event: AstrMessageEvent):
+        player = await self.db.get_player_by_id(event.get_sender_id())
+        if not player:
+            yield event.plain_result("❌ 道友尚未踏入仙途。")
+            return
+        ok, msg = await self.brotherhood_mgr.leave_brotherhood(player)
+        yield event.plain_result(msg)
+
+    @filter.command("结义解散", "解散结义（仅大哥，需 /结义解散 确认）")
+    @require_whitelist
+    async def handle_bh_disband(self, event: AstrMessageEvent, arg: str = ""):
+        player = await self.db.get_player_by_id(event.get_sender_id())
+        if not player:
+            yield event.plain_result("❌ 道友尚未踏入仙途。")
+            return
+        ok, msg = await self.brotherhood_mgr.disband_brotherhood(player, "确认" in (arg or ""))
         yield event.plain_result(msg)
 
     @filter.command("灵脉战", "查看仙盟灵脉据点战况")

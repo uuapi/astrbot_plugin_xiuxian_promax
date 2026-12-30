@@ -7,6 +7,7 @@
   win_pvp / spar_count / boss_kill / escort_count / karma / virtue / reincarnation /
   alchemy_perfect / hybrid / pet_level / furnance / sect_battle / rebirth / festival / demon_catch /
   xinmo_kill（心魔挑战胜场，v3.55.0）
+  brotherhood_level（结义等级，v3.57.0）
 加成 stats: atk/def 物理伤害、magic 法伤、phys_def/magic_def 防御、crit 会心率%、lifesteal 吸血%、exp 修为%、luck 气运
 同一时间只生效最高品阶的一个称号加成；称号本身全部永久收藏在图鉴中。
 """
@@ -85,6 +86,7 @@ TITLES = [
     T("Boss猎手", 2, "boss_damage", condition=5, atk=55),
     T("天魔猎人", 2, "demon_catch", condition=1, crit=3),
     T("照妖明镜", 2, "demon_catch", condition=3, crit=5),
+    T("义结金兰", 2, "brotherhood_level", condition=3, atk=35, exp=0.04),
 
     # ========== 地品（高难玩法，22）==========
     T("筑基人杰", 3, "breakthrough", condition=16, exp=0.08, atk=60),
@@ -102,6 +104,7 @@ TITLES = [
     T("五品炉神", 3, "furnace_max", condition=5, exp=0.10, atk=60),  # ★ 修复：添加了 condition=5，解决死称号问题
     T("大派栋梁", 3, "sect_battle_win", condition=10, atk=70),
     T("宗门柱石", 3, "sect_battle_win", condition=25, atk=100, phys_def=50),
+    T("生死之交", 3, "brotherhood_level", condition=8, atk=80, exp=0.08, phys_def=60),
     T("一代宗师", 3, "sect_battle_win", condition=50, atk=140, crit=4),
     T("飞升者", 3, "reincarnation", condition=1, exp=0.08, luck=5),
     T("轮回老祖", 3, "reincarnation", condition=3, exp=0.12, luck=8),

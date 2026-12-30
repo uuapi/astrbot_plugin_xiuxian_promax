@@ -1,5 +1,5 @@
 # managers/title_manager.py
-"""称号系统 v6.17 - 110 称号六品阶，最高品阶生效加成"""
+"""称号系统 v6.17 - 120+ 称号六品阶，最高品阶生效加成"""
 import asyncio
 import json
 import time

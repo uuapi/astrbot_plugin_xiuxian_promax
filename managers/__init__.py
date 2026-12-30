@@ -73,6 +73,8 @@ from .title_auction_manager import TitleAuctionManager
 from .root_grade_manager import RootGradeManager
 # v3.45.0 秘境藏宝图
 from .treasure_map_manager import TreasureMapManager
+# v3.57.0 结义系统
+from .brotherhood_manager import BrotherhoodManager
 
 __all__ = [
     "CombatManager", "CombatStats", "SectManager", "RiftManager",
@@ -84,5 +86,6 @@ __all__ = [
     "AuctionManager", "EscortManager", "EncounterManager", "LifeSkillManager", "CalamityManager",
     "TowerManager", "MeritManager", "HuntManager", "WanderMerchantManager", "LadderManager",
     "SpiritTideManager", "SectRaidManager", "MemoirManager", "NestDefenseManager", "DaoBetManager",
-    "MentorManager", "PillSynthManager", "RedPacketManager", "TreasureMapManager", "TitleAuctionManager", "RootGradeManager"
+    "MentorManager", "PillSynthManager", "RedPacketManager", "TreasureMapManager", "TitleAuctionManager", "RootGradeManager",
+    "BrotherhoodManager"
 ]
