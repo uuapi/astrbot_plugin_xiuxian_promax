@@ -244,7 +244,12 @@ class AdventureManager:
         duration = route.get("duration", 3600)
         scheduled_time = now + duration
         extra = {"route_key": route_key}
-        await self.db.ext.set_user_busy(user_id, UserStatus.ADVENTURING, scheduled_time, extra_data=extra)
+        # v3.56.0 修复：空闲→忙碌改原子抢占（原实现"先查 IDLE 再写入"，并发双开时
+        # 后写者会覆盖先开始那次的路线与计时，先开始的那次历练凭空消失）
+        if not await self.db.ext.claim_user_busy_if_idle(
+            user_id, UserStatus.ADVENTURING, scheduled_time, extra_data=extra
+        ):
+            return False, "❌ 你当前正忙于其他事务，无法开始历练！"
 
         fatigue = route.get("fatigue_cooldown", 0)
         hint = [

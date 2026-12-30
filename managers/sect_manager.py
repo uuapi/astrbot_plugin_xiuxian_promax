@@ -111,29 +111,47 @@ class SectManager:
                 "💡 用法：/升级建筑 <建筑名>"
             )
 
-        operator = await self.db.get_player_by_id(operator_id)
-        if not operator or operator.sect_id == 0:
-            return False, "❌ 你还未加入宗门！"
-        if operator.sect_position not in (0, 1):
-            return False, "❌ 只有宗主和长老才能升级建筑！"
+        # v3.56.0 修复：事务内重读宗门与资金并条件扣款（原实现旧快照读-改-写，
+        # 并发升级可重复扣同一笔钱或整行覆盖掉别人的建筑等级）
+        await self.db.begin_immediate()
+        try:
+            operator = await self.db.get_player_by_id(operator_id)
+            if not operator or operator.sect_id == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未加入宗门！"
+            if operator.sect_position not in (0, 1):
+                await self.db.conn.rollback()
+                return False, "❌ 只有宗主和长老才能升级建筑！"
 
-        sect = await self.db.ext.get_sect_by_id(operator.sect_id)
-        if not sect:
-            return False, "❌ 宗门信息异常！"
+            sect = await self.db.ext.get_sect_by_id(operator.sect_id)
+            if not sect:
+                await self.db.conn.rollback()
+                return False, "❌ 宗门信息异常！"
 
-        levels = self.get_buildings(sect)
-        lv = levels.get(name, 0)
-        if lv >= cfg["max_level"]:
-            return False, f"❌ 【{name}】已达最高等级。"
+            levels = self.get_buildings(sect)
+            lv = levels.get(name, 0)
+            if lv >= cfg["max_level"]:
+                await self.db.conn.rollback()
+                return False, f"❌ 【{name}】已达最高等级。"
 
-        cost = cfg["base_cost"] * (lv + 1)
-        if sect.sect_used_stone < cost:
-            return False, f"❌ 宗门资金不足！升级【{name}】需要 {cost:,} 灵石（当前 {sect.sect_used_stone:,}），请号召成员 /宗门捐献。"
+            cost = cfg["base_cost"] * (lv + 1)
+            if sect.sect_used_stone < cost:
+                await self.db.conn.rollback()
+                return False, f"❌ 宗门资金不足！升级【{name}】需要 {cost:,} 灵石（当前 {sect.sect_used_stone:,}），请号召成员 /宗门捐献。"
 
-        sect.sect_used_stone -= cost
-        levels[name] = lv + 1
-        sect.buildings = json.dumps(levels, ensure_ascii=False)
-        await self.db.ext.update_sect(sect)
+            levels[name] = lv + 1
+            cursor = await self.db.conn.execute(
+                "UPDATE sects SET sect_used_stone = sect_used_stone - ?, buildings = ? "
+                "WHERE sect_id = ? AND sect_used_stone >= ?",
+                (cost, json.dumps(levels, ensure_ascii=False), sect.sect_id, cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 宗门资金不足或状态已变化，请重试。"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, (
             f"🏗️ 宗门建筑升级成功！\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -147,49 +165,112 @@ class SectManager:
         if required_stone is None: required_stone = self.config.get("create_cost", 10000)
         if required_level is None: required_level = self.config.get("create_level_required", 3)
             
+        valid, error = self._validate_sect_name(sect_name)
+        if not valid: return False, error
+
         player = await self.db.get_player_by_id(user_id)
         if not player: return False, "❌ 你还未踏入修仙之路！"
         if player.sect_id != 0: return False, "❌ 你已经加入了宗门，无法创建新宗门！"
         if player.level_index < required_level: return False, f"❌ 创建宗门需要达到境界等级 {required_level}！"
         if player.gold < required_stone: return False, f"❌ 创建宗门需要 {required_stone} 灵石！"
-        
-        valid, error = self._validate_sect_name(sect_name)
-        if not valid: return False, error
         if await self.db.ext.get_sect_by_name(sect_name): return False, f"❌ 宗门名称『{sect_name}』已被使用！"
 
-        # v3.25.5：条件原子扣款（防快照过期透支），不再整行覆写
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (required_stone, user_id, required_stone)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 创建宗门需要 {required_stone} 灵石！"
+        # v3.56.0 修复：扣款、建宗、入宗放进同一事务（原实现扣款先提交，
+        # 建宗/入宗失败则灵石白扣；并发同名创建也可同时成功）
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未踏入修仙之路！"
+            if fresh.sect_id != 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你已经加入了宗门，无法创建新宗门！"
+            if fresh.gold < required_stone:
+                await self.db.conn.rollback()
+                return False, f"❌ 创建宗门需要 {required_stone} 灵石！"
+            if await self.db.ext.get_sect_by_name(sect_name):
+                await self.db.conn.rollback()
+                return False, f"❌ 宗门名称『{sect_name}』已被使用！"
 
-        new_sect = Sect(
-            sect_id=0, sect_name=sect_name, sect_owner=user_id, sect_scale=100, sect_used_stone=0,
-            sect_fairyland=0, sect_materials=100, mainbuff="0", secbuff="0", elixir_room_level=0
-        )
-        sect_id = await self.db.ext.create_sect(new_sect)
-        await self.db.ext.update_player_sect_info(user_id, sect_id, 0)
-        
-        buff_info = await self.db.ext.get_buff_info(user_id)
-        if not buff_info: await self.db.ext.create_buff_info(user_id)
-        
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ? AND sect_id = 0",
+                (required_stone, user_id, required_stone)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 创建宗门需要 {required_stone} 灵石！"
+
+            cursor = await self.db.conn.execute(
+                """INSERT INTO sects (
+                    sect_name, sect_owner, sect_scale, sect_used_stone, sect_fairyland,
+                    sect_materials, mainbuff, secbuff, elixir_room_level, buildings
+                ) VALUES (?, ?, 100, 0, 0, 100, '0', '0', 0, '{}')""",
+                (sect_name, user_id)
+            )
+            sect_id = cursor.lastrowid
+            upd = await self.db.conn.execute(
+                "UPDATE players SET sect_id = ?, sect_position = 0 WHERE user_id = ? AND sect_id = 0",
+                (sect_id, user_id)
+            )
+            if upd.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 入宗状态冲突，请重试。"
+
+            await self.db.conn.execute(
+                """INSERT INTO buff_info (
+                    user_id, main_buff, sec_buff, faqi_buff, fabao_weapon,
+                    armor_buff, atk_buff, blessed_spot, sub_buff
+                ) SELECT ?, 0, 0, 0, 0, 0, 0, 0, 0
+                WHERE NOT EXISTS (SELECT 1 FROM buff_info WHERE user_id = ?)""",
+                (user_id, user_id)
+            )
+            await self.db.conn.commit()
+        except Exception as e:
+            await self.db.conn.rollback()
+            logger.warning(f"[宗门] 创建宗门异常 uid={user_id}: {e}")
+            return False, "❌ 创建宗门失败（灵石未扣除），请稍后再试。"
+
         return True, f"✨ 恭喜！你成功创建了宗门『{sect_name}』，成为一代宗主！"
     
     async def join_sect(self, user_id: str, sect_name: str) -> Tuple[bool, str]:
-        """加入宗门"""
+        """加入宗门（v3.56.0：事务内复核无宗门 + 条件更新，防并发重复入宗/加入已解散宗门）"""
         player = await self.db.get_player_by_id(user_id)
         if not player: return False, "❌ 你还未踏入修仙之路！"
         if player.sect_id != 0: return False, "❌ 你已经加入了宗门！请先退出当前宗门。"
-        
-        sect = await self.db.ext.get_sect_by_name(sect_name)
-        if not sect: return False, f"❌ 未找到宗门『{sect_name}』！"
-        
-        await self.db.ext.update_player_sect_info(user_id, sect.sect_id, 4)
-        buff_info = await self.db.ext.get_buff_info(user_id)
-        if not buff_info: await self.db.ext.create_buff_info(user_id)
+
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未踏入修仙之路！"
+            if fresh.sect_id != 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你已经加入了宗门！请先退出当前宗门。"
+            sect = await self.db.ext.get_sect_by_name(sect_name)
+            if not sect:
+                await self.db.conn.rollback()
+                return False, f"❌ 未找到宗门『{sect_name}』！"
+            upd = await self.db.conn.execute(
+                "UPDATE players SET sect_id = ?, sect_position = 4 WHERE user_id = ? AND sect_id = 0",
+                (sect.sect_id, user_id)
+            )
+            if upd.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你已经加入了宗门！请先退出当前宗门。"
+            await self.db.conn.execute(
+                """INSERT INTO buff_info (
+                    user_id, main_buff, sec_buff, faqi_buff, fabao_weapon,
+                    armor_buff, atk_buff, blessed_spot, sub_buff
+                ) SELECT ?, 0, 0, 0, 0, 0, 0, 0, 0
+                WHERE NOT EXISTS (SELECT 1 FROM buff_info WHERE user_id = ?)""",
+                (user_id, user_id)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, f"✨ 你成功加入了宗门『{sect_name}』，成为外门弟子！"
     
     async def leave_sect(self, user_id: str) -> Tuple[bool, str]:
@@ -197,17 +278,35 @@ class SectManager:
         player = await self.db.get_player_by_id(user_id)
         if not player: return False, "❌ 你还未踏入修仙之路！"
         if player.sect_id == 0: return False, "❌ 你还未加入任何宗门！"
-        
-        sect = await self.db.ext.get_sect_by_id(player.sect_id)
-        if sect and sect.sect_owner == user_id: return False, "❌ 宗主无法直接退出宗门！请先传位或解散宗门。"
-        sect_name = sect.sect_name if sect else "未知宗门"
-        
-        await self.db.ext.update_player_sect_info(user_id, 0, 0)
-        # v3.25.5：只写受影响字段，不再整行覆写并发变更
+
+        # v3.56.0 修复：事务内重读并条件更新（原实现先无条件写 sect_id=0 再写字段，
+        # 与传位并发时宗主可借退宗绕过"宗主不可退宗"限制）
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(user_id)
+            if not fresh or fresh.sect_id == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未加入任何宗门！"
+            sect = await self.db.ext.get_sect_by_id(fresh.sect_id)
+            if sect and sect.sect_owner == user_id:
+                await self.db.conn.rollback()
+                return False, "❌ 宗主无法直接退出宗门！请先传位或解散宗门。"
+            sect_name = sect.sect_name if sect else "未知宗门"
+            upd = await self.db.conn.execute(
+                "UPDATE players SET sect_id = 0, sect_position = 0, sect_contribution = 0 "
+                "WHERE user_id = ? AND sect_id = ?",
+                (user_id, fresh.sect_id)
+            )
+            if upd.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 宗门状态已变化，请重试。"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         player.sect_id = 0
         player.sect_position = 0
         player.sect_contribution = 0
-        await self.db.update_player_fields(user_id, sect_id=0, sect_position=0, sect_contribution=0)
         return True, f"✨ 你已退出宗门『{sect_name}』！贡献度已清零。"
     
     async def donate_to_sect(self, user_id: str, stone_amount: int) -> Tuple[bool, str]:
@@ -216,21 +315,40 @@ class SectManager:
         if not player or player.sect_id == 0: return False, "❌ 你还未加入宗门！"
         if stone_amount <= 0: return False, "❌ 捐献数量必须大于0！"
         if player.gold < stone_amount: return False, f"❌ 你的灵石不足！当前拥有 {player.gold} 灵石。"
-        
-        # 原子增减：v3.25.5 增加 gold>=? 条件（原 MAX(0,..) 钳制下灵石不足也会全额入账贡献）
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ?, sect_contribution = sect_contribution + ? WHERE user_id = ? AND gold >= ?",
-            (stone_amount, stone_amount, user_id, stone_amount)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 你的灵石不足！当前拥有 {player.gold} 灵石。"
+
+        # v3.56.0 修复：个人扣款/加贡献与宗门入账放进同一事务，任一步失败整体回滚
+        # （原实现两段独立提交，宗门入账失败或中途崩溃时灵石已扣而宗门没收到）
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(user_id)
+            if not fresh or fresh.sect_id == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未加入宗门！"
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ?, sect_contribution = sect_contribution + ? "
+                "WHERE user_id = ? AND sect_id = ? AND gold >= ?",
+                (stone_amount, stone_amount, user_id, fresh.sect_id, stone_amount)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 你的灵石不足！当前拥有 {fresh.gold} 灵石。"
+            sect_upd = await self.db.conn.execute(
+                "UPDATE sects SET sect_used_stone = sect_used_stone + ?, sect_scale = sect_scale + ? WHERE sect_id = ?",
+                (stone_amount, stone_amount * 10, fresh.sect_id)
+            )
+            if sect_upd.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 宗门信息异常，捐献已取消（灵石未扣除）。"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         # v3.48.0：宗门捐献周榜（原子累加，周键自动轮转）
         try:
             import time as _time
             week = _time.strftime('%G-W%V')
-            await self.db.ext.syscfg_adjust_number(f"sect_donate_week_{player.sect_id}_{week}", stone_amount)
+            await self.db.ext.syscfg_adjust_number(f"sect_donate_week_{fresh.sect_id}_{week}", stone_amount)
             await self.db.ext.syscfg_adjust_number(f"sect_donate_user_{user_id}_{week}", stone_amount)
             # v3.49.0 周报记录
             await self.db.ext.syscfg_adjust_number(f"weekly_donate_{user_id}_{week}", stone_amount)
@@ -238,9 +356,8 @@ class SectManager:
             pass
 
         # 同步内存对象，供后续消息展示
-        player.gold -= stone_amount
+        player.gold = max(0, player.gold - stone_amount)
         player.sect_contribution += stone_amount
-        await self.db.ext.donate_to_sect(player.sect_id, stone_amount)
         
         return True, f"✨ 捐献成功！消耗 {stone_amount} 灵石，宗门获得 {stone_amount * 10} 建设度！\n你的宗门贡献度：{player.sect_contribution}"
 
@@ -281,54 +398,124 @@ class SectManager:
     
     async def change_position(self, operator_id: str, target_id: str, new_position: int) -> Tuple[bool, str]:
         """变更宗门职位"""
-        operator = await self.db.get_player_by_id(operator_id)
-        if not operator or operator.sect_id == 0: return False, "❌ 你还未加入宗门！"
-        if operator.sect_position != 0: return False, "❌ 只有宗主才能变更职位！"
-        
-        target = await self.db.get_player_by_id(target_id)
-        if not target or target.sect_id != operator.sect_id: return False, "❌ 目标用户不在你的宗门！"
-        if target_id == operator_id: return False, "❌ 无法变更自己的职位！"
         if new_position not in self.POSITIONS: return False, "❌ 无效的职位！"
         if new_position == 0: return False, "❌ 无法直接任命宗主！请使用传位功能。"
-        
-        await self.db.ext.update_player_sect_info(target_id, target.sect_id, new_position)
+
+        # v3.56.0 修复：事务内重读并条件更新（防与传位/退宗/踢人并发时越权改职）
+        await self.db.begin_immediate()
+        try:
+            operator = await self.db.get_player_by_id(operator_id)
+            if not operator or operator.sect_id == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未加入宗门！"
+            if operator.sect_position != 0:
+                await self.db.conn.rollback()
+                return False, "❌ 只有宗主才能变更职位！"
+
+            target = await self.db.get_player_by_id(target_id)
+            if not target or target.sect_id != operator.sect_id:
+                await self.db.conn.rollback()
+                return False, "❌ 目标用户不在你的宗门！"
+            if target_id == operator_id:
+                await self.db.conn.rollback()
+                return False, "❌ 无法变更自己的职位！"
+            upd = await self.db.conn.execute(
+                "UPDATE players SET sect_position = ? WHERE user_id = ? AND sect_id = ? AND sect_position != 0",
+                (new_position, target_id, operator.sect_id)
+            )
+            if upd.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 目标职位已变化（宗主不可被降职），请重试。"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, f"✨ 已将 {target.user_name or target_id} 的职位变更为：{self.POSITIONS[new_position]}"
     
     async def transfer_ownership(self, current_owner_id: str, new_owner_id: str) -> Tuple[bool, str]:
         """宗主传位"""
         current_owner = await self.db.get_player_by_id(current_owner_id)
         if not current_owner or current_owner.sect_id == 0: return False, "❌ 你还未加入宗门！"
-        
-        sect = await self.db.ext.get_sect_by_id(current_owner.sect_id)
-        if not sect or sect.sect_owner != current_owner_id: return False, "❌ 你不是宗主！"
-        
-        new_owner = await self.db.get_player_by_id(new_owner_id)
-        if not new_owner or new_owner.sect_id != current_owner.sect_id: return False, "❌ 目标用户不在你的宗门！"
         if new_owner_id == current_owner_id: return False, "❌ 无法传位给自己！"
-        
-        sect.sect_owner = new_owner_id
-        await self.db.ext.update_sect(sect)
-        await self.db.ext.update_player_sect_info(new_owner_id, sect.sect_id, 0)
-        await self.db.ext.update_player_sect_info(current_owner_id, sect.sect_id, 1)
-        
+
+        # v3.56.0 修复：宗门归属 + 双方职位放进同一事务（原实现三次独立提交，
+        # 中途失败会出现两个宗主或无人是宗主；并发传位也可能互相覆盖）
+        await self.db.begin_immediate()
+        try:
+            cur = await self.db.get_player_by_id(current_owner_id)
+            if not cur or cur.sect_id == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未加入宗门！"
+            sect = await self.db.ext.get_sect_by_id(cur.sect_id)
+            if not sect or sect.sect_owner != current_owner_id:
+                await self.db.conn.rollback()
+                return False, "❌ 你不是宗主！"
+            new_owner = await self.db.get_player_by_id(new_owner_id)
+            if not new_owner or new_owner.sect_id != cur.sect_id:
+                await self.db.conn.rollback()
+                return False, "❌ 目标用户不在你的宗门！"
+            upd = await self.db.conn.execute(
+                "UPDATE sects SET sect_owner = ? WHERE sect_id = ? AND sect_owner = ?",
+                (new_owner_id, sect.sect_id, current_owner_id)
+            )
+            if upd.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 宗主状态已变化，请重试。"
+            await self.db.conn.execute(
+                "UPDATE players SET sect_position = 0 WHERE user_id = ? AND sect_id = ?",
+                (new_owner_id, sect.sect_id)
+            )
+            await self.db.conn.execute(
+                "UPDATE players SET sect_position = 1 WHERE user_id = ? AND sect_id = ?",
+                (current_owner_id, sect.sect_id)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
         return True, f"✨ 宗主之位已传给 {new_owner.user_name or new_owner_id}！你现在是长老。"
     
     async def kick_member(self, operator_id: str, target_id: str) -> Tuple[bool, str]:
         """踢出宗门成员"""
-        operator = await self.db.get_player_by_id(operator_id)
-        if not operator or operator.sect_id == 0: return False, "❌ 你还未加入宗门！"
-        if operator.sect_position not in [0, 1]: return False, "❌ 只有宗主和长老才能踢出成员！"
-        
-        target = await self.db.get_player_by_id(target_id)
-        if not target or target.sect_id != operator.sect_id: return False, "❌ 目标用户不在你的宗门！"
-        if target_id == operator_id: return False, "❌ 无法踢出自己！"
-        if operator.sect_position == 1 and target.sect_position <= 3: return False, "❌ 长老只能踢出外门弟子！"
-        if target.sect_position == 0: return False, "❌ 无法踢出宗主！"
-        
-        await self.db.ext.update_player_sect_info(target_id, 0, 0)  # 与主动退宗保持一致：无宗门时职位归零
-        # v3.25.5：只写受影响字段，不再整行覆写并发变更
+        # v3.56.0 修复：事务内重读双方并条件更新（原实现检查与更新分离，
+        # 长老可在目标刚升职/刚成为宗主后仍将其踢出）
+        await self.db.begin_immediate()
+        try:
+            operator = await self.db.get_player_by_id(operator_id)
+            if not operator or operator.sect_id == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未加入宗门！"
+            if operator.sect_position not in [0, 1]:
+                await self.db.conn.rollback()
+                return False, "❌ 只有宗主和长老才能踢出成员！"
+
+            target = await self.db.get_player_by_id(target_id)
+            if not target or target.sect_id != operator.sect_id:
+                await self.db.conn.rollback()
+                return False, "❌ 目标用户不在你的宗门！"
+            if target_id == operator_id:
+                await self.db.conn.rollback()
+                return False, "❌ 无法踢出自己！"
+            if operator.sect_position == 1 and target.sect_position <= 3:
+                await self.db.conn.rollback()
+                return False, "❌ 长老只能踢出外门弟子！"
+            if target.sect_position == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 无法踢出宗主！"
+            upd = await self.db.conn.execute(
+                "UPDATE players SET sect_id = 0, sect_position = 0, sect_contribution = 0 "
+                "WHERE user_id = ? AND sect_id = ? AND sect_position != 0",
+                (target_id, operator.sect_id)
+            )
+            if upd.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 无法踢出宗主或目标状态已变化，请重试。"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         target.sect_contribution = 0
-        await self.db.update_player_fields(target_id, sect_contribution=0)
         return True, f"✨ 已将 {target.user_name or target_id} 踢出宗门！"
 
     async def perform_sect_task(self, user_id: str) -> Tuple[bool, str]:

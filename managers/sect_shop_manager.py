@@ -103,6 +103,15 @@ class SectShopManager:
         if elixir_lv < req_lv:
             return False, f"❌ 该商品需要宗门炼丹房达到 Lv.{req_lv}（当前 Lv.{elixir_lv}）。"
 
+        # v3.56.0 修复：称号类商品先检查是否已拥有，避免扣了贡献才发现重复
+        if gtype == "title":
+            try:
+                owned = json.loads(player.permanent_bonus or "{}").get("titles", {}) if player.permanent_bonus else {}
+            except Exception:
+                owned = {}
+            if isinstance(owned, dict) and "宗门栋梁" in owned:
+                return False, "❌ 你已经拥有称号【宗门栋梁】，无需重复兑换。"
+
         # 原子扣贡献
         if not await self._deduct_contribution(player.user_id, cost):
             return False, f"❌ 贡献不足！需要 {cost:,}，你当前 {int(player.sect_contribution or 0):,}。"
@@ -146,10 +155,25 @@ class SectShopManager:
                 return True, f"🏪 兑换成功！服用【属性丹·防】，永久物防 +50（消耗 {cost:,} 贡献）"
 
             elif gtype == "title":
-                # 写入称号
-                player.title = f"{player.title}·宗门栋梁" if player.title and "宗门栋梁" not in player.title else "宗门栋梁"
-                await self.db.update_player_fields(player.user_id, title=player.title)
-                return True, f"🏪 兑换成功！获得称号【宗门栋梁】（消耗 {cost:,} 贡献）"
+                # v3.56.0 修复：称号必须通过称号系统录入图鉴（原实现只拼 player.title 字符串，
+                # 既无称号加成也不算真正获得；且「宗门栋梁」此前不在 title_data 中无法授予）
+                title_name = "宗门栋梁"
+                try:
+                    from .title_hooks import TitleHooks
+                    await TitleHooks(self.db).grant_manual(player, title_name)
+                except Exception as te:
+                    logger.warning(f"[贡献商店] 称号录入失败: {te}")
+                # 刷新以拿到称号系统写入后的 permanent_bonus/title，避免旧快照覆盖
+                fresh = await self.db.get_player_by_id(player.user_id)
+                if fresh:
+                    fresh.title = title_name
+                    await self.db.update_player_fields(player.user_id, title=title_name)
+                    player.title = title_name
+                    player.permanent_bonus = fresh.permanent_bonus
+                else:
+                    player.title = title_name
+                    await self.db.update_player_fields(player.user_id, title=title_name)
+                return True, f"🏪 兑换成功！获得称号【{title_name}】（消耗 {cost:,} 贡献，已录入称号图鉴，可用 /佩戴称号 佩戴）"
 
         except Exception as e:
             logger.error(f"[贡献商店] 兑换异常: {e}")

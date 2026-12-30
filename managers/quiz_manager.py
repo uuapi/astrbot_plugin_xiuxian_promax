@@ -157,9 +157,9 @@ class QuizManager:
             data = self._parse_session(raw)
             if data is None:
                 return None
-            # 300 秒过期
+            # 300 秒过期（v3.56.0：CAS 清场，避免把刚开的新会话误清）
             if int(time.time()) - int(data.get("start_ts", 0)) > self.SESSION_EXPIRE:
-                await self.db.ext.set_system_config(self._session_key(uid), "")
+                await self.db.ext.syscfg_cas(self._session_key(uid), "", raw if raw is not None else None)
                 return None
             return data
         except Exception as e:
@@ -256,7 +256,8 @@ class QuizManager:
             if session is None:
                 return False, "❌ 你当前没有进行中的科举。先用 /科举 开考吧！"
             if int(time.time()) - int(session.get("start_ts", 0)) > self.SESSION_EXPIRE:
-                await self.db.ext.set_system_config(self._session_key(uid), "")
+                # v3.56.0：CAS 清场，避免并发下误清刚开的新会话
+                await self.db.ext.syscfg_cas(self._session_key(uid), "", raw if raw is not None else None)
                 return False, "⌛ 本次科举已超时作废，请重新 /科举 开考。"
 
             no = str(question_no)
@@ -273,8 +274,9 @@ class QuizManager:
             new_session = {**session,
                            "answers_given": {**session.get("answers_given", {}), no: choice},
                            "results": {**session.get("results", {}), no: correct}}
+            new_raw = json.dumps(new_session, ensure_ascii=False)
             if await self.db.ext.syscfg_cas(
-                self._session_key(uid), json.dumps(new_session, ensure_ascii=False), raw or None
+                self._session_key(uid), new_raw, raw or None
             ):
                 session = new_session
                 break
@@ -298,7 +300,9 @@ class QuizManager:
                 questions[int(k) - 1]["exp"]
                 for k, v in session["results"].items() if v
             )
-            await self._save_session(uid, None)
+            # v3.56.0 修复：仅当会话仍为本轮写入的内容时才清场（CAS）
+            # （原实现无条件置空，会误清并发刚开的新会话；且非末题分支再整段覆写会丢并发作答）
+            await self.db.ext.syscfg_cas(self._session_key(uid), "", new_raw)
             # v3.49.0 周报记录
             try:
                 await self.db.ext.syscfg_adjust_number(f"weekly_quiz_{uid}_{time.strftime('%G-W%V')}", 1)
@@ -320,7 +324,7 @@ class QuizManager:
                 else "💡 今日次数已用完，明日再来！",
             ]
         else:
-            await self._save_session(uid, session)
+            # 作答进度已在 CAS 成功时落库，无需再整段覆写
             lines += ["━━━━━━━━━━━━━━━", self._render_questions(session, "继续作答剩余题目：").split("\n", 1)[1]]
 
         return True, "\n".join(lines)

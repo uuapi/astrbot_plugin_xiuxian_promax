@@ -13,8 +13,11 @@ __all__ = ["MemoirManager"]
 class MemoirManager:
     """仙途回忆录：你走过的每一步，天道都记着"""
 
-    def __init__(self, db: DataBase):
+    def __init__(self, db: DataBase, config_manager=None):
         self.db = db
+        # v3.56.0 修复：此前从未赋值 config_manager，get_memoir 内 self.config_manager
+        # 必然抛 AttributeError 被静默兜底，回忆录境界永远显示为"境界N"而非境界名
+        self.config_manager = config_manager
 
     async def get_memoir(self, player) -> str:
         uid = player.user_id

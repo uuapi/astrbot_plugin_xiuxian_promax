@@ -129,12 +129,51 @@ class CoupleQuestManager:
                     f"当前进度：{quest.get('progress', 0)}/{quest.get('target', 1)}"
                 )
 
-            quest["claimed"] = True
-            await self._save_quest(uid, quest)
+            # v3.56.0 修复：领取标记与发奖放进同一事务，用原始 JSON 做 CAS 抢占
+            # （原实现先整段覆写 claimed=True 提交、后发奖，并发 /道侣试炼 领取会双发奖励）
+            key = self._quest_key(uid)
+            await self.db.ext.ensure_system_config_table()
+            now = int(time.time())
+            await self.db.begin_immediate()
+            try:
+                async with self.db.conn.execute(
+                    "SELECT value FROM system_config WHERE key = ?", (key,)
+                ) as cursor:
+                    row = await cursor.fetchone()
+                raw_quest = row[0] if row and row[0] is not None else ""
+                try:
+                    fresh = json.loads(raw_quest) if raw_quest else None
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    fresh = None
+                if not fresh:
+                    await self.db.conn.rollback()
+                    return False, "❌ 本周试炼记录异常，请重新打开 /道侣试炼。"
+                if fresh.get("claimed"):
+                    await self.db.conn.rollback()
+                    return False, "✅ 本周道侣试炼奖励已领取，下周再会（每周一次）。"
+                if fresh.get("progress", 0) < fresh.get("target", 1):
+                    await self.db.conn.rollback()
+                    return False, (
+                        f"⏳ 本周试炼未完成：{fresh.get('text')}\n"
+                        f"当前进度：{fresh.get('progress', 0)}/{fresh.get('target', 1)}"
+                    )
+                fresh["claimed"] = True
+                new_raw = json.dumps(fresh, ensure_ascii=False)
+                upd = await self.db.conn.execute(
+                    "UPDATE system_config SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+                    (new_raw, now, key, raw_quest)
+                )
+                if upd.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, "⚠️ 领取状态已被刷新，请重试。"
 
-            # 奖励发给玩家本人（NPC 道侣无法持有资产，文本提示转告）
-            await self.db.add_player_gold(uid, CLAIM_GOLD)
-            await self.db.add_player_exp(uid, CLAIM_EXP)
+                # 奖励发给玩家本人（事务内挂账，与领取标记一起提交）
+                await self.db.add_player_gold(uid, CLAIM_GOLD, commit=False)
+                await self.db.add_player_exp(uid, CLAIM_EXP, commit=False)
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
 
             return True, (
                 f"💞 道侣试炼完成！\n"

@@ -112,26 +112,30 @@ class EncounterManager:
         if not raw:
             return False, "❌ 你当前没有进行中的奇遇。"
 
+        key = self._storage_key(player.user_id)
         try:
             payload = json.loads(raw)
         except Exception:
-            await self.db.ext.set_system_config(self._storage_key(player.user_id), "")
+            await self.db.ext.syscfg_cas(key, "", raw)
             return False, "❌ 奇遇数据异常，已清除。"
 
         if int(time.time()) > int(payload.get("expire", 0)):
-            await self.db.ext.set_system_config(self._storage_key(player.user_id), "")
+            await self.db.ext.syscfg_cas(key, "", raw)
             return False, "⌛ 奇遇已消散于风中（超时未选择）。"
 
         event = self.events.get(payload.get("key", ""))
         if not event:
-            await self.db.ext.set_system_config(self._storage_key(player.user_id), "")
+            await self.db.ext.syscfg_cas(key, "", raw)
             return False, "❌ 未知奇遇事件，已清除。"
 
         if choice < 1 or choice > len(event["options"]):
             return False, f"❌ 请输入 1-{len(event['options'])} 的编号。"
 
-        # 一经选择立即清除，防止重复结算
-        await self.db.ext.set_system_config(self._storage_key(player.user_id), "")
+        # v3.56.0 修复：用 CAS 原子认领（仅当值仍为本次读到的 raw 才清空），
+        # 并发两次选择只有一次成功，杜绝重复领奖；失败时也不覆盖新触发的奇遇
+        claimed = await self.db.ext.syscfg_cas(key, "", raw)
+        if not claimed:
+            return False, "⌛ 奇遇已结算，请勿重复选择。"
 
         option = event["options"][choice - 1]
         weight = option.get("weight")

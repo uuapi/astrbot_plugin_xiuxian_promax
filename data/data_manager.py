@@ -551,13 +551,72 @@ class DataBase:
         await self.conn.commit()
 
     async def delete_player_cascade(self, user_id: str):
-        """级联删除玩家及所有关联数据"""
+        """级联删除玩家及所有关联数据
+
+        v3.56.0 修复：
+        - 整个级联放进单事务（原实现逐条 autocommit，中途失败留下半删数据）；
+          若调用方已开启事务则不重复 BEGIN/COMMIT，由外层统一提交/回滚；
+        - 该玩家"待接收"的赠予物品来自发送者储物戒，删除前先退回发送者储物戒
+          （原实现直接删行导致物品蒸发）。
+        """
+        import json
+
+        gate = getattr(self.conn, "_gate", None)
+        in_tx = getattr(gate, "_owner", None) is asyncio.current_task()
+
         async def safe_execute(sql: str, params: tuple):
             try:
                 await self.conn.execute(sql, params)
             except Exception as e:
                 sql_preview = sql.strip().split(" ")[0]
                 logger.warning(f"[delete_player_cascade] 忽略执行 {sql_preview}: {e}")
+
+        if not in_tx:
+            await self.begin_immediate()
+        try:
+            return await self._delete_player_cascade_body(user_id, safe_execute, json, in_tx)
+        except Exception:
+            if not in_tx:
+                await self.conn.rollback()
+            raise
+
+    async def _delete_player_cascade_body(self, user_id: str, safe_execute, json, in_tx: bool):
+        # 先退回该玩家待接收的赠予物品给发送者（发送者仍存在时）
+        try:
+            async with self.conn.execute(
+                "SELECT sender_id, item_name, SUM(count) FROM pending_gifts WHERE receiver_id = ? GROUP BY sender_id, item_name",
+                (user_id,)
+            ) as cursor:
+                gift_rows = await cursor.fetchall()
+        except Exception as e:
+            gift_rows = []
+            logger.warning(f"[delete_player_cascade] 读取待收赠予失败: {e}")
+        for sender_id, item_name, total_count in gift_rows:
+            try:
+                if not sender_id or sender_id == user_id or not total_count:
+                    continue
+                async with self.conn.execute(
+                    "SELECT storage_ring_items FROM players WHERE user_id = ?", (sender_id,)
+                ) as cursor:
+                    row = await cursor.fetchone()
+                if not row:
+                    continue
+                try:
+                    items = json.loads(row[0]) if row[0] else {}
+                except (json.JSONDecodeError, TypeError):
+                    items = {}
+                if not isinstance(items, dict):
+                    items = {}
+                old = items.get(item_name, 0)
+                if isinstance(old, dict):
+                    old = int(old.get("count", 0))
+                items[item_name] = int(old or 0) + int(total_count)
+                await self.conn.execute(
+                    "UPDATE players SET storage_ring_items = ? WHERE user_id = ?",
+                    (json.dumps(items, ensure_ascii=False), sender_id)
+                )
+            except Exception as e:
+                logger.warning(f"[delete_player_cascade] 退回赠予失败 sender={sender_id}: {e}")
 
         statements = [
             ("UPDATE spirit_eyes SET owner_id = NULL, owner_name = NULL, claim_time = NULL WHERE owner_id = ?", (user_id,)),
@@ -597,7 +656,8 @@ class DataBase:
         # 其他玩家在该宗门/师徒里的引用由各自逻辑按 ID 容错（找不到玩家即忽略）
 
         await self.conn.execute("DELETE FROM players WHERE user_id = ?", (user_id,))
-        await self.conn.commit()
+        if not in_tx:
+            await self.conn.commit()
 
     async def get_all_players(self):
         """获取所有玩家"""

@@ -42,46 +42,67 @@ class GambleManager:
         if player.gold < total_cost:
             return False, f"❌ 灵石不足！切 {count} 块原石需要 {total_cost:,} 灵石。"
 
-        # v3.25.5：条件原子扣款（不再整行覆写）
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (total_cost, player.user_id, total_cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 灵石不足！切 {count} 块原石需要 {total_cost:,} 灵石。"
-        player.gold -= total_cost
-        
         # ===== 修复点：动态获取可用物品池，防止出现配置里没有的“幽灵物品” =====
         all_items = list(self.config_manager.items_data.values())
-        
+
         def get_random_by_rank(rank):
             pool = [i for i in all_items if i.get("rank") == rank]
             return random.choice(pool)["name"] if pool else "精铁"
 
-        results = []
-        for _ in range(count):
-            roll = random.random()
-            if roll < 0.80:
-                # 80% 废料 (黄阶)
-                item_name = get_random_by_rank("黄阶")
-                results.append(f"切出了【{item_name}】（废料）")
-                await self.storage_ring_mgr.store_item(player, item_name, 5, silent=True)
-            elif roll < 0.95:
-                # 15% 稀有材料 (玄阶)
-                item_name = get_random_by_rank("玄阶")
-                results.append(f"✨ 切出了【{item_name}】！")
-                await self.storage_ring_mgr.store_item(player, item_name, 1, silent=True)
-            elif roll < 0.999:
-                # 4.9% 地阶/天阶法宝
-                rank_pool = "天阶" if random.random() < 0.2 else "地阶"
-                item_name = get_random_by_rank(rank_pool)
-                results.append(f"🎉 金光四射！切出了【{item_name}】！")
-                await self.storage_ring_mgr.store_item(player, item_name, 1, silent=True)
-            else:
-                # 0.1% 极其稀有的彩蛋
-                results.append("🌌 天地异象！你切出了传说中的【护府令】x3！")
-                await self.storage_ring_mgr.store_item(player, "护府令", 3, silent=True)
+        # v3.56.0 修复：扣款、随机产出与逐件入库放进同一事务
+        # （原实现扣款先提交、逐件入库各自提交且忽略失败结果：中途异常或入库失败
+        #  会白扣灵石或吞掉切出的物品）
+        await self.db.begin_immediate()
+        try:
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (total_cost, player.user_id, total_cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！切 {count} 块原石需要 {total_cost:,} 灵石。"
+
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 未找到你的修仙档案。"
+
+            results = []
+            for _ in range(count):
+                roll = random.random()
+                if roll < 0.80:
+                    # 80% 废料 (黄阶)
+                    item_name = get_random_by_rank("黄阶")
+                    results.append(f"切出了【{item_name}】（废料）")
+                    await self.storage_ring_mgr.store_item(fresh, item_name, 5, silent=True, external_transaction=True)
+                elif roll < 0.95:
+                    # 15% 稀有材料 (玄阶)
+                    item_name = get_random_by_rank("玄阶")
+                    results.append(f"✨ 切出了【{item_name}】！")
+                    await self.storage_ring_mgr.store_item(fresh, item_name, 1, silent=True, external_transaction=True)
+                elif roll < 0.999:
+                    # 4.9% 地阶/天阶法宝
+                    rank_pool = "天阶" if random.random() < 0.2 else "地阶"
+                    item_name = get_random_by_rank(rank_pool)
+                    results.append(f"🎉 金光四射！切出了【{item_name}】！")
+                    await self.storage_ring_mgr.store_item(fresh, item_name, 1, silent=True, external_transaction=True)
+                else:
+                    # 0.1% 极其稀有的彩蛋
+                    results.append("🌌 天地异象！你切出了传说中的【护府令】x3！")
+                    await self.storage_ring_mgr.store_item(fresh, "护府令", 3, silent=True, external_transaction=True)
+
+            await self.db.update_player_fields(
+                fresh.user_id, storage_ring_items=fresh.storage_ring_items, commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        try:
+            player.set_storage_ring_items(fresh.storage_ring_items)
+        except Exception:
+            pass
+        player.gold = max(0, getattr(player, "gold", 0) - total_cost)
 
         msg = [
             f"⛏️ 你花费了 {total_cost:,} 灵石，切开了 {count} 块原石：",
@@ -124,49 +145,78 @@ class GambleManager:
         if player.gold < target["price"]:
             return False, f"❌ 灵石不足！需要 {target['price']}。"
 
-        # v3.25.5：条件原子扣款（不再整行覆写）
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (target["price"], player.user_id, target["price"])
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 灵石不足！需要 {target['price']}。"
-        player.gold -= target["price"]
-
-        if target["fake"]:
-            penalty_hp = int(player.hp * 0.2) if player.hp > 0 else 0
-            player.hp = max(1, player.hp - penalty_hp)
-            await self.db.update_player_fields(player.user_id, hp=player.hp)
-            return True, f"🤢 你买下了【{target['name']}】，结果发现是个假货！你被毒气所伤，损失了 {penalty_hp} 点气血。"
-
-        effect = target.get("effect")
-        if effect == "exp_burst":
-            # 混元道果：购买即服，修为暴涨（原子增量）
-            gain = 80000
-            await self.db.add_player_exp(player.user_id, gain)
-            return True, (
-                f"✅ 交易成功！你当场吞下【{target['name']}】——\n"
-                f"🌌 修为暴涨 +{gain:,}！（当前累计修为 {player.experience + gain:,}）"
+        # v3.56.0 修复：扣款与交付放进同一事务（原实现先扣款提交，假货惩罚/属性增量/
+        # 入库各自提交，入库失败再单独退款：中途失败或并发下可能吞钱，退款也可能丢失）
+        await self.db.begin_immediate()
+        try:
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (target["price"], player.user_id, target["price"])
             )
-        if effect == "perm_attrs":
-            # 洗髓丹：购买即服，永久小幅强化五维（SQL 原子增量，免快照覆盖）
-            await self.db.conn.execute(
-                "UPDATE players SET physical_damage = physical_damage + 2, magic_damage = magic_damage + 2, "
-                "physical_defense = physical_defense + 2, magic_defense = magic_defense + 2, "
-                "mental_power = mental_power + 5 WHERE user_id = ?",
-                (player.user_id,)
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！需要 {target['price']}。"
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 未找到你的修仙档案。"
+
+            if target["fake"]:
+                penalty_hp = int(fresh.hp * 0.2) if fresh.hp > 0 else 0
+                await self.db.conn.execute(
+                    "UPDATE players SET hp = MAX(1, hp - ?) WHERE user_id = ?",
+                    (penalty_hp, player.user_id)
+                )
+                await self.db.conn.commit()
+                player.gold = max(0, getattr(player, "gold", 0) - target["price"])
+                player.hp = max(1, fresh.hp - penalty_hp)
+                return True, f"🤢 你买下了【{target['name']}】，结果发现是个假货！你被毒气所伤，损失了 {penalty_hp} 点气血。"
+
+            effect = target.get("effect")
+            if effect == "exp_burst":
+                # 混元道果：购买即服，修为暴涨（事务内原子增量）
+                gain = 80000
+                await self.db.add_player_exp(player.user_id, gain, commit=False)
+                await self.db.conn.commit()
+                player.gold = max(0, getattr(player, "gold", 0) - target["price"])
+                player.experience = getattr(fresh, "experience", 0) + gain
+                return True, (
+                    f"✅ 交易成功！你当场吞下【{target['name']}】——\n"
+                    f"🌌 修为暴涨 +{gain:,}！（当前累计修为 {fresh.experience + gain:,}）"
+                )
+            if effect == "perm_attrs":
+                # 洗髓丹：购买即服，永久小幅强化五维（SQL 原子增量，免快照覆盖）
+                await self.db.conn.execute(
+                    "UPDATE players SET physical_damage = physical_damage + 2, magic_damage = magic_damage + 2, "
+                    "physical_defense = physical_defense + 2, magic_defense = magic_defense + 2, "
+                    "mental_power = mental_power + 5 WHERE user_id = ?",
+                    (player.user_id,)
+                )
+                await self.db.conn.commit()
+                player.gold = max(0, getattr(player, "gold", 0) - target["price"])
+                return True, (
+                    f"✅ 交易成功！你当场服下【{target['name']}】——\n"
+                    f"💪 洗髓换骨：物伤+2 法伤+2 物防+2 法防+2 精神力+5（永久生效）"
+                )
+
+            ok, smsg = await self.storage_ring_mgr.store_item(
+                fresh, target["name"], 1, silent=True, external_transaction=True
+            )
+            if not ok:
+                # 事务回滚，扣款一并撤销（原实现靠事后 add_player_gold 退款）
+                await self.db.conn.rollback()
+                logger.warning(f"[black_market] 入库失败已回滚扣款 uid={player.user_id} item={target['name']}: {smsg}")
+                return False, f"❌ 无法将【{target['name']}】存入储物戒（{smsg}），灵石已退回。"
+            await self.db.update_player_fields(
+                fresh.user_id, storage_ring_items=fresh.storage_ring_items, commit=False
             )
             await self.db.conn.commit()
-            return True, (
-                f"✅ 交易成功！你当场服下【{target['name']}】——\n"
-                f"💪 洗髓换骨：物伤+2 法伤+2 物防+2 法防+2 精神力+5（永久生效）"
-            )
-
-        ok, smsg = await self.storage_ring_mgr.store_item(player, target["name"], 1, silent=True)
-        if not ok:
-            # v3.52.7 修复(扣款不发货)：入库失败必须退款
-            await self.db.add_player_gold(player.user_id, target["price"])
-            logger.warning(f"[black_market] 入库失败已退款 uid={player.user_id} item={target['name']}: {smsg}")
-            return False, f"❌ 无法将【{target['name']}】存入储物戒（{smsg}），灵石已退回。"
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        try:
+            player.set_storage_ring_items(fresh.storage_ring_items)
+        except Exception:
+            pass
+        player.gold = max(0, getattr(player, "gold", 0) - target["price"])
         return True, f"✅ 交易成功！你获得了【{target['name']}】，已存入储物戒。"

@@ -812,19 +812,31 @@ class PillManager:
             )
 
     async def add_pill_to_inventory(self, player: Player, pill_name: str, count: int = 1, external_transaction: bool = False):
-        """添加丹药到背包（修复事务冲突版本）"""
-        inventory = player.get_pills_inventory()
-        if pill_name in inventory:
-            inventory[pill_name] += count
-        else:
-            inventory[pill_name] = count
-        player.set_pills_inventory(inventory)
+        """添加丹药到背包（v3.56.0：事务内重读最新背包再写回，避免旧快照覆盖并发入库）"""
+        if count <= 0:
+            return
+        if external_transaction:
+            inventory = player.get_pills_inventory()
+            inventory[pill_name] = inventory.get(pill_name, 0) + count
+            player.set_pills_inventory(inventory)
+            return
 
-        if not external_transaction:
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(player.user_id) or player
+            inventory = fresh.get_pills_inventory()
+            inventory[pill_name] = inventory.get(pill_name, 0) + count
+            fresh.set_pills_inventory(inventory)
             await self.db.update_player_fields(
                 player.user_id,
-                pills_inventory=player.pills_inventory,
+                pills_inventory=fresh.pills_inventory,
+                commit=False,
             )
+            await self.db.conn.commit()
+            player.set_pills_inventory(inventory)
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
     def get_pill_inventory_display(self, player: Player) -> str:
         """获取丹药背包显示文本"""

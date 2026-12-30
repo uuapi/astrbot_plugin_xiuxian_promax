@@ -85,18 +85,26 @@ class LootAuctionManager:
         或结算崩溃重开拍时会对同一批托管款退两次。现改为 CAS 独占接管：待退款随状态
         一并写入 pending_refunds，只有接管成功的一方退款；结算进行中拒绝开拍。"""
         now = int(time.time())
-        for _ in range(3):
+        # v3.56.0 修复：检查/接管旧拍、退还旧托管款、写入新拍状态放进同一事务
+        # （原实现 CAS 写入 pending_refunds 先提交，再单独退款并二次 CAS 清除标记：
+        #  退款中途失败后 pending_refunds 仍含已退款者，下次开拍会重复退款）
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
             raw = await self.db.ext.get_system_config(self.STATE_KEY)
             state = self._parse_state(raw)
             if state.get("open") and now < state.get("end_ts", 0):
+                await self.db.conn.rollback()
                 return False, "❌ 当前已有一场拍卖正在进行，无法重复开拍。"
             has_unsettled = bool(state.get("bids") or state.get("pending_refunds"))
             # 结算中（open 已关但 bids/pending 未清）不许开拍；超过 1 小时视为结算崩溃，允许接管续退
             if not state.get("open") and has_unsettled and now <= state.get("end_ts", 0) + 3600:
+                await self.db.conn.rollback()
                 return False, "⏰ 上一场拍卖正在结算，请稍后再开拍。"
 
             old_bids = dict(state.get("bids") or {})
             pending = dict(state.get("pending_refunds") or {})
+            to_refund = {**pending, **old_bids}
             loot = dict(self.LOOT_TABLE.get(tier, self.LOOT_TABLE[1]))
             new_state = {
                 "open": True,
@@ -105,33 +113,36 @@ class LootAuctionManager:
                 "loot": loot,
                 "end_ts": now + self.DURATION_SECONDS,
                 "bids": {},   # uid -> {amount, name}
-                "pending_refunds": {**pending, **old_bids},  # 接管未退托管款
+                "pending_refunds": {},  # 旧托管款在本事务内一次性退还
             }
-            if not await self.db.ext.syscfg_cas(
-                self.STATE_KEY, json.dumps(new_state, ensure_ascii=False), raw or None
-            ):
-                continue  # 他人正在开拍/结算，重读重试
-
-            to_refund = new_state["pending_refunds"]
-            if to_refund:
-                await self._refund_bids(to_refund)
-                await self._clear_pending_refunds()
-                logger.info(f"[loot_auction] 开拍时退还旧托管款 {len(to_refund)} 笔")
-
-            est_value = loot["exp"] + loot["gold"] * 5  # 价值量级参考（修为按灵石 1:5 估算）
-            msg = (
-                f"🔨【天机阁拍卖会】开拍！\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"👹 来源：世界Boss【{boss_name}】战利品\n"
-                f"✨ 拍品：【{loot['name']}】\n"
-                f"📜 「{loot['desc']}」\n"
-                f"💎 落槌可得：修为 {loot['exp']:,} + 灵石 {loot['gold']:,}（价值约 {est_value // 10000} 万灵石当量）\n"
-                f"⏳ 拍期：30 分钟（发送 /拍卖行 查看战况）\n"
-                f"💰 出价即托管灵石，被超越自动退还！\n"
-                f"💡 /竞拍 <金额> 参与竞价（{self.MIN_BID:,} - {self.MAX_BID:,}，价高者得）"
+            await self.db.ext.set_system_config(
+                self.STATE_KEY, json.dumps(new_state, ensure_ascii=False), commit=False
             )
-            return True, msg
-        return False, "⚠️ 拍卖行状态繁忙，请稍后再试。"
+            for uid, info in to_refund.items():
+                amt = int(info.get("amount", 0)) if isinstance(info, dict) else int(info or 0)
+                if amt > 0:
+                    await self.db.add_player_gold(uid, amt, commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        if to_refund:
+            logger.info(f"[loot_auction] 开拍时退还旧托管款 {len(to_refund)} 笔")
+
+        est_value = loot["exp"] + loot["gold"] * 5  # 价值量级参考（修为按灵石 1:5 估算）
+        msg = (
+            f"🔨【天机阁拍卖会】开拍！\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"👹 来源：世界Boss【{boss_name}】战利品\n"
+            f"✨ 拍品：【{loot['name']}】\n"
+            f"📜 「{loot['desc']}」\n"
+            f"💎 落槌可得：修为 {loot['exp']:,} + 灵石 {loot['gold']:,}（价值约 {est_value // 10000} 万灵石当量）\n"
+            f"⏳ 拍期：30 分钟（发送 /拍卖行 查看战况）\n"
+            f"💰 出价即托管灵石，被超越自动退还！\n"
+            f"💡 /竞拍 <金额> 参与竞价（{self.MIN_BID:,} - {self.MAX_BID:,}，价高者得）"
+        )
+        return True, msg
 
     async def _clear_pending_refunds(self):
         """退款完成后清除 pending_refunds 标记（尽力而为，失败由下次开拍兜底）"""
@@ -153,17 +164,25 @@ class LootAuctionManager:
         if not (self.MIN_BID <= amount <= self.MAX_BID):
             return False, f"❌ 出价需在 {self.MIN_BID:,} - {self.MAX_BID:,} 灵石之间。"
 
-        for _ in range(3):
+        # v3.56.0 修复：重读拍卖状态、校验、净额扣款、写入出价放进同一事务
+        # （原实现扣款先执行、CAS 写回再单独提交，失败再单独退款：进程中断/退款失败
+        #  则托管款无注单丢失；且 CAS 重试期间会反复扣款退款）
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
             raw = await self.db.ext.get_system_config(self.STATE_KEY)
             state = self._parse_state(raw)
             now = int(time.time())
             if not state.get("open"):
+                await self.db.conn.rollback()
                 return False, "❌ 当前没有进行中的拍卖。\n💡 世界Boss被击杀后战利品将开拍，留意全服播报。"
             if now >= state.get("end_ts", 0):
+                await self.db.conn.rollback()
                 return False, "⏰ 本场拍卖已截止，等待结算中…\n💡 发送 /拍卖行 查看结果。"
 
             top_uid, top_amt = self._top_bid(state)
             if top_uid and amount < top_amt + self.MIN_INCREMENT:
+                await self.db.conn.rollback()
                 return False, (
                     f"❌ 出价太低！当前最高价 {top_amt:,} 灵石"
                     f"（需至少 {top_amt + self.MIN_INCREMENT:,}）。\n💡 /竞拍 <金额> 加价至少 {self.MIN_INCREMENT:,} 灵石"
@@ -175,15 +194,12 @@ class LootAuctionManager:
             refund = int(my_bid.get("amount", 0)) if my_bid else 0
             net = amount - refund  # 竞价规则保证 amount ≥ 旧价+加价幅度，净额始终为正
 
-            # v3.52.8 修复(托管窄窗)：净额单语句原子过账。旧实现 CAS 落注后才动钱
-            # （两条语句：退款+扣款），CAS 与动钱之间崩溃会给从未托管的注退款；
-            # 两条语句之间余额被并发消费时钳 0 扣款会造成托管短少。
-            # 现改为先净额扣款（条件 WHERE 保证余额充足），CAS 失败再成对退回。
             cursor = await self.db.conn.execute(
                 "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                 (net, player.user_id, net),
             )
             if cursor.rowcount == 0:
+                await self.db.conn.rollback()
                 return False, (
                     f"❌ 灵石不足！出价 {amount:,} 需全额托管"
                     + (f"（退回旧出价 {refund:,} 后需再扣 {net:,}）。" if refund else "。")
@@ -191,25 +207,25 @@ class LootAuctionManager:
 
             bids[player.user_id] = {"amount": amount, "name": player.user_name or player.user_id[:8]}
             new_state = {**state, "bids": bids}
+            await self.db.ext.set_system_config(
+                self.STATE_KEY, json.dumps(new_state, ensure_ascii=False), commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        player.gold = max(0, getattr(player, "gold", 0) - net)
 
-            # CAS：出价记录抢占（失败=他人已抢先出价，退回本笔净托管后重读重试）
-            if not await self.db.ext.syscfg_cas(
-                self.STATE_KEY, json.dumps(new_state, ensure_ascii=False), raw or None
-            ):
-                await self.db.add_player_gold(player.user_id, net)  # 成对回滚，无增发窗口
-                continue
-
-            remain = max(0, state["end_ts"] - now)
-            rank = 1 + sum(1 for u, i in bids.items() if u != player.user_id and i.get("amount", 0) > amount)
-            lines = [
-                f"🔨 竞价成功！【{player.user_name or player.user_id[:8]}】出价 {amount:,} 灵石"
-                f"（已托管{'，退回旧出价 ' + format(refund, ',') + ' 灵石' if refund else ''}）",
-                f"📊 当前排名：第 {rank} 名 · 剩余 {remain // 60} 分 {remain % 60} 秒",
-            ]
-            if top_uid and top_uid != player.user_id:
-                lines.append(f"⚠️ 你已超越前最高价（{top_amt:,}），若被再次超越将自动退款，可继续加价。")
-            return True, "\n".join(lines)
-        return False, "⚠️ 天机阁竞价正酣，手速太快啦，请稍后再试。"
+        remain = max(0, state["end_ts"] - now)
+        rank = 1 + sum(1 for u, i in bids.items() if u != player.user_id and i.get("amount", 0) > amount)
+        lines = [
+            f"🔨 竞价成功！【{player.user_name or player.user_id[:8]}】出价 {amount:,} 灵石"
+            f"（已托管{'，退回旧出价 ' + format(refund, ',') + ' 灵石' if refund else ''}）",
+            f"📊 当前排名：第 {rank} 名 · 剩余 {remain // 60} 分 {remain % 60} 秒",
+        ]
+        if top_uid and top_uid != player.user_id:
+            lines.append(f"⚠️ 你已超越前最高价（{top_amt:,}），若被再次超越将自动退款，可继续加价。")
+        return True, "\n".join(lines)
 
     async def _refund_bids(self, bids: dict):
         """退还全部托管出价款（旧拍卖兜底/结算共用）"""
@@ -224,73 +240,84 @@ class LootAuctionManager:
     async def settle(self) -> str:
         """定时调用（主控 300 秒循环）：到期则落槌结算，返回结算广播文本（空=未到期/未开拍）
         v3.23.0：先退款/发奖，全部完成后才清 bids——中途异常不丢托管款"""
-        state = await self._load_state()
-        if not state.get("open"):
-            return ""
-        now = int(time.time())
-        if now < state.get("end_ts", 0):
-            return ""
+        # v3.56.0 修复：抢占结算权、发放拍品奖励、退还落选者、清空拍卖状态放进同一事务
+        # （原实现 CAS 关闭先提交，随后逐人发奖/退款/多次落盘各自提交：中途失败/崩溃
+        #  则拍品与托管款都可能只处理一半，需靠 pending_refunds 跨场次兜底；且期望值"
+        #  来自事务外旧快照，并发下易失配。现单事务原子完成，消除半结算状态）
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            raw = await self.db.ext.get_system_config(self.STATE_KEY)
+            state = self._parse_state(raw)
+            if not state.get("open"):
+                await self.db.conn.rollback()
+                return ""
+            now = int(time.time())
+            if now < state.get("end_ts", 0):
+                await self.db.conn.rollback()
+                return ""
 
-        loot = state.get("loot", {})
-        loot_name = loot.get("name", "神秘宝物")
-        bids = state.get("bids") or {}
-        ranking = self._ranking(bids)
-
-        # CAS 抢占结算权（把 open 置 False），失败=另一路径已在结算
-        settled = await self.db.ext.syscfg_cas(
-            "loot_auction_state",
-            json.dumps({**state, "open": False}, ensure_ascii=False),
-            json.dumps(state, ensure_ascii=False),
-        )
-        if not settled:
-            return ""
-        # 保留 bids 数据直到退款完成（此时 open 已为 False，不会再有新出价）
-        state["open"] = False
-        await self._save_state(state)
-
-        if not ranking:
-            # 流拍：无人出价即无托管款，无退款处理；清 bids 收尾
-            state["bids"] = {}
-            await self._save_state(state)
-            return (
-                f"🔇【天机阁拍卖会】流拍！\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"拍品【{loot_name}】30 分钟内无人出价，已被天机阁收回封存。"
+            # 抢占结算权（把 open 置 False，基于事务内读到的原文）
+            settled_state = {**state, "open": False}
+            cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+                (json.dumps(settled_state, ensure_ascii=False), now, self.STATE_KEY, raw)
             )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return ""
 
-        win_uid, win_amt, win_name = ranking[0]
-        # v3.52.7 修复(双得/双退)：先从 bids 摘除赢家托管（视为已收讫）再发放拍品；
-        # 落选者每退一笔就从 bids 摘除并落盘。中途崩溃后重开拍时，
-        # pending_refunds 只含未退部分，不会对已收讫/已退款者重复打款。
-        bids.pop(win_uid, None)
-        await self._save_state(state)
+            loot = state.get("loot", {})
+            loot_name = loot.get("name", "神秘宝物")
+            bids = state.get("bids") or {}
+            ranking = self._ranking(bids)
 
-        # 发拍品奖励：修为 + 灵石（拍品奖励与托管款无关，单独发放）
-        winner = await self.db.get_player_by_id(win_uid)
-        if winner:
-            await self.db.add_player_exp(win_uid, int(loot.get("exp", 0)))
-            await self.db.add_player_gold(win_uid, int(loot.get("gold", 0)))
-        else:
-            logger.warning(f"拍卖落槌：赢家 {win_uid} 不存在，拍品奖励未发放（托管款 {win_amt:,} 已收取）")
+            if not ranking:
+                # 流拍：无人出价即无托管款；清 bids 收尾
+                settled_state["bids"] = {}
+                await self.db.ext.set_system_config(
+                    self.STATE_KEY, json.dumps(settled_state, ensure_ascii=False), commit=False
+                )
+                await self.db.conn.commit()
+                return (
+                    f"🔇【天机阁拍卖会】流拍！\n"
+                    f"━━━━━━━━━━━━━━━\n"
+                    f"拍品【{loot_name}】30 分钟内无人出价，已被天机阁收回封存。"
+                )
 
-        lines = [
-            "🔔【天机阁拍卖会】落槌！\n━━━━━━━━━━━━━━━",
-            f"✨ 拍品：【{loot_name}】以 {win_amt:,} 灵石成交！",
-            f"👑 得主：【{win_name}】",
-            f"💎 获得拍品奖励：修为 {loot.get('exp', 0):,} + 灵石 {loot.get('gold', 0):,}（已发放）",
-            f"💸 托管竞价款 {win_amt:,} 灵石已被天机阁收讫（不退还）",
-        ]
-        if len(ranking) > 1:
-            lines.append("━━━━━━━━━━━━━━━")
-            lines.append("📉 以下是落选者的托管退款记录：")
-            for uid, amt, name in ranking[1:]:
-                await self.db.add_player_gold(uid, amt)
-                state["bids"].pop(uid, None)
-                await self._save_state(state)
-                lines.append(f"   ↩️ {name}：退回 {amt:,} 灵石（已到账）")
-        # 全部退款完成后才清 bids
-        state["bids"] = {}
-        await self._save_state(state)
+            win_uid, win_amt, win_name = ranking[0]
+            # 发拍品奖励：修为 + 灵石（事务内挂账）
+            winner = await self.db.get_player_by_id(win_uid)
+            if winner:
+                await self.db.add_player_exp(win_uid, int(loot.get("exp", 0)), commit=False)
+                await self.db.add_player_gold(win_uid, int(loot.get("gold", 0)), commit=False)
+            else:
+                logger.warning(f"拍卖落槌：赢家 {win_uid} 不存在，拍品奖励未发放（托管款 {win_amt:,} 已收取）")
+
+            lines = [
+                "🔔【天机阁拍卖会】落槌！\n━━━━━━━━━━━━━━━",
+                f"✨ 拍品：【{loot_name}】以 {win_amt:,} 灵石成交！",
+                f"👑 得主：【{win_name}】",
+                f"💎 获得拍品奖励：修为 {loot.get('exp', 0):,} + 灵石 {loot.get('gold', 0):,}（已发放）",
+                f"💸 托管竞价款 {win_amt:,} 灵石已被天机阁收讫（不退还）",
+            ]
+            if len(ranking) > 1:
+                lines.append("━━━━━━━━━━━━━━━")
+                lines.append("📉 以下是落选者的托管退款记录：")
+                for uid, amt, name in ranking[1:]:
+                    await self.db.add_player_gold(uid, amt, commit=False)
+                    lines.append(f"   ↩️ {name}：退回 {amt:,} 灵石（已到账）")
+
+            # 全部退款完成后清 bids 与 pending 标记
+            settled_state["bids"] = {}
+            settled_state["pending_refunds"] = {}
+            await self.db.ext.set_system_config(
+                self.STATE_KEY, json.dumps(settled_state, ensure_ascii=False), commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return "\n".join(lines)
 
     async def handle_board(self, event) -> str:

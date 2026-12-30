@@ -23,6 +23,8 @@ class AuctionManager:
             return False, "❌ 上架数量必须大于 0。"
         if price <= 0:
             return False, "❌ 单价必须大于 0。"
+        if price > 1_000_000_000 or price * count > 1_000_000_000_000:
+            return False, "❌ 上架单价/总价过高（单价上限 10 亿灵石）。"
             
         # 检查物品是否真实存在于配置中（防止上架幽灵物品）
         if not self.storage_ring_mgr.has_item(player, item_name, count):
@@ -34,19 +36,44 @@ class AuctionManager:
         if isinstance(item_info, dict) and item_info.get("bound"):
             return False, f"❌【{item_name}】是角色绑定物品，无法上架坊市交易！"
 
-        # 从储物戒扣除物品
-        success, msg = await self.storage_ring_mgr.retrieve_item(player, item_name, count)
-        if not success:
-            return False, f"❌ 扣除物品失败：{msg}"
+        # v3.56.0 修复：扣物与写坊市表放进同一事务（原实现先独立提交扣物再 INSERT，
+        # 中途异常/并发会丢物或凭空多出上架记录）
+        await self.db.begin_immediate()
+        try:
+            seller_fresh = await self.db.get_player_by_id(player.user_id)
+            if not seller_fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家不存在或已被删除。"
+            # 从储物戒扣除物品（事务内挂账，不单独提交）
+            success, msg = await self.storage_ring_mgr.retrieve_item(
+                seller_fresh, item_name, count, external_transaction=True
+            )
+            if not success:
+                await self.db.conn.rollback()
+                return False, f"❌ 扣除物品失败：{msg}"
+            await self.db.update_player_fields(
+                seller_fresh.user_id,
+                storage_ring_items=seller_fresh.storage_ring_items,
+                commit=False
+            )
+            # 写入坊市表
+            now = int(time.time())
+            await self.db.conn.execute(
+                "INSERT INTO auction_items (seller_id, item_name, count, price, create_time) VALUES (?, ?, ?, ?, ?)",
+                (player.user_id, item_name, count, price, now)
+            )
+            await self.db.conn.commit()
+        except Exception as e:
+            await self.db.conn.rollback()
+            logger.error(f"坊市上架异常: {e}")
+            return False, "❌ 上架异常，已取消（物品未扣除），请稍后再试。"
 
-        # 写入坊市表
-        now = int(time.time())
-        await self.db.conn.execute(
-            "INSERT INTO auction_items (seller_id, item_name, count, price, create_time) VALUES (?, ?, ?, ?, ?)",
-            (player.user_id, item_name, count, price, now)
-        )
-        await self.db.conn.commit()
-        
+        # 同步调用方快照（供后续飘字/日志使用）
+        try:
+            player.set_storage_ring_items(seller_fresh.storage_ring_items)
+        except Exception:
+            pass
+
         total = price * count
         return True, f"✅ 上架成功！\n物品：【{item_name}】x{count}\n单价：{price:,} 灵石\n总价：{total:,} 灵石"
 
@@ -183,9 +210,15 @@ class AuctionManager:
                 await self.db.conn.rollback()
                 return False, "❌ 只能下架自己上架的物品。"
 
+            # v3.56.0 修复：事务内重取卖家，避免用装饰器旧快照整列写回储物戒（并发上架/收货会互相覆盖）
+            seller_fresh = await self.db.get_player_by_id(player.user_id)
+            if not seller_fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家不存在或已被删除。"
+
             # 退回储物戒
             success, msg = await self.storage_ring_mgr.store_item(
-                player, item_data["item_name"], item_data["count"], 
+                seller_fresh, item_data["item_name"], item_data["count"], 
                 external_transaction=True, silent=True
             )
             if not success:
@@ -194,7 +227,11 @@ class AuctionManager:
 
             # v3.52.7 修复(下架蒸发)：同 buy_item，返还物品必须在本事务内落库
             await self.db.update_player_fields(
-                player.user_id, storage_ring_items=player.storage_ring_items, commit=False)
+                seller_fresh.user_id, storage_ring_items=seller_fresh.storage_ring_items, commit=False)
+            try:
+                player.set_storage_ring_items(seller_fresh.storage_ring_items)
+            except Exception:
+                pass
 
             await self.db.conn.execute("DELETE FROM auction_items WHERE id = ?", (auction_id,))
             await self.db.conn.commit()

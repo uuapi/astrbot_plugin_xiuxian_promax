@@ -75,29 +75,52 @@ class CheckinMilestoneManager:
         返回奖励提示文本（可为空）。"""
         try:
             user_id = player.user_id
-            count = await self._get_count(user_id) + 1
-            await self.db.ext.set_system_config(
-                f"ckms_{user_id}_{self._month_tag()}", str(count)
-            )
+            tag = self._month_tag()
+            count_key = f"ckms_{user_id}_{tag}"
+            claimed_key = f"ckms_claimed_{user_id}_{tag}"
 
-            claimed = await self._load_claimed(user_id)
-            new_claims = [
-                ms for ms in self.MILESTONES
-                if ms["days"] not in claimed and count >= ms["days"]
-            ]
-            if not new_claims:
-                return ""
+            # v3.56.0 修复：计数、判档、登记已领、发奖放进同一事务
+            # （原实现计数先提交、先发奖后写已领记录：并发签到可重复领同一档，
+            #  中途失败则奖励已发但档位未标记，可反复白嫖）
+            await self.db.ext.ensure_system_config_table()
+            await self.db.begin_immediate()
+            try:
+                raw = await self.db.ext.get_system_config(count_key)
+                count = int(raw) if raw and str(raw).strip().isdigit() else 0
+                count += 1
+                try:
+                    raw_claimed = await self.db.ext.get_system_config(claimed_key)
+                    claimed = json.loads(raw_claimed) if raw_claimed else []
+                    if not isinstance(claimed, list):
+                        claimed = []
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    claimed = []
+                new_claims = [
+                    ms for ms in self.MILESTONES
+                    if ms["days"] not in claimed and count >= ms["days"]
+                ]
+                await self.db.ext.set_system_config(count_key, str(count), commit=False)
+                if not new_claims:
+                    await self.db.conn.commit()
+                    return ""
 
-            msgs = []
-            for ms in new_claims:
-                claimed.append(ms["days"])
-                await self.db.add_player_gold(user_id, ms["gold"])
-                msgs.append(
-                    f"\n🏅【签到里程碑】本月累计签到 {ms['days']} 天！"
-                    f"奖励 {ms['gold']:,} 灵石！"
+                for ms in new_claims:
+                    claimed.append(ms["days"])
+                await self.db.ext.set_system_config(
+                    claimed_key, json.dumps(claimed), commit=False
                 )
-            await self._save_claimed(user_id, claimed)
-            return "".join(msgs)
+                msgs = []
+                for ms in new_claims:
+                    await self.db.add_player_gold(user_id, ms["gold"], commit=False)
+                    msgs.append(
+                        f"\n🏅【签到里程碑】本月累计签到 {ms['days']} 天！"
+                        f"奖励 {ms['gold']:,} 灵石！"
+                    )
+                await self.db.conn.commit()
+                return "".join(msgs)
+            except Exception:
+                await self.db.conn.rollback()
+                raise
         except Exception as e:
             logger.error(f"【签到里程碑】on_checkin 异常: {e}")
             return ""

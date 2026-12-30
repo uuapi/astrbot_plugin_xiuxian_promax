@@ -309,7 +309,7 @@ class XiuXianPlugin(Star):
 
         # v3.34.0 仙途回忆录
         from .managers.memoir_manager import MemoirManager
-        self.memoir_mgr = MemoirManager(self.db)
+        self.memoir_mgr = MemoirManager(self.db, self.config_manager)
         self.memoir_mgr.config_manager = self.config_manager
 
         # v3.35.0 妖兽巢穴入侵
@@ -2605,8 +2605,13 @@ class XiuXianPlugin(Star):
             if ok:
                 yield event.plain_result(f"✅ {note}，【{item_name}】x{count} 已存入储物戒")
             else:
+                # v3.56.0 修复：退还师德改为原子累加，不再整行覆写玩家快照（会冲掉并发变更）
+                await self.db.conn.execute(
+                    "UPDATE players SET virtue_points = virtue_points + ? WHERE user_id = ?",
+                    (goods_cost_ref, player.user_id)
+                )
+                await self.db.conn.commit()
                 player.virtue_points = getattr(player, "virtue_points", 0) + goods_cost_ref
-                await self.db.update_player(player)
                 yield event.plain_result(
                     f"❌ 兑换失败：储物戒已满（{smsg}）\n"
                     f"💰 师德点已退还 {goods_cost_ref}（当前 {player.virtue_points}）。清理储物戒后再试。"

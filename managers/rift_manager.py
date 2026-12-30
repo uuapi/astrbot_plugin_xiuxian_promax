@@ -186,7 +186,12 @@ class RiftManager:
         # 5. 设置探索状态，存储秘境ID
         scheduled_time = int(time.time()) + self.explore_duration
         extra_data = {"rift_id": rift_id, "rift_level": rift.rift_level}
-        await self.db.ext.set_user_busy(user_id, UserStatus.EXPLORING, scheduled_time, extra_data)
+        # v3.56.0 修复：空闲→探索改原子抢占（原实现先查状态再写入，并发双开时
+        # 后写者会覆盖先进入的秘境数据，先进入的那次探索悬空）
+        if not await self.db.ext.claim_user_busy_if_idle(
+            user_id, UserStatus.EXPLORING, scheduled_time, extra_data
+        ):
+            return False, "❌ 你当前正忙于其他事务，无法探索秘境！"
         
         return True, f"✨ 你进入了『{rift.rift_name}』！探索需要 {self.explore_duration//60} 分钟。\n使用 /完成探索 领取奖励"
     

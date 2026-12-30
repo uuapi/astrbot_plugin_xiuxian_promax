@@ -86,34 +86,37 @@ class DaoBetManager:
                 continue
 
             if not state.get("settled"):
-                # CAS 抢占结算权
-                claimed = await self.db.ext.syscfg_cas(
-                    key, json.dumps({**state, "settled": True}, ensure_ascii=False), raw
-                )
-                if not claimed:
-                    continue
-                state = {**state, "settled": True}
+                # v3.56.0 修复：把 pending_payouts / paid / sweep_ts 与 settled 一次性写入同一 CAS。
+                # 原实现先 CAS settled=True 再单独写 pending，期间补发路径可介入并与首轮同时发奖。
                 total = int(state.get("red_pool", 0)) + int(state.get("blue_pool", 0))
-                if total <= 0:
-                    continue
                 win_side = "red" if random.random() < 0.5 else "blue"
                 win_pool = int(state.get(f"{win_side}_pool", 0))
                 prize_pool = int(total * (1 - self.HOUSE_CUT))
-                date_str = state.get("date", "?")
-
-                results.append(f"🎲【天道盘 · {date_str}】开盤！天意落在【{'赤龙' if win_side == 'red' else '玄虎'}】！")
-                if win_pool <= 0:
-                    results.append("💸 押中者：无。总奖池被天道收讫（全押错了……）")
-                    continue
-                # 待发清单落盘（断点续发的依据）
                 pending = {
                     uid: {"amount": int(b.get("amount", 0)), "name": b.get("name", uid[:8])}
                     for uid, b in (state.get("bets") or {}).items()
                     if b.get("side") == win_side and int(b.get("amount", 0)) > 0
+                } if total > 0 and win_pool > 0 else {}
+                new_state = {
+                    **state, "settled": True,
+                    "pending_payouts": pending, "paid": {},
+                    "win_side": win_side, "win_pool": win_pool, "prize_pool": prize_pool,
+                    "sweep_ts": int(time.time()) if pending else 0,
                 }
-                state = {**state, "pending_payouts": pending, "paid": {},
-                         "win_side": win_side, "win_pool": win_pool, "prize_pool": prize_pool}
-                await self.db.ext.set_system_config(key, json.dumps(state, ensure_ascii=False))
+                # CAS 抢占结算权（new_state != state，满足 CAS 语义）
+                claimed = await self.db.ext.syscfg_cas(
+                    key, json.dumps(new_state, ensure_ascii=False), raw
+                )
+                if not claimed:
+                    continue
+                state = new_state
+                if total <= 0:
+                    continue
+                date_str = state.get("date", "?")
+                results.append(f"🎲【天道盘 · {date_str}】开盤！天意落在【{'赤龙' if win_side == 'red' else '玄虎'}】！")
+                if win_pool <= 0:
+                    results.append("💸 押中者：无。总奖池被天道收讫（全押错了……）")
+                    continue
                 results.append(f"💰 总奖池 {total:,} 灵石（天道抽成 {int(self.HOUSE_CUT * 100)}%）")
             else:
                 # 补发路径：已结算但 pending 未清（上次发放中途崩溃）

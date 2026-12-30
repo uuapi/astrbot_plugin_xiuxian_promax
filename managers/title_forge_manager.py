@@ -8,6 +8,7 @@
 - 状态不落新表：称号图鉴仍在 permanent_bonus["titles"]，由 TitleManager 统一管理
 """
 
+import asyncio
 import random
 import time
 from typing import Tuple, List
@@ -51,7 +52,34 @@ class TitleForgeManager:
 
     async def forge(self, player: Player, name1: str, name2: str, name3: str) -> Tuple[bool, str]:
         """/称号熔炼 <名1> <名2> <名3>"""
-        owned = self._owned_titles(player)
+        # v3.56.0 修复：整个"重读图鉴→校验材料→消耗/授予→（失败）发安慰奖"放进同一事务
+        # （原实现基于调用方旧快照读改写 permanent_bonus：并发下同一称号可被重复消耗、
+        #  也会覆盖他处刚写入的称号/天赋；失败分支"写回称号"与"发灵石"还分两次提交）
+        db = self.db
+        gate = getattr(db.conn, "_gate", None)
+        in_tx = getattr(gate, "_owner", None) is asyncio.current_task()
+        if not in_tx:
+            await db.begin_immediate()
+        try:
+            fresh = await db.get_player_by_id(player.user_id)
+            if fresh is None:
+                result = (False, "❌ 玩家数据不存在，无法熔炼。")
+            else:
+                result = await self._forge_locked(fresh, name1, name2, name3)
+            if not in_tx:
+                await db.conn.commit()
+        except Exception:
+            if not in_tx:
+                await db.conn.rollback()
+            raise
+        if fresh is not None:
+            player.permanent_bonus = fresh.permanent_bonus
+            player.gold = fresh.gold
+        return result
+
+    async def _forge_locked(self, fresh: Player, name1: str, name2: str, name3: str) -> Tuple[bool, str]:
+        """事务内执行熔炼（所有写均 commit=False，由 forge 统一提交/回滚）"""
+        owned = self._owned_titles(fresh)
 
         # 容错匹配（去空格/@）
         def match(raw: str):
@@ -92,18 +120,22 @@ class TitleForgeManager:
             # ===== 成功：移除三个材料，授予随机一个高阶称号 =====
             for n in names:
                 owned.pop(n, None)
-            self.title_mgr._save_owned(player, owned)
+            self.title_mgr._save_owned(fresh, owned)
             new_name = random.choice(upper_pool)
-            ok, grant_msg = self.title_mgr.grant(player, new_name)
+            ok, grant_msg = self.title_mgr.grant(fresh, new_name)
             if not ok:
                 # 图鉴池异常（理论不可达，upper_pool 已过滤）：退回三个称号
                 for n in names:
                     owned[n] = owned.get(n, 0.0) or time.time()
-                self.title_mgr._save_owned(player, owned)
-                await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
+                self.title_mgr._save_owned(fresh, owned)
+                await self.db.update_player_fields(
+                    fresh.user_id, permanent_bonus=fresh.permanent_bonus, commit=False
+                )
                 return False, "❌ 熔炼失败：高一品阶图鉴已满，材料已退回。"
-            # 落库 permanent_bonus（grant 已改内存）
-            await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
+            # 落库 permanent_bonus（仅此字段，事务内挂账）
+            await self.db.update_player_fields(
+                fresh.user_id, permanent_bonus=fresh.permanent_bonus, commit=False
+            )
             t = self.title_mgr.titles.get(new_name, {})
             stats = t.get("stats", {}) or {}
             stats_txt = self.title_mgr._format_stats(stats) if hasattr(self.title_mgr, "_format_stats") else str(stats)
@@ -115,12 +147,15 @@ class TitleForgeManager:
                 f"💡 加成自动按最高品阶生效，/称号图鉴 可查看。"
             )
         else:
-            # ===== 失败：随机损失 1 个材料，另两个保留，发安慰奖 =====
+            # ===== 失败：随机损失 1 个材料，另两个保留，发安慰奖（同一事务） =====
             lost = random.choice(names)
             owned.pop(lost, None)
-            self.title_mgr._save_owned(player, owned)
-            await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
-            await self.db.add_player_gold(player.user_id, self.COMFORT_GOLD)
+            self.title_mgr._save_owned(fresh, owned)
+            await self.db.update_player_fields(
+                fresh.user_id, permanent_bonus=fresh.permanent_bonus, commit=False
+            )
+            await self.db.add_player_gold(fresh.user_id, self.COMFORT_GOLD, commit=False)
+            fresh.gold = int(getattr(fresh, "gold", 0) or 0) + self.COMFORT_GOLD
             return False, (
                 f"💥 熔炼失败！丹炉轰然炸裂，气浪四溢……\n"
                 f"╾ 称号【{lost}】在炸炉中化为齑粉，永久损失！\n"

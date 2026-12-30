@@ -154,14 +154,42 @@ class SectRaidManager:
             exp=player.experience, effects=effects, element=element,
         )
         result = cm.player_vs_boss(p_stats, boss_stats)
-        raw_damage = int(result.get("damage_to_boss", 0) or 0)
-        if raw_damage <= 0:
-            raw_damage = max(1, int(p_stats.atk * 2))
+        # v3.56.0 修复：player_vs_boss 返回 boss_final_hp（部分调用/测试桩只给
+        # damage_to_boss），优先按 Boss 血池实际损失计算伤害，兼容两种返回；
+        # 不再用 atk*2 兜底（原实现让五行/装备/暴击/连击全部无效）
+        raw_damage = 0
+        try:
+            if result.get("boss_final_hp") is not None:
+                boss_final_hp = max(0, int(result.get("boss_final_hp") or 0))
+                raw_damage = max(0, max_hp - boss_final_hp)
+            elif result.get("damage_to_boss") is not None:
+                raw_damage = max(0, int(result.get("damage_to_boss") or 0))
+        except (TypeError, ValueError):
+            raw_damage = 0
 
-        # 原子扣血池（钳 0）：实际生效伤害 = 扣减前后差值
-        before = await self.db.ext.syscfg_get_number(self._hp_key(sect_id))
-        after = await self.db.ext.syscfg_adjust_number(self._hp_key(sect_id), -raw_damage)
-        applied = min(raw_damage, before)
+        # 原子扣血池（事务内完成"读 → 扣 → 记账"，实际生效伤害 = 扣减前后差值）
+        hp_key = self._hp_key(sect_id)
+        await self.db.begin_immediate()
+        try:
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (hp_key,)
+            ) as cur:
+                row = await cur.fetchone()
+            try:
+                before = max(0, int(row[0])) if row and row[0] not in (None, "") else 0
+            except (TypeError, ValueError):
+                before = 0
+            after = max(0, before - raw_damage)
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (hp_key, str(after), int(time.time()))
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        applied = before - after
 
         # 记录个人伤害（原子累加）
         my_total = await self.db.ext.syscfg_adjust_number(self._dmg_prefix(sect_id) + uid, applied)

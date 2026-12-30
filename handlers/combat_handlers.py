@@ -27,10 +27,14 @@ class CombatHandlers:
         if not self.ladder_mgr:
             return ""
         try:
-            if winner_id is None or winner_id not in (user_id,):
-                outcome = "draw" if winner_id is None else "lose"
-            else:
+            # v3.56.0 修复：平局时 combat_manager 返回的 winner 是字符串"平局"而非 None，
+            # 原判断只认 None，导致平局被误记为 lose 扣天梯分
+            if winner_id is None or winner_id == "平局":
+                outcome = "draw"
+            elif winner_id == user_id:
                 outcome = "win"
+            else:
+                outcome = "lose"
             return await self.ladder_mgr.record(user_id, outcome, duel)
         except Exception:
             return ""
@@ -251,7 +255,8 @@ class CombatHandlers:
             wk = _t.strftime('%G-W%V')
             if result['winner'] == user_id:
                 await self.db.ext.syscfg_adjust_number(f"weekly_duel_win_{user_id}_{wk}", 1)
-            elif result['winner']:
+            elif result['winner'] and result['winner'] != "平局":
+                # v3.56.0 修复：平局（winner="平局"）不再被误记入败场
                 await self.db.ext.syscfg_adjust_number(f"weekly_duel_lose_{user_id}_{wk}", 1)
         except Exception:
             pass

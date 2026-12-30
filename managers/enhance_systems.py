@@ -101,21 +101,29 @@ class MailboxManager:
 
     async def send(self, user_id: str, sender: str, content: str):
         """投递信件（事件发生点调用）"""
-        raw = await self.db.ext.get_system_config(self._key(user_id))
-        mails = []
-        if raw:
-            try:
-                mails = json.loads(raw)
-            except Exception:
+        # v3.56.0 修复：改 CAS 重试写入（原实现读-改-写 mailbox JSON，并发投递/同时
+        # 查看标已读时会互相覆盖，信件丢失或已读状态回退）
+        key = self._key(user_id)
+        await self.db.ext.ensure_system_config_table()
+        for _ in range(5):
+            raw = await self.db.ext.get_system_config(key)
+            mails = []
+            if raw:
+                try:
+                    mails = json.loads(raw)
+                except Exception:
+                    mails = []
+            if not isinstance(mails, list):
                 mails = []
-        mails.append({
-            "from": sender,
-            "content": content,
-            "time": int(time.time()),
-            "read": False,
-        })
-        mails = mails[-self.MAX_MAIL:]  # 最多保留20封
-        await self.db.ext.set_system_config(self._key(user_id), json.dumps(mails, ensure_ascii=False))
+            mails.append({
+                "from": sender,
+                "content": content,
+                "time": int(time.time()),
+                "read": False,
+            })
+            mails = mails[-self.MAX_MAIL:]  # 最多保留20封
+            if await self.db.ext.syscfg_cas(key, json.dumps(mails, ensure_ascii=False), raw if raw else None):
+                return
 
     async def view(self, player: Player) -> str:
         raw = await self.db.ext.get_system_config(self._key(player.user_id))
@@ -137,10 +145,25 @@ class MailboxManager:
             lines.append(f"   {m['content']}")
         lines.append("━━━━━━━━━━━━━━━")
         lines.append("💡 全部已标记为已读")
-        # 标记已读
-        for m in mails:
-            m["read"] = True
-        await self.db.ext.set_system_config(self._key(player.user_id), json.dumps(mails, ensure_ascii=False))
+        # v3.56.0 修复：标记已读改 CAS 重试（原实现用展示时的旧快照整段覆盖邮箱：
+        # 查看期间新到的信件会被清掉，"未读"也会被旧快照写回）
+        key = self._key(player.user_id)
+        await self.db.ext.ensure_system_config_table()
+        for _ in range(5):
+            raw = await self.db.ext.get_system_config(key)
+            if not raw:
+                break
+            try:
+                cur = json.loads(raw)
+            except Exception:
+                break
+            if not isinstance(cur, list):
+                break
+            for m in cur:
+                if isinstance(m, dict):
+                    m["read"] = True
+            if await self.db.ext.syscfg_cas(key, json.dumps(cur, ensure_ascii=False), raw):
+                break
         return "\n".join(lines)
 
 

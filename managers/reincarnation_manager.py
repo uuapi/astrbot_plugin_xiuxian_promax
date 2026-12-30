@@ -66,89 +66,101 @@ class ReincarnationManager:
         except Exception:
             pass
         
-        # 读取旧有的永久加成（仙缘商店买的、传家宝等）
+        # v3.56.0 修复：事务内重读最新 permanent_bonus（保留他处写入的称号/天赋/图鉴加成），
+        # 轮回复位写回与附属产业清理放进同一事务（原实现先更新玩家自动提交、再单独删产业，
+        # 且永久加成取自旧快照，会覆盖并发写入的称号等内容）
+        await self.db.begin_immediate()
         try:
-            bonus_data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
+            fresh = await self.db.get_player_by_id(player.user_id)
+            raw_bonus = fresh.permanent_bonus if fresh else player.permanent_bonus
+            try:
+                bonus_data = json.loads(raw_bonus) if raw_bonus else {}
+            except Exception:
+                bonus_data = {}
+            if not isinstance(bonus_data, dict):
+                bonus_data = {}
+
+            # 写入传家宝封印
+            if heirloom_data:
+                bonus_data["heirloom"] = heirloom_data
+            else:
+                bonus_data.pop("heirloom", None)
+
+            # 执行飞升重置
+            player.level_index = 0
+            player.experience = 0
+            player.gold = 1000
+            player.hp = 0
+            player.mp = 0
+            player.atk = 0
+            player.atkpractice = 0
+            player.spiritual_qi = 100
+            player.max_spiritual_qi = 1000
+            player.blood_qi = 0
+            player.max_blood_qi = 0
+            player.magic_damage = 10
+            player.physical_damage = 10
+            player.magic_defense = 5
+            player.physical_defense = 5
+            player.mental_power = 100
+
+            player.weapon = ""
+            player.armor = ""
+            player.main_technique = ""
+            player.set_techniques_list([])
+
+            player.set_storage_ring_items({})
+            player.set_pills_inventory({})
+            player.active_pill_effects = "[]"
+            player.permanent_pill_gains = "{}"
+
+            player.tutorial_step = 0
+            player.reincarnation_count += 1
+            player.fate_points += earned_points
+
+            # 保存永久加成（含传家宝）——字段级写回，事务内挂账
+            player.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
+            await self.db.update_player_fields(
+                player.user_id,
+                level_index=player.level_index,
+                experience=player.experience,
+                gold=player.gold,
+                hp=player.hp,
+                mp=player.mp,
+                atk=player.atk,
+                atkpractice=player.atkpractice,
+                spiritual_qi=player.spiritual_qi,
+                max_spiritual_qi=player.max_spiritual_qi,
+                blood_qi=player.blood_qi,
+                max_blood_qi=player.max_blood_qi,
+                magic_damage=player.magic_damage,
+                physical_damage=player.physical_damage,
+                magic_defense=player.magic_defense,
+                physical_defense=player.physical_defense,
+                mental_power=player.mental_power,
+                weapon=player.weapon,
+                armor=player.armor,
+                main_technique=player.main_technique,
+                techniques=player.techniques,
+                storage_ring_items=player.storage_ring_items,
+                pills_inventory=player.pills_inventory,
+                active_pill_effects=player.active_pill_effects,
+                permanent_pill_gains=player.permanent_pill_gains,
+                tutorial_step=player.tutorial_step,
+                reincarnation_count=player.reincarnation_count,
+                fate_points=player.fate_points,
+                permanent_bonus=player.permanent_bonus,
+                commit=False,
+            )
+
+            # 强制清理附属产业（同事务）
+            await self.db.conn.execute("DELETE FROM blessed_lands WHERE user_id = ?", (player.user_id,))
+            await self.db.conn.execute("DELETE FROM spirit_farms WHERE user_id = ?", (player.user_id,))
+            await self.db.conn.execute("UPDATE spirit_eyes SET owner_id = NULL, owner_name = NULL, claim_time = NULL WHERE owner_id = ?", (player.user_id,))
+            await self.db.conn.commit()
         except Exception:
-            bonus_data = {}
-        
-        # 写入传家宝封印
-        if heirloom_data:
-            bonus_data["heirloom"] = heirloom_data
-        else:
-            bonus_data.pop("heirloom", None)
-        
-        # 执行飞升重置
-        player.level_index = 0
-        player.experience = 0
-        player.gold = 1000
-        player.hp = 0
-        player.mp = 0
-        player.atk = 0
-        player.atkpractice = 0
-        player.spiritual_qi = 100
-        player.max_spiritual_qi = 1000
-        player.blood_qi = 0
-        player.max_blood_qi = 0
-        player.magic_damage = 10
-        player.physical_damage = 10
-        player.magic_defense = 5
-        player.physical_defense = 5
-        player.mental_power = 100
-        
-        player.weapon = ""
-        player.armor = ""
-        player.main_technique = ""
-        player.set_techniques_list([])
-        
-        player.set_storage_ring_items({})
-        player.set_pills_inventory({})
-        player.active_pill_effects = "[]"
-        player.permanent_pill_gains = "{}"
-        
-        player.tutorial_step = 0
-        player.reincarnation_count += 1
-        player.fate_points += earned_points
-
-        # 保存永久加成（含传家宝）——字段级写回，仅覆盖轮回确实要重置的列
-        player.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
-        await self.db.update_player_fields(
-            player.user_id,
-            level_index=player.level_index,
-            experience=player.experience,
-            gold=player.gold,
-            hp=player.hp,
-            mp=player.mp,
-            atk=player.atk,
-            atkpractice=player.atkpractice,
-            spiritual_qi=player.spiritual_qi,
-            max_spiritual_qi=player.max_spiritual_qi,
-            blood_qi=player.blood_qi,
-            max_blood_qi=player.max_blood_qi,
-            magic_damage=player.magic_damage,
-            physical_damage=player.physical_damage,
-            magic_defense=player.magic_defense,
-            physical_defense=player.physical_defense,
-            mental_power=player.mental_power,
-            weapon=player.weapon,
-            armor=player.armor,
-            main_technique=player.main_technique,
-            techniques=player.techniques,
-            storage_ring_items=player.storage_ring_items,
-            pills_inventory=player.pills_inventory,
-            active_pill_effects=player.active_pill_effects,
-            permanent_pill_gains=player.permanent_pill_gains,
-            tutorial_step=player.tutorial_step,
-            reincarnation_count=player.reincarnation_count,
-            fate_points=player.fate_points,
-            permanent_bonus=player.permanent_bonus,
-        )
-
-        # 强制清理附属产业
-        await self.db.conn.execute("DELETE FROM blessed_lands WHERE user_id = ?", (player.user_id,))
-        await self.db.conn.execute("DELETE FROM spirit_farms WHERE user_id = ?", (player.user_id,))
-        await self.db.conn.execute("UPDATE spirit_eyes SET owner_id = NULL, owner_name = NULL, claim_time = NULL WHERE owner_id = ?", (player.user_id,))
-        await self.db.conn.commit()
+            await self.db.conn.rollback()
+            raise
         
         seal_msg = f"\n🔒 你的【{heirloom_name}】已被封印为传家宝，静待重见天日。" if heirloom_name else ""
         
@@ -168,29 +180,64 @@ class ReincarnationManager:
 
     async def unseal_heirloom(self, player: Player) -> tuple[bool, str]:
         """解封传家宝"""
+        # v3.56.0 修复：事务内重读传家宝/境界与最新 permanent_bonus，入库物品与清除封印标记
+        # 放进同一事务（原实现先入库提交、再基于旧快照整段写回 permanent_bonus：失败/并发
+        # 会出现物品到手但封印仍在（可再解封一次），或覆盖他处写入的称号/天赋）
+        await self.db.begin_immediate()
         try:
-            bonus_data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在。"
+            try:
+                bonus_data = json.loads(fresh.permanent_bonus) if fresh.permanent_bonus else {}
+            except Exception:
+                bonus_data = {}
+            if not isinstance(bonus_data, dict):
+                bonus_data = {}
+
+            heirloom = bonus_data.get("heirloom")
+            if not heirloom or not heirloom.get("sealed"):
+                await self.db.conn.rollback()
+                return False, "❌ 你没有处于封印状态的传家宝。"
+
+            # 限制解封境界（筑基期 level_index >= 3）
+            if fresh.level_index < 3:
+                await self.db.conn.rollback()
+                return False, "❌ 解封传家宝需要至少达到【筑基期】！请继续努力修行。"
+
+            heirloom_name = heirloom.get("name")
+            try:
+                success, msg = await self.storage_ring_mgr.store_item(
+                    fresh, heirloom_name, 1, silent=True, external_transaction=True
+                )
+            except TypeError:
+                # 测试桩/旧签名兼容：不接受 external_transaction
+                success, msg = await self.storage_ring_mgr.store_item(
+                    fresh, heirloom_name, 1, silent=True
+                )
+            if not success:
+                await self.db.conn.rollback()
+                return False, f"❌ 解封失败：你的储物戒已满或无法存入。\n{msg}"
+
+            bonus_data.pop("heirloom", None)
+            fresh.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
+            await self.db.update_player_fields(
+                fresh.user_id,
+                permanent_bonus=fresh.permanent_bonus,
+                storage_ring_items=fresh.storage_ring_items,
+                commit=False,
+            )
+            await self.db.conn.commit()
         except Exception:
-            bonus_data = {}
-            
-        heirloom = bonus_data.get("heirloom")
-        if not heirloom or not heirloom.get("sealed"):
-            return False, "❌ 你没有处于封印状态的传家宝。"
+            await self.db.conn.rollback()
+            raise
 
-        # 限制解封境界（筑基期 level_index >= 3）
-        if player.level_index < 3:
-            return False, "❌ 解封传家宝需要至少达到【筑基期】！请继续努力修行。"
-            
-        heirloom_name = heirloom.get("name")
-        success, msg = await self.storage_ring_mgr.store_item(player, heirloom_name, 1, silent=True)
-        if not success:
-            return False, f"❌ 解封失败：你的储物戒已满或无法存入。\n{msg}"
-            
-        bonus_data.pop("heirloom", None)
-        player.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
-        # v3.25.5：只写受影响字段，不再整行覆写并发变更
-        await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
-
+        player.permanent_bonus = fresh.permanent_bonus
+        try:
+            player.set_storage_ring_items(fresh.storage_ring_items)
+        except Exception:
+            pass
         return True, f"✨ 传家宝解封成功！【{heirloom_name}】已存入你的储物戒。"
 
     async def buy_fate_shop_item(self, player: Player, item_id: int) -> tuple[bool, str]:
@@ -202,50 +249,84 @@ class ReincarnationManager:
             return False, "❌ 无效的商品编号。"
         cost = costs[item_id]
 
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET fate_points = fate_points - ? WHERE user_id = ? AND fate_points >= ?",
-            (cost, player.user_id, cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 仙缘点不足，需要 {cost} 点。"
-        player.fate_points = max(0, player.fate_points - cost)
-
+        # v3.56.0 修复：扣仙缘点、效果发放、permanent_bonus 改动放进同一事务，
+        # 并事务内重读最新 permanent_bonus（原实现扣点先提交，再基于旧快照整段写回：
+        # 中途失败白扣点，并发覆盖他处写入的称号/天赋/图鉴加成）
+        await self.db.begin_immediate()
         try:
-            bonus_data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
-        except Exception:
-            bonus_data = {}
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在。"
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET fate_points = fate_points - ? WHERE user_id = ? AND fate_points >= ?",
+                (cost, player.user_id, cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 仙缘点不足，需要 {cost} 点。"
+            fresh.fate_points = max(0, int(fresh.fate_points or 0) - cost)
 
-        if item_id == 1:
-            # 1. 修炼加速
-            current_mult = bonus_data.get("global_cultivation_multiplier", 0.0)
-            bonus_data["global_cultivation_multiplier"] = current_mult + 0.1
-            msg = "🌟 兑换成功！你的闭关修炼速度永久提升了 10%。"
+            try:
+                bonus_data = json.loads(fresh.permanent_bonus) if fresh.permanent_bonus else {}
+            except Exception:
+                bonus_data = {}
+            if not isinstance(bonus_data, dict):
+                bonus_data = {}
 
-        elif item_id == 2:
-            # 2. 初始灵石
-            await self.db.add_player_gold(player.user_id, 10000)
-            msg = "💰 兑换成功！你获得了 10,000 灵石。"
+            if item_id == 1:
+                # 1. 修炼加速
+                current_mult = bonus_data.get("global_cultivation_multiplier", 0.0)
+                bonus_data["global_cultivation_multiplier"] = current_mult + 0.1
+                msg = "🌟 兑换成功！你的闭关修炼速度永久提升了 10%。"
 
-        else:
-            # 3. 大道馈赠（全属性）：定向增量更新
-            await self.db.conn.execute(
-                """UPDATE players SET
-                       mental_power = mental_power + 100,
-                       max_spiritual_qi = max_spiritual_qi + 100,
-                       max_blood_qi = max_blood_qi + 100,
-                       magic_damage = magic_damage + 20,
-                       physical_damage = physical_damage + 20,
-                       magic_defense = magic_defense + 10,
-                       physical_defense = physical_defense + 10
-                   WHERE user_id = ?""",
-                (player.user_id,)
+            elif item_id == 2:
+                # 2. 初始灵石
+                await self.db.add_player_gold(fresh.user_id, 10000, commit=False)
+                fresh.gold = int(fresh.gold or 0) + 10000
+                msg = "💰 兑换成功！你获得了 10,000 灵石。"
+
+            else:
+                # 3. 大道馈赠（全属性）：定向增量更新
+                await self.db.conn.execute(
+                    """UPDATE players SET
+                           mental_power = mental_power + 100,
+                           max_spiritual_qi = max_spiritual_qi + 100,
+                           max_blood_qi = max_blood_qi + 100,
+                           magic_damage = magic_damage + 20,
+                           physical_damage = physical_damage + 20,
+                           magic_defense = magic_defense + 10,
+                           physical_defense = physical_defense + 10
+                       WHERE user_id = ?""",
+                    (fresh.user_id,)
+                )
+                fresh.mental_power = int(fresh.mental_power or 0) + 100
+                fresh.max_spiritual_qi = int(fresh.max_spiritual_qi or 0) + 100
+                fresh.max_blood_qi = int(fresh.max_blood_qi or 0) + 100
+                fresh.magic_damage = int(fresh.magic_damage or 0) + 20
+                fresh.physical_damage = int(fresh.physical_damage or 0) + 20
+                fresh.magic_defense = int(fresh.magic_defense or 0) + 10
+                fresh.physical_defense = int(fresh.physical_defense or 0) + 10
+                msg = "✨ 兑换成功！大道之力加身，你的各项基础属性获得了永久提升！"
+
+            fresh.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
+            await self.db.update_player_fields(
+                fresh.user_id, permanent_bonus=fresh.permanent_bonus, commit=False
             )
             await self.db.conn.commit()
-            msg = "✨ 兑换成功！大道之力加身，你的各项基础属性获得了永久提升！"
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
-        player.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
-        await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
+        if item_id == 3 and hasattr(player, "__dict__"):
+            for _f in ("mental_power", "max_spiritual_qi", "max_blood_qi", "magic_damage",
+                       "physical_damage", "magic_defense", "physical_defense", "gold"):
+                try:
+                    setattr(player, _f, getattr(fresh, _f))
+                except Exception:
+                    pass
+        player.fate_points = fresh.fate_points
+        player.permanent_bonus = fresh.permanent_bonus
         return True, f"{msg}\n当前剩余仙缘点：{player.fate_points}"
 
     # ===== v3.50.0 仙缘突破卷 =====
@@ -256,24 +337,43 @@ class ReincarnationManager:
 
     async def buy_bt_charge(self, player: Player) -> Tuple[bool, str]:
         """购买仙缘突破卷：条件原子扣仙缘点，permanent_bonus["bt_charges"] 累加"""
+        # v3.56.0 修复：事务内重读突破卷张数与最新 permanent_bonus，扣点与张数+1 同事务
+        # （原实现先扣点提交，再基于旧快照整段写回：并发可超囤、覆盖他处称号/天赋）
+        await self.db.begin_immediate()
         try:
-            bonus_data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在。"
+            try:
+                bonus_data = json.loads(fresh.permanent_bonus) if fresh.permanent_bonus else {}
+            except Exception:
+                bonus_data = {}
+            if not isinstance(bonus_data, dict):
+                bonus_data = {}
+            charges = int(bonus_data.get("bt_charges", 0))
+            if charges >= self.BT_CHARGE_MAX:
+                await self.db.conn.rollback()
+                return False, f"❌ 突破卷已囤满（{charges}/{self.BT_CHARGE_MAX}），先去 /突破 消耗吧！"
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET fate_points = fate_points - ? WHERE user_id = ? AND fate_points >= ?",
+                (self.BT_CHARGE_COST, fresh.user_id, self.BT_CHARGE_COST)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 仙缘点不足！每张突破卷需 {self.BT_CHARGE_COST} 点（当前 {player.fate_points}）。"
+            fresh.fate_points = max(0, int(fresh.fate_points or 0) - self.BT_CHARGE_COST)
+            bonus_data["bt_charges"] = charges + 1
+            fresh.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
+            await self.db.update_player_fields(
+                fresh.user_id, permanent_bonus=fresh.permanent_bonus, commit=False
+            )
+            await self.db.conn.commit()
         except Exception:
-            bonus_data = {}
-        charges = int(bonus_data.get("bt_charges", 0))
-        if charges >= self.BT_CHARGE_MAX:
-            return False, f"❌ 突破卷已囤满（{charges}/{self.BT_CHARGE_MAX}），先去 /突破 消耗吧！"
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET fate_points = fate_points - ? WHERE user_id = ? AND fate_points >= ?",
-            (self.BT_CHARGE_COST, player.user_id, self.BT_CHARGE_COST)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 仙缘点不足！每张突破卷需 {self.BT_CHARGE_COST} 点（当前 {player.fate_points}）。"
-        player.fate_points = max(0, player.fate_points - self.BT_CHARGE_COST)
-        bonus_data["bt_charges"] = charges + 1
-        player.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
-        await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
+            await self.db.conn.rollback()
+            raise
+        player.fate_points = fresh.fate_points
+        player.permanent_bonus = fresh.permanent_bonus
         return True, (
             f"📜 仙缘突破卷购买成功！（{charges + 1}/{self.BT_CHARGE_MAX}）\n"
             f"💰 消耗仙缘点 {self.BT_CHARGE_COST}\n"
@@ -295,13 +395,40 @@ class ReincarnationManager:
     async def consume_bt_charge(db, player: Player) -> Tuple[float, str]:
         """突破时消耗一张突破卷。返回 (加成, 提示)；无卷返回 (0.0, "")"""
         try:
-            data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
-            charges = int(data.get("bt_charges", 0))
-            if charges <= 0:
-                return 0.0, ""
-            data["bt_charges"] = charges - 1
-            player.permanent_bonus = json.dumps(data, ensure_ascii=False)
-            await db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
+            import asyncio as _asyncio
+            gate = getattr(db.conn, "_gate", None)
+            in_tx = getattr(gate, "_owner", None) is _asyncio.current_task()
+            if not in_tx:
+                await db.begin_immediate()
+            try:
+                # v3.56.0 修复：事务内重读最新 permanent_bonus 再扣卷（原实现基于旧快照
+                # 整段写回，并发下同一张卷可被重复消耗，或覆盖刚写入的称号/天赋/图鉴加成）
+                fresh = await db.get_player_by_id(player.user_id)
+                if fresh is None:
+                    if not in_tx:
+                        await db.conn.rollback()
+                    return 0.0, ""
+                try:
+                    data = json.loads(fresh.permanent_bonus) if fresh.permanent_bonus else {}
+                except Exception:
+                    data = {}
+                if not isinstance(data, dict):
+                    data = {}
+                charges = int(data.get("bt_charges", 0))
+                if charges <= 0:
+                    if not in_tx:
+                        await db.conn.rollback()
+                    return 0.0, ""
+                data["bt_charges"] = charges - 1
+                fresh.permanent_bonus = json.dumps(data, ensure_ascii=False)
+                player.permanent_bonus = fresh.permanent_bonus
+                await db.update_player_fields(
+                    fresh.user_id, permanent_bonus=fresh.permanent_bonus, commit=(not in_tx)
+                )
+            except Exception:
+                if not in_tx:
+                    await db.conn.rollback()
+                raise
             return 0.08, f"\n📜 仙缘突破卷生效！成功率 +8%（剩余 {charges - 1} 张）"
         except Exception:
             return 0.0, ""
@@ -362,33 +489,65 @@ class ReincarnationManager:
         if player.fate_points < cost:
             return False, f"❌ 仙缘点不足！参悟【{name}】第 {lv + 1} 层需 {cost} 点（当前 {player.fate_points}）。"
 
-        # 条件原子扣仙缘点
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET fate_points = fate_points - ? WHERE user_id = ? AND fate_points >= ?",
-            (cost, player.user_id, cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 仙缘点不足！参悟【{name}】第 {lv + 1} 层需 {cost} 点。"
-        player.fate_points = max(0, player.fate_points - cost)
-
-        # 属性原子增量
+        # v3.56.0 修复：事务内重读天赋等级/最新 permanent_bonus，扣仙缘点、属性增量、
+        # 天赋等级落库合并为单事务（原实现分四次提交、且基于旧快照整段写回永久加成：
+        # 并发可超额参悟/重复加成，并覆盖他处写入的称号/图鉴/突破卷）
         attr, per, desc = self.TALENTS[name]
-        await self.db.conn.execute(
-            f"UPDATE players SET {attr} = {attr} + ? WHERE user_id = ?",
-            (per, player.user_id)
-        )
-        await self.db.conn.commit()
-
-        # 天赋等级落库（跨周目永久）
-        talents[name] = lv + 1
+        await self.db.begin_immediate()
         try:
-            bonus_data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在。"
+            try:
+                bonus_data = json.loads(fresh.permanent_bonus) if fresh.permanent_bonus else {}
+            except Exception:
+                bonus_data = {}
+            if not isinstance(bonus_data, dict):
+                bonus_data = {}
+            talents = bonus_data.get("talents") if isinstance(bonus_data.get("talents"), dict) else {}
+            lv = int(talents.get(name, 0))
+            if lv >= self.TALENT_MAX:
+                await self.db.conn.rollback()
+                return False, f"❌【{name}】已参悟至第 {self.TALENT_MAX} 层，无法再进。"
+            cost = 20 * (lv + 1)
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET fate_points = fate_points - ? WHERE user_id = ? AND fate_points >= ?",
+                (cost, fresh.user_id, cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 仙缘点不足！参悟【{name}】第 {lv + 1} 层需 {cost} 点。"
+            fresh.fate_points = max(0, int(fresh.fate_points or 0) - cost)
+
+            # 属性原子增量
+            await self.db.conn.execute(
+                f"UPDATE players SET {attr} = {attr} + ? WHERE user_id = ?",
+                (per, fresh.user_id)
+            )
+            try:
+                setattr(fresh, attr, int(getattr(fresh, attr, 0) or 0) + per)
+            except Exception:
+                pass
+
+            # 天赋等级落库（跨周目永久）
+            talents[name] = lv + 1
+            bonus_data["talents"] = talents
+            fresh.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
+            await self.db.update_player_fields(
+                fresh.user_id, permanent_bonus=fresh.permanent_bonus, commit=False
+            )
+            await self.db.conn.commit()
         except Exception:
-            bonus_data = {}
-        bonus_data["talents"] = talents
-        player.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
-        await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
+            await self.db.conn.rollback()
+            raise
+
+        player.fate_points = fresh.fate_points
+        player.permanent_bonus = fresh.permanent_bonus
+        try:
+            setattr(player, attr, int(getattr(fresh, attr, 0) or 0))
+        except Exception:
+            pass
 
         return True, (
             f"🌟【{name}】参悟至第 {lv + 1} 层！\n"

@@ -114,7 +114,33 @@ class BossManager:
             status=1
         )
         
-        boss_id = await self.db.ext.create_boss(boss)
+        # v3.56.0 修复：检查存活与写入 Boss 放进同一事务（原实现先查后插，并发触发
+        # 会同时生成多个 status=1 的 Boss）
+        await self.db.begin_immediate()
+        try:
+            async with self.db.conn.execute(
+                "SELECT boss_id FROM boss WHERE status = 1 LIMIT 1"
+            ) as _cur:
+                _row = await _cur.fetchone()
+            if _row:
+                await self.db.conn.rollback()
+                return False, "❌ 当前已有Boss存在！", None
+            _cur2 = await self.db.conn.execute(
+                """INSERT INTO boss (
+                       boss_name, boss_level, hp, max_hp, atk, defense,
+                       stone_reward, create_time, status
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    boss.boss_name, boss.boss_level, boss.hp, boss.max_hp,
+                    boss.atk, boss.defense, boss.stone_reward,
+                    boss.create_time, boss.status
+                )
+            )
+            boss_id = _cur2.lastrowid
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         boss.boss_id = boss_id
         
         msg = f"""

@@ -193,25 +193,52 @@ class AchievementManager:
                 return False, f"❌ 未找到成就编号「{ach_id or '空'}」，/成就 查看编号列表。"
 
             uid = player.user_id
-            claimed = await self._load_claimed(uid)
-            if ach_id in claimed:
-                return False, f"✅ 成就【{ach['name']}】的奖励已领取过，不可重复领取。"
+            # v3.56.0 修复：读取已领、CAS 抢占领取记录与发放奖励放进同一事务
+            # （原实现先 CAS 提交领取记录再分步发奖：发奖失败则成就已标记已领但拿不到奖励）
+            import time as _time
+            await self.db.ext.ensure_system_config_table()
+            ckey = _claimed_key(uid)
+            await self.db.begin_immediate()
+            try:
+                raw = await self.db.ext.get_system_config(ckey)
+                if not raw:
+                    claimed = []
+                else:
+                    try:
+                        _data = json.loads(raw)
+                        claimed = _data if isinstance(_data, list) else []
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        claimed = []
+                if ach_id in claimed:
+                    await self.db.conn.rollback()
+                    return False, f"✅ 成就【{ach['name']}】的奖励已领取过，不可重复领取。"
 
-            counters = await self._load_counters(uid)
-            if not ach["check"](player, counters):
-                return False, f"🔒 成就【{ach['name']}】尚未达成：{ach['desc']}"
+                counters = await self._load_counters(uid)
+                if not ach["check"](player, counters):
+                    await self.db.conn.rollback()
+                    return False, f"🔒 成就【{ach['name']}】尚未达成：{ach['desc']}"
 
-            # v3.23.0：CAS 抢占领取记录（并发连点不再双发）
-            claimed_ok = await self.db.ext.syscfg_cas(
-                _claimed_key(uid),
-                json.dumps(claimed + [ach_id]),
-                json.dumps(claimed),
-            )
-            if not claimed_ok:
-                return False, "❌ 领取请求冲突，请稍后再试。"
+                new_raw = json.dumps(claimed + [ach_id], ensure_ascii=False)
+                if raw:
+                    cur = await self.db.conn.execute(
+                        "UPDATE system_config SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+                        (new_raw, int(_time.time()), ckey, raw)
+                    )
+                else:
+                    cur = await self.db.conn.execute(
+                        "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?)",
+                        (ckey, new_raw, int(_time.time()))
+                    )
+                if cur.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, "❌ 领取请求冲突，请稍后再试。"
 
-            await self.db.add_player_gold(uid, ach["reward_gold"])
-            await self.db.add_player_exp(uid, ach["reward_exp"])
+                await self.db.add_player_gold(uid, ach["reward_gold"], commit=False)
+                await self.db.add_player_exp(uid, ach["reward_exp"], commit=False)
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
 
             return True, (
                 f"🏆 成就达成：【{ach['name']}】\n"

@@ -94,18 +94,23 @@ class PetManager:
         refund_gold = level * 500
         refund_exp = level * 250
 
-        # v3.25.5 修复落库顺序：先原子发返还，后删灵兽（连接为 autocommit，
-        # 原 DELETE 先行生效、若随后 update_player 抛异常则灵兽没了返还没到账）；
-        # 且改用原子接口，不再整行覆写玩家快照
+        # v3.56.0 修复：先条件删除并校验 rowcount 抢占"吞噬权"，成功后才发返还
+        # （原实现先发返还最后才删，并发 /吞噬灵兽 可双发返还）
+        cursor = await self.db.conn.execute(
+            "DELETE FROM player_pets WHERE user_id = ? AND pet_name = ? AND level = ?",
+            (player.user_id, pet_name, level)
+        )
+        await self.db.conn.commit()
+        if cursor.rowcount == 0:
+            return False, "❌ 你当前没有携带灵兽（可能已被吞噬或放生）。"
         await self.db.add_player_gold(player.user_id, refund_gold)
         await self.db.add_player_exp(player.user_id, refund_exp)
-        await self.db.conn.execute("DELETE FROM player_pets WHERE user_id = ?", (player.user_id,))
-        await self.db.conn.commit()
 
         return True, f"🩸 你运转魔功，强行吞噬了【{pet_name}】！\n炼化获得：{refund_gold:,} 灵石，{refund_exp:,} 修为。\n（灵兽栏已空，可契约新灵兽）"
 
     async def feed_pet(self, player: Player, cost_mult: float = 1.0) -> Tuple[bool, str]:
-        """喂养灵兽（消耗灵石和修为；cost_mult 为外部加成折扣）"""
+        """喂养灵兽（消耗灵石和修为；cost_mult 为外部加成折扣）
+        v3.56.0：事务内重读灵兽当前等级/经验并条件扣款，防并发丢更新（付费两次只加一次经验）"""
         pet = await self.get_pet(player.user_id)
         if not pet:
             return False, "❌ 你还没有灵兽，请先捕捉。"
@@ -113,36 +118,53 @@ class PetManager:
         if pet["level"] >= 50:
             return False, "❌ 你的灵兽已经满级（Lv.50）。"
 
-        cost_gold = int(pet["level"] * 1000 * cost_mult)
-        cost_exp = int(pet["level"] * 500 * cost_mult)
-        
-        if player.gold < cost_gold:
-            return False, f"❌ 灵石不足，喂养需要 {cost_gold:,} 灵石。"
-        if player.experience < cost_exp:
-            return False, f"❌ 修为不足，喂养需要 {cost_exp:,} 修为（灵兽会吞噬你的修为）。"
-            
-        # v3.25.5：条件原子扣款（不再整行覆写快照）
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (cost_gold, player.user_id, cost_gold)
-        )
-        if cursor.rowcount == 0:
-            return False, f"❌ 灵石不足，喂养需要 {cost_gold:,} 灵石。"
-        await self.db.add_player_exp(player.user_id, -cost_exp)
+        # 预检（事务内还会再校验一次）
+        pre_gold = int(pet["level"] * 1000 * cost_mult)
+        pre_exp = int(pet["level"] * 500 * cost_mult)
+        if player.gold < pre_gold:
+            return False, f"❌ 灵石不足，喂养需要 {pre_gold:,} 灵石。"
+        if player.experience < pre_exp:
+            return False, f"❌ 修为不足，喂养需要 {pre_exp:,} 修为（灵兽会吞噬你的修为）。"
 
-        # 增加经验，每100经验升1级
-        new_exp = pet["exp"] + 100
-        new_level = pet["level"]
-        if new_exp >= new_level * 500: # 升级所需经验
-            new_level += 1
-            new_exp = 0
+        await self.db.begin_immediate()
+        try:
+            cur_pet = await self.get_pet(player.user_id)
+            if not cur_pet:
+                await self.db.conn.rollback()
+                return False, "❌ 你还没有灵兽，请先捕捉。"
+            if cur_pet["level"] >= 50:
+                await self.db.conn.rollback()
+                return False, "❌ 你的灵兽已经满级（Lv.50）。"
+            cost_gold = int(cur_pet["level"] * 1000 * cost_mult)
+            cost_exp = int(cur_pet["level"] * 500 * cost_mult)
+            # 条件原子扣款：灵石与修为同时足额才扣
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ?, experience = MAX(0, experience - ?) "
+                "WHERE user_id = ? AND gold >= ? AND experience >= ?",
+                (cost_gold, cost_exp, player.user_id, cost_gold, cost_exp)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石或修为不足（喂养需要 {cost_gold:,} 灵石 + {cost_exp:,} 修为）。"
 
-        await self.db.conn.execute(
-            "UPDATE player_pets SET level = ?, exp = ? WHERE user_id = ?",
-            (new_level, new_exp, player.user_id)
-        )
-        await self.db.conn.commit()
-        
+            # 增加经验，每100经验升1级（基于事务内最新值）
+            new_exp = cur_pet["exp"] + 100
+            new_level = cur_pet["level"]
+            if new_exp >= new_level * 500:  # 升级所需经验
+                new_level += 1
+                new_exp = 0
+
+            await self.db.conn.execute(
+                "UPDATE player_pets SET level = ?, exp = ? WHERE user_id = ?",
+                (new_level, new_exp, player.user_id)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        player.gold = max(0, player.gold - cost_gold)
+        player.experience = max(0, player.experience - cost_exp)
         return True, f"✨ 喂养成功！灵兽当前等级：Lv.{new_level} (经验：{new_exp}/{new_level*500})"
 
     # ===== v3.26.0 灵兽探险 =====
@@ -223,16 +245,19 @@ class PetManager:
         """收取探险成果：灵石+修为（随宠物等级成长）+ 灵兽经验 + 概率物品"""
         import random as _random
 
+        exp_key = self._exp_key(player.user_id)
+        raw_state = await self.db.ext.get_system_config(exp_key)
         state = await self.get_expedition(player.user_id)
-        if not state:
+        if not state or not raw_state:
             return False, "❌ 你的灵兽没有在外探险。先 /灵兽派遣 出发！"
         now = int(time.time())
         if now < int(state.get("end_ts", 0)):
             remain = int(state["end_ts"]) - now
             return False, f"⏳ 【{state['pet_name']}】还在【{state['dest']}】游历，还需 {remain // 3600} 小时 {(remain % 3600) // 60} 分钟。"
 
-        # 清理状态（一次性）
-        await self.db.ext.delete_system_config(self._exp_key(player.user_id))
+        # v3.56.0 修复：CAS 原子认领探险成果（原实现先删键再发奖，并发 /灵兽归来 双领）
+        if not await self.db.ext.syscfg_cas(exp_key, "", raw_state):
+            return False, "🐾 探险成果已被收取，请勿重复领取。"
 
         dest_cfg = self.EXP_DESTS.get(state["dest"], self.EXP_DESTS["万妖山脉"])
         level = int(state.get("pet_level", 1))

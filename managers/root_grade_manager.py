@@ -85,27 +85,53 @@ class RootGradeManager:
         if player.gold < cost:
             return False, f"❌ 洗髓费用不足！需要 {cost:,} 灵石（你持有 {player.gold:,}）。"
 
-        # 条件原子扣灵石
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (cost, player.user_id, cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 洗髓费用不足！需要 {cost:,} 灵石。"
-        player.gold -= cost
+        # v3.56.0 修复：事务内重读当前品阶并原子完成扣款+判定+写回
+        # （原实现扣款先提交、按旧快照判定品阶：并发 /洗髓灵根 会重复付费只升一级，
+        #  且写回 permanent_bonus 失败时灵石已扣）
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据异常。"
+            grade = self._get_grade(fresh)
+            if grade >= 4:
+                await self.db.conn.rollback()
+                return False, "✅ 灵根品阶已臻天品之境，无法再进一步。"
+            cost = self._cost(grade)
+            rate = self.SUCCESS_RATES[grade]
+            success = random.random() < rate
+            new_bonus = None
+            if success:
+                try:
+                    data = json.loads(fresh.permanent_bonus) if fresh.permanent_bonus else {}
+                except Exception:
+                    data = {}
+                if not isinstance(data, dict):
+                    data = {}
+                data["root_grade"] = grade + 1
+                new_bonus = json.dumps(data, ensure_ascii=False)
+                cursor = await self.db.conn.execute(
+                    "UPDATE players SET gold = gold - ?, permanent_bonus = ? "
+                    "WHERE user_id = ? AND gold >= ?",
+                    (cost, new_bonus, player.user_id, cost)
+                )
+            else:
+                cursor = await self.db.conn.execute(
+                    "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                    (cost, player.user_id, cost)
+                )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 洗髓费用不足！需要 {cost:,} 灵石。"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
-        rate = self.SUCCESS_RATES[grade]
-        if random.random() < rate:
-            # 成功 → 品阶 +1
-            try:
-                data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
-            except Exception:
-                data = {}
-            data["root_grade"] = grade + 1
-            player.permanent_bonus = json.dumps(data, ensure_ascii=False)
-            await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
-
+        player.gold = max(0, player.gold - cost)
+        if success:
+            player.permanent_bonus = new_bonus
             return True, (
                 f"🧬【洗髓成功】！\n"
                 f"━━━━━━━━━━━━━━━\n"

@@ -425,16 +425,22 @@ class SocialManager:
         d_reward_gold, d_reward_exp = 30000 * mult, 20000 * mult
         m_reward_gold = 20000 * mult
         d_fate = 20 * mult
+        # v3.56.0 修复：先用条件更新原子抢占"出师"状态，只有置位成功者才发奖
+        # （原实现先发奖最后才置 graduated=1，并发 /出师 可双领、发奖后崩溃可重领）
+        cursor = await self.db.conn.execute(
+            "UPDATE master_relations SET graduated = 1 WHERE id = ? AND graduated = 0",
+            (rel["id"],)
+        )
+        if cursor.rowcount == 0:
+            await self.db.conn.rollback()
+            return False, "❌ 该弟子已经出师，请勿重复操作。"
+        await self.db.conn.commit()
         await self.db.add_player_gold(d.user_id, d_reward_gold)
         await self.db.add_player_exp(d.user_id, d_reward_exp)
         await self.db.conn.execute(
             "UPDATE players SET fate_points = fate_points + ? WHERE user_id = ?", (d_fate, d.user_id)
         )
         await self.db.add_player_gold(master.user_id, m_reward_gold)
-        await self.db.conn.execute(
-            "UPDATE master_relations SET graduated = 1 WHERE id = ?", (rel["id"],)
-        )
-        await self.db.conn.commit()
         if passed:
             await self.db.ext.delete_system_config(self._chukao_pass_key(disciple_id))
         # v3.44.0：出师反哺师父威望 +10
@@ -577,6 +583,15 @@ class SocialManager:
         vp = getattr(player, "virtue_points", 0)
         if vp < goods["cost"]:
             return False, f"❌ 师德点不足！需要 {goods['cost']}，当前 {vp}。\n💡 收徒并等弟子 /突破 即可累积师德。"
+        # v3.56.0 修复：称号先查图鉴是否已拥有再扣点（原实现先扣点后检查，重复兑换白扣师德；
+        # 且只拼 player.title 字符串没走称号系统，未录入图鉴、无加成）
+        if goods["type"] == "title":
+            try:
+                owned = json.loads(player.permanent_bonus or "{}").get("titles", {}) if player.permanent_bonus else {}
+            except Exception:
+                owned = {}
+            if (isinstance(owned, dict) and goods["title"] in owned) or (player.title and goods["title"] in player.title):
+                return False, "❌ 你已拥有该称号。"
         # v3.25.5 修复：原代码从未扣减师德点，且 handler 失败路径"退还"反而凭空加点，
         # 可无限白嫖兑换。改为条件原子扣点（余额不足时 rowcount=0），失败路径由 handler 退还。
         cursor = await self.db.conn.execute(
@@ -589,13 +604,17 @@ class SocialManager:
         player.virtue_points = vp - goods["cost"]
         # 扣点（handler 层存储失败时会退还）
         if goods["type"] == "title":
-            if player.title and "传道真人" in player.title:
-                return False, "❌ 你已拥有该称号。"
-            if player.title and player.title != "传道真人":
-                player.title = f"{player.title}·传道真人"  # 追加而非覆盖，保留原称号
-            else:
-                player.title = "传道真人"
-            # v3.25.5：只落 title 字段（师德点已原子扣减），不再整行覆写
-            await self.db.update_player_fields(player.user_id, title=player.title)
-            return True, f"🏅 兑换成功！获得称号【传道真人】（消耗师德 {goods['cost']}，剩余 {player.virtue_points}）"
+            title_name = goods["title"]
+            try:
+                from .title_hooks import TitleHooks
+                await TitleHooks(self.db).grant_manual(player, title_name)
+            except Exception as e:
+                logger.warning(f"[师德商店] 称号录入失败: {e}")
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh:
+                player.permanent_bonus = fresh.permanent_bonus
+            player.title = title_name
+            # 只落 title 字段（师德点已原子扣减），不再整行覆写
+            await self.db.update_player_fields(player.user_id, title=title_name)
+            return True, f"🏅 兑换成功！获得称号【{title_name}】（消耗师德 {goods['cost']}，剩余 {player.virtue_points}）"
         return True, f"__NEED_STORE__{goods['item']}|{goods['count']}|兑换【{goods['name']}】成功（消耗师德 {goods['cost']}，剩余 {player.virtue_points}）"

@@ -91,6 +91,8 @@ TITLES = [
     T("金丹真人", 3, "breakthrough", condition=22, exp=0.10, atk=90),
     T("元婴老祖", 3, "breakthrough", condition=28, exp=0.12, atk=120),
     T("传道真人", 3, "manual", atk=60, exp=0.05),
+    T("宗门栋梁", 3, "manual", atk=60, phys_def=40),  # 宗门贡献商店兑换（sect_shop_manager）
+    T("一代名师", 4, "manual", atk=90, exp=0.10),     # 师门威望 60 点里程碑（social_manager）
     T("天下第一善", 3, "karma", condition=20, luck=8, exp=0.06),
     T("积善之家", 3, "karma", condition=10, luck=5),
     T("魔道新秀", 3, "karma_neg", condition=-10, atk=60, lifesteal=3),

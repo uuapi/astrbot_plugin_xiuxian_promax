@@ -35,6 +35,9 @@ class ExitManager:
     async def _exit_adventure(self, player: Player, user_cd) -> Tuple[bool, str]:
         """历练提前退出：按已进行时长比例结算该路线收益"""
         user_id = player.user_id
+        # v3.56.0 修复：先按类型原子占位（清状态），并发 /提前退出 只有一次成功
+        if not await self.db.ext.claim_user_free_if_type(user_id, UserStatus.ADVENTURING):
+            return False, "❌ 你当前没有进行中的历练（可能已结算或已退出）。"
         import json as _json
         extra = {}
         try:
@@ -61,8 +64,7 @@ class ExitManager:
         exp_reward = int((base_exp + level_bonus_exp * (minutes / max(1, full_duration // 60))))
         gold_reward = int((base_gold + level_bonus_gold * (minutes / max(1, full_duration // 60))))
 
-        # 状态清空（不发完成奖励、不触发奇遇/悬赏/疲劳）
-        await self.db.ext.set_user_free(user_id)
+        # 状态已由上方 claim_user_free_if_type 原子清空（不再无条件 set_user_free）
 
         # v3.25.5：奖励改原子记账，不再整行覆写玩家快照
         await self.db.add_player_gold(user_id, gold_reward)
@@ -83,6 +85,9 @@ class ExitManager:
     async def _exit_rift(self, player: Player, user_cd) -> Tuple[bool, str]:
         """秘境提前退出：按已进行时长比例结算该秘境奖励区间中值（向下取整，无物品掉落）"""
         user_id = player.user_id
+        # v3.56.0 修复：先按类型原子占位（清状态），并发 /提前退出 只有一次成功
+        if not await self.db.ext.claim_user_free_if_type(user_id, UserStatus.EXPLORING):
+            return False, "❌ 你当前没有进行中的秘境探索（可能已结算或已退出）。"
         import json as _json
         extra = {}
         try:
@@ -111,7 +116,7 @@ class ExitManager:
         exp_reward = int(exp_mid * ratio)
         gold_reward = int(gold_mid * ratio)
 
-        await self.db.ext.set_user_free(user_id)
+        # 状态已由上方 claim_user_free_if_type 原子清空（不再无条件 set_user_free）
 
         # v3.25.5：奖励改原子记账，不再整行覆写玩家快照
         await self.db.add_player_gold(user_id, gold_reward)

@@ -117,27 +117,48 @@ class RedPacketManager:
         """过期惰性结算：未领份额退回发送者。返回 (已过期, 展示消息)"""
         if time.time() <= int(state.get("expire_ts", 0)):
             return False, ""
-        # CAS 抢占退款权：以"已过期"标记覆盖
-        refunded = {**state, "expired": True}
-        claimed = await self.db.ext.syscfg_cas(
-            self._key(packet_id), json.dumps(refunded, ensure_ascii=False),
-            json.dumps(state, ensure_ascii=False),
-        )
-        if not claimed:
-            return True, "🧧 该红包已过期。"
-        unclaimed_idx = [i for i in range(state["count"]) if str(i) not in (state.get("claimed") or {})]
-        refund = sum(state["shares"][i] for i in unclaimed_idx)
-        if refund > 0:
-            await self.db.add_player_gold(state["sender"], refund)
-        # v3.52.8：清理份额占坑键（rp_{pid}_{i}）——过期红包的坑位键不再残留，
-        # system_config 不因红包玩法无限膨胀（红包主键保留作领取记录展示）
-        for i in range(int(state.get("count", 0)) or 0):
-            await self.db.conn.execute(
-                "DELETE FROM system_config WHERE key = ?", (f"rp_{packet_id}_{i}",))
-        await self.db.conn.commit()
+        # v3.56.0 修复：CAS 标记过期、退回未领灵石、清理份额占坑键放进同一事务并在事务内
+        # 重读红包原文（原实现 CAS 先提交，再单独退款/删键：退款失败则未领灵石永久蒸发，
+        # 且基于调用方传入的旧快照做 CAS 期望值，并发下可能与最新内容不匹配）
+        key = self._key(packet_id)
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            raw = await self.db.ext.get_system_config(key)
+            if not raw:
+                await self.db.conn.rollback()
+                return True, "🧧 该红包已过期。"
+            try:
+                fresh_state = json.loads(raw)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                fresh_state = None
+            if not isinstance(fresh_state, dict) or fresh_state.get("expired"):
+                await self.db.conn.rollback()
+                return True, "🧧 该红包已过期。"
+            refunded = {**fresh_state, "expired": True}
+            cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+                (json.dumps(refunded, ensure_ascii=False), int(time.time()), key, raw)
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return True, "🧧 该红包已过期。"
+            unclaimed_idx = [i for i in range(fresh_state["count"]) if str(i) not in (fresh_state.get("claimed") or {})]
+            refund = sum(fresh_state["shares"][i] for i in unclaimed_idx)
+            if refund > 0:
+                await self.db.add_player_gold(fresh_state["sender"], refund, commit=False)
+            # v3.52.8：清理份额占坑键（rp_{pid}_{i}）——过期红包的坑位键不再残留，
+            # system_config 不因红包玩法无限膨胀（红包主键保留作领取记录展示）
+            for i in range(int(fresh_state.get("count", 0)) or 0):
+                await self.db.conn.execute(
+                    "DELETE FROM system_config WHERE key = ?", (f"rp_{packet_id}_{i}",))
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         # 保留展示（领取记录），标记 expired
         return True, (
-            f"🧧 红包（{state.get('sender_name', '?')}发出）已过期，"
+            f"🧧 红包（{fresh_state.get('sender_name', '?')}发出）已过期，"
             f"未领的 {len(unclaimed_idx)} 份（{refund:,} 灵石）已退回发送者。"
         )
 
@@ -173,33 +194,55 @@ class RedPacketManager:
             if idx is None:
                 return False, "🧧 手慢了！红包已被抢完。"
 
+            # v3.56.0 修复：事务内重读红包状态，CAS 写入认领记录与发放灵石同事务提交
+            # （原实现 CAS 先提交再单独 add_player_gold：发奖失败则该份被记已领但灵石蒸发；
+            #  同时 CAS 期望值来自事务外旧快照，并发下失败率高）
+            await self.db.ext.ensure_system_config_table()
+            key = self._key(packet_id)
             confirmed = False
-            for _ in range(3):
-                fresh = await self._load(packet_id)
-                if not fresh or fresh.get("expired"):
-                    break
-                fresh_claimed = dict(fresh.get("claimed") or {})
-                if str(idx) in fresh_claimed:
-                    break  # 该份被抢，换下一份
-                if player.user_id in fresh_claimed.values():
-                    break  # 并发窗口内该用户已在其他份额入账，不得双份
-                fresh_claimed[str(idx)] = player.user_id
-                # v3.40.2 修复：必须写入含新认领人的完整状态（原实现 dumps(fresh) 丢失 claimed，
-                # 认领记录永远为空 → 同一人可抢光整包）
-                if await self.db.ext.syscfg_cas(
-                    self._key(packet_id), json.dumps({**fresh, "claimed": fresh_claimed}, ensure_ascii=False),
-                    json.dumps(fresh, ensure_ascii=False),
-                ):
-                    confirmed = True
-                    amount = fresh["shares"][idx]
-                    await self.db.add_player_gold(player.user_id, amount)
-                    lucky = ""
-                    if amount == max(fresh["shares"]) and fresh["count"] > 1:
-                        lucky = "（手气最佳！）"
-                    return True, (
-                        f"🧧 你抢到 {amount:,} 灵石{lucky}！\n"
-                        f"来自 {fresh.get('sender_name', '?')} 的红包（{idx + 1}/{fresh['count']} 份）"
-                    )
+            await self.db.begin_immediate()
+            try:
+                raw = await self.db.ext.get_system_config(key)
+                fresh = None
+                if raw:
+                    try:
+                        fresh = json.loads(raw)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        fresh = None
+                if not isinstance(fresh, dict) or fresh.get("expired"):
+                    await self.db.conn.rollback()
+                else:
+                    fresh_claimed = dict(fresh.get("claimed") or {})
+                    if str(idx) in fresh_claimed or player.user_id in fresh_claimed.values():
+                        # 该份已被抢 / 该用户已在其他份额入账，不得双份
+                        await self.db.conn.rollback()
+                    else:
+                        fresh_claimed[str(idx)] = player.user_id
+                        # v3.40.2 修复：必须写入含新认领人的完整状态
+                        cur = await self.db.conn.execute(
+                            "UPDATE system_config SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+                            (json.dumps({**fresh, "claimed": fresh_claimed}, ensure_ascii=False),
+                             int(time.time()), key, raw)
+                        )
+                        if cur.rowcount == 0:
+                            await self.db.conn.rollback()
+                        else:
+                            amount = fresh["shares"][idx]
+                            await self.db.add_player_gold(player.user_id, amount, commit=False)
+                            await self.db.conn.commit()
+                            confirmed = True
+                            lucky = ""
+                            if amount == max(fresh["shares"]) and fresh["count"] > 1:
+                                lucky = "（手气最佳！）"
+                            return True, (
+                                f"🧧 你抢到 {amount:,} 灵石{lucky}！\n"
+                                f"来自 {fresh.get('sender_name', '?')} 的红包（{idx + 1}/{fresh['count']} 份）"
+                            )
+            except Exception:
+                await self.db.conn.rollback()
+                await self.db.ext.syscfg_adjust_number(f"rp_{packet_id}_{idx}", -1)
+                raise
+
             if not confirmed:
                 # 释放本次占坑，换下一份额重试
                 await self.db.ext.syscfg_adjust_number(f"rp_{packet_id}_{idx}", -1)

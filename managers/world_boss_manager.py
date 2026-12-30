@@ -68,28 +68,35 @@ class WorldBossManager:
 
     async def spawn_boss(self) -> Tuple[bool, str]:
         """生成世界Boss"""
-        # 先关闭已过期未击杀的Boss，否则 status=1 的死Boss会永久卡死生成
         now = int(time.time())
-        await self.db.conn.execute(
-            "UPDATE world_boss SET status = 2 WHERE status = 1 AND expire_time < ?",
-            (now,)
-        )
-        await self.db.conn.commit()
-
-        async with self.db.conn.execute("SELECT * FROM world_boss WHERE status = 1") as cursor:
-            if await cursor.fetchone():
-                return False, "❌ 当前已有世界Boss存活！"
-
         max_hp, p_count = await self.calculate_dynamic_hp()
         boss_name = random.choice(self.BOSS_NAMES)
         expire_time = now + 86400 # 存活 24 小时
 
-        await self.db.conn.execute(
-            """INSERT INTO world_boss (boss_name, boss_level, max_hp, current_hp, atk, defense, spawn_time, expire_time)
-               VALUES (?, 2, ?, ?, ?, 50, ?, ?)""",
-            (boss_name, max_hp, max_hp, int(max_hp * 0.001), now, expire_time)
-        )
-        await self.db.conn.commit()
+        # v3.56.0 修复：清理过期 Boss、检查是否已有存活、写入新 Boss 放进同一事务
+        # （原实现"清过期→查存活→插入"分三次提交，并发触发会同时生成多个世界 Boss）
+        await self.db.begin_immediate()
+        try:
+            # 先关闭已过期未击杀的Boss，否则 status=1 的死Boss会永久卡死生成
+            await self.db.conn.execute(
+                "UPDATE world_boss SET status = 2 WHERE status = 1 AND expire_time < ?",
+                (now,)
+            )
+            async with self.db.conn.execute(
+                "SELECT boss_id FROM world_boss WHERE status = 1 LIMIT 1"
+            ) as cursor:
+                if await cursor.fetchone():
+                    await self.db.conn.rollback()
+                    return False, "❌ 当前已有世界Boss存活！"
+            await self.db.conn.execute(
+                """INSERT INTO world_boss (boss_name, boss_level, max_hp, current_hp, atk, defense, spawn_time, expire_time)
+                   VALUES (?, 2, ?, ?, ?, 50, ?, ?)""",
+                (boss_name, max_hp, max_hp, int(max_hp * 0.001), now, expire_time)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         return True, (
             f"🌪️ 【天道警示】世界Boss降临！\n"

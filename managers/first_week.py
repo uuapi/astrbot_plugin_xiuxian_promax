@@ -91,40 +91,82 @@ class FirstWeekManager:
 
     async def record_action(self, player: Player, key: str):
         """各玩法调用：记录行为（幂等计数）"""
-        state = await self.get_state(player)
-        state.setdefault("acts", {})
-        state["acts"][key] = state["acts"].get(key, 0) + 1
-        await self.save_state(player, state)
+        # v3.56.0 修复：改 CAS 重试写入（原读-改-写整段覆写，并发行为记录会互相覆盖丢计数）
+        cfg_key = self._key(player.user_id)
+        for _ in range(5):
+            raw = await self.db.ext.get_system_config(cfg_key)
+            state = None
+            if raw:
+                try:
+                    state = json.loads(raw)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    state = None
+            if not isinstance(state, dict):
+                state = {"start": time.strftime("%Y-%m-%d"), "claimed": [], "acts": {}}
+            if not isinstance(state.get("acts"), dict):
+                state["acts"] = {}
+            state["acts"][key] = state["acts"].get(key, 0) + 1
+            new_raw = json.dumps(state, ensure_ascii=False)
+            if raw:
+                if await self.db.ext.syscfg_cas(cfg_key, new_raw, raw):
+                    return
+            else:
+                if await self.db.ext.syscfg_cas(cfg_key, new_raw, None):
+                    return
 
     async def claim(self, player: Player) -> Tuple[bool, str]:
         """领取全部已达成奖励（一键；同用户串行化，防连发双领）"""
         async with self._claim_lock(player.user_id):
-            state = await self.get_state(player)
-            day = self._day_index(state)
-            claimed = state.get("claimed", [])
-            acts = state.get("acts", {})
-            total_gold = total_exp = 0
-            new_claims = []
+            # v3.56.0 修复：事务内重读七日状态，领取记录与奖励挂账一并提交
+            # （原实现 save_state 先提交、发奖后提交：发奖失败则奖励永久丢失；
+            #  且读到的状态未经事务保护，跨进程并发可双领）
+            await self.db.ext.ensure_system_config_table()
+            cfg_key = self._key(player.user_id)
+            await self.db.begin_immediate()
+            try:
+                raw = await self.db.ext.get_system_config(cfg_key)
+                state = None
+                if raw:
+                    try:
+                        state = json.loads(raw)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        state = None
+                if not isinstance(state, dict):
+                    state = {"start": time.strftime("%Y-%m-%d"), "claimed": [], "acts": {}}
+                day = self._day_index(state)
+                claimed = state.get("claimed", [])
+                if not isinstance(claimed, list):
+                    claimed = []
+                acts = state.get("acts", {})
+                if not isinstance(acts, dict):
+                    acts = {}
+                total_gold = total_exp = 0
+                new_claims = []
 
-            for d in DAYS:
-                if d["title"] in claimed:
-                    continue
-                if self._day_ready(state, d, day, acts):
-                    total_gold += d["gold"]
-                    total_exp += d["exp"]
-                    claimed.append(d["title"])
-                    new_claims.append(f"第{d['day']}日【{d['title']}】")
+                for d in DAYS:
+                    if d["title"] in claimed:
+                        continue
+                    if self._day_ready(state, d, day, acts):
+                        total_gold += d["gold"]
+                        total_exp += d["exp"]
+                        claimed.append(d["title"])
+                        new_claims.append(f"第{d['day']}日【{d['title']}】")
 
-            if not new_claims:
-                return False, "⏳ 暂无可领取的七日奖励。完成任务后 /新手七日 查看进度。"
+                if not new_claims:
+                    await self.db.conn.rollback()
+                    return False, "⏳ 暂无可领取的七日奖励。完成任务后 /新手七日 查看进度。"
 
-            # 先持久化领取记录再发奖，任何一步失败都不会导致"记录没写、奖励已发"的双领窗口
-            state["claimed"] = claimed
-            await self.save_state(player, state)
-
-            # v3.25.5：奖励原子记账（不再整行覆写快照）
-            await self.db.add_player_gold(player.user_id, total_gold)
-            await self.db.add_player_exp(player.user_id, total_exp)
+                state["claimed"] = claimed
+                await self.db.ext.set_system_config(
+                    cfg_key, json.dumps(state, ensure_ascii=False), commit=False
+                )
+                # v3.25.5：奖励原子记账（不再整行覆写快照）
+                await self.db.add_player_gold(player.user_id, total_gold, commit=False)
+                await self.db.add_player_exp(player.user_id, total_exp, commit=False)
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
 
             # 第7日全领 → 称号（仙途新星已注册在 title_data.TITLES 中）
             title_note = ""

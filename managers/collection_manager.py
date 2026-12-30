@@ -65,45 +65,65 @@ class CollectionManager:
         """检查称号收集数并发放未领档位。幂等，可被频繁调用。
         返回奖励提示文本（可为空）。"""
         try:
-            owned = self.title_mgr._load_owned(player)
-            owned_count = len(owned)
-            claimed = await self._load_claimed(player.user_id)
+            # v3.56.0 修复：事务内重读图鉴加成与领取记录，判档/写领取记录/发灵石/写加成
+            # 合并为单个事务（原实现 CAS 抢占独立提交、发奖逐笔提交、加成基于旧快照整段覆写
+            # permanent_bonus：中途失败会漏发奖励，并发还会覆盖他处写入的称号/天赋）
+            await self.db.ext.ensure_system_config_table()
+            claimed_key = f"{self.KEY_PREFIX}{player.user_id}"
+            await self.db.begin_immediate()
+            try:
+                fresh = await self.db.get_player_by_id(player.user_id)
+                if fresh is None:
+                    await self.db.conn.rollback()
+                    return ""
+                owned = self.title_mgr._load_owned(fresh)
+                owned_count = len(owned)
 
-            msgs = []
-            new_claims = []
-            for ms in self.MILESTONES:
-                if ms["count"] in claimed or owned_count < ms["count"]:
-                    continue
-                new_claims.append(ms)
+                raw = await self.db.ext.get_system_config(claimed_key)
+                try:
+                    claimed = json.loads(raw) if raw else []
+                except Exception:
+                    claimed = []
+                if not isinstance(claimed, list):
+                    claimed = []
 
-            if not new_claims:
-                return ""
+                msgs = []
+                new_claims = []
+                for ms in self.MILESTONES:
+                    if ms["count"] in claimed or owned_count < ms["count"]:
+                        continue
+                    new_claims.append(ms)
 
-            # v3.23.0：CAS 抢占领取记录（签到钩子与 /收集图鉴 并发不再双发）
-            claimed_key = f"collect_{player.user_id}"
-            new_claimed = claimed + [ms["count"] for ms in new_claims]
-            claimed_ok = await self.db.ext.syscfg_cas(
-                claimed_key, json.dumps(new_claimed), json.dumps(claimed)
-            )
-            if not claimed_ok:
-                return ""
-            claimed = new_claimed
+                if not new_claims:
+                    await self.db.conn.rollback()
+                    return ""
 
-            for ms in new_claims:
-                await self.db.add_player_gold(player.user_id, ms["gold"])
-                msgs.append(
-                    f"\n🎁【图鉴里程碑】称号收集达 {ms['count']} 个！"
-                    f"奖励 {ms['gold']:,} 灵石，永久修为获取 +{int(ms['exp'] * 100)}%！"
+                new_claimed = claimed + [ms["count"] for ms in new_claims]
+                await self.db.ext.set_system_config(
+                    claimed_key, json.dumps(new_claimed), commit=False
                 )
+                for ms in new_claims:
+                    await self.db.add_player_gold(fresh.user_id, ms["gold"], commit=False)
+                    msgs.append(
+                        f"\n🎁【图鉴里程碑】称号收集达 {ms['count']} 个！"
+                        f"奖励 {ms['gold']:,} 灵石，永久修为获取 +{int(ms['exp'] * 100)}%！"
+                    )
 
-            # 重算总加成（全量，保证与已领档位一致）
-            total_exp = sum(
-                ms["exp"] for ms in self.MILESTONES if ms["count"] in claimed
-            )
-            self._set_bonus(player, total_exp)
-            # v3.25.5：只落 permanent_bonus，不再整行覆写
-            await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
+                # 重算总加成（全量，保证与已领档位一致）
+                total_exp = sum(
+                    ms["exp"] for ms in self.MILESTONES if ms["count"] in new_claimed
+                )
+                self._set_bonus(fresh, total_exp)
+                await self.db.update_player_fields(
+                    fresh.user_id, permanent_bonus=fresh.permanent_bonus, commit=False
+                )
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
 
+            player.permanent_bonus = fresh.permanent_bonus
+            player.gold = int(getattr(player, "gold", 0) or 0) + sum(ms["gold"] for ms in new_claims)
             return "".join(msgs)
         except Exception as e:
             logger.error(f"【图鉴收集】check_and_grant 异常: {e}")

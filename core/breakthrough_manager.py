@@ -186,7 +186,14 @@ class BreakthroughManager:
             pass
 
         # 3. 判定突破结果（资费已缴，无论成败不退）
-        player.gold -= breakthrough_cost
+        # v3.56.0 修复：资费必须真正落库（原实现只改内存对象 player.gold，玩家可无限白嫖突破）
+        paid = await self.db.deduct_player_gold_if(player.user_id, breakthrough_cost)
+        if not paid:
+            return False, (
+                f"❌ 突破需要缴纳 {breakthrough_cost:,} 灵石作为闭关资费（余额不足，请稍后重试）。\n"
+                f"💡 无论成败资费皆消耗，请做好万全准备再闯关。"
+            ), False
+        player.gold = max(0, player.gold - breakthrough_cost)
         cost_note = f"\n💰 突破资费：-{breakthrough_cost:,} 灵石（剩余 {player.gold:,}）"
 
         # ===== v6.20 连败保底（v3.18.4 调整）：连败3次后成功率提升。
@@ -454,6 +461,8 @@ class BreakthroughManager:
             else:
                 # 失败但未死
                 exp_penalty = int(player.experience * 0.1)
+                # v3.56.0 修复：修为惩罚必须落库（原实现只改内存，提示扣了实际未扣）
+                await self.db.add_player_exp(player.user_id, -exp_penalty)
                 player.experience = max(0, player.experience - exp_penalty)
 
                 # 连败计数+1

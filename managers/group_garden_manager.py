@@ -79,24 +79,36 @@ class GroupGardenManager:
                 names = " / ".join(GARDEN_CROPS.keys())
                 return False, f"❌ 没有名为【{crop_id}】的灵植。可选：{names}"
 
-            garden = await self._load_garden(group_id)
-            if garden and not garden.get("ready"):
-                total = self._total_tends(garden)
-                need = GARDEN_CROPS.get(garden.get("crop", ""), {"need": total})["need"]
-                return False, (
-                    f"🌱 园中已种着【{garden.get('crop')}】"
-                    f"（{total}/{need} 人次），尚未成熟，不可重种。"
-                )
+            # v3.56.0 修复：检查空地与写入新苗放进同一事务（原读写分离，并发可互相覆盖）
+            await self.db.ext.ensure_system_config_table()
+            gkey = self._garden_key(group_id)
+            await self.db.begin_immediate()
+            try:
+                garden = await self._load_garden(group_id)
+                if garden and not garden.get("ready"):
+                    total = self._total_tends(garden)
+                    need = GARDEN_CROPS.get(garden.get("crop", ""), {"need": total})["need"]
+                    await self.db.conn.rollback()
+                    return False, (
+                        f"🌱 园中已种着【{garden.get('crop')}】"
+                        f"（{total}/{need} 人次），尚未成熟，不可重种。"
+                    )
 
-            garden = {
-                "crop": crop_id,
-                "planted_at": int(time.time()),
-                "planted_by": player.user_id,
-                "planted_name": player.user_name,
-                "contributors": {},
-                "ready": False,
-            }
-            await self._save_garden(group_id, garden)
+                garden = {
+                    "crop": crop_id,
+                    "planted_at": int(time.time()),
+                    "planted_by": player.user_id,
+                    "planted_name": player.user_name,
+                    "contributors": {},
+                    "ready": False,
+                }
+                await self.db.ext.set_system_config(
+                    gkey, json.dumps(garden, ensure_ascii=False), commit=False
+                )
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
             return True, (
                 f"🌱 {player.user_name} 在群灵植园种下了【{crop_id}】！\n"
                 f"━━━━━━━━━━━━━━━\n"
@@ -111,36 +123,70 @@ class GroupGardenManager:
     async def tend(self, group_id, player: Player) -> Tuple[bool, str]:
         """照料灵园。每人每天限 2 次；达标时置 ready 并返回成熟提示"""
         try:
-            garden = await self._load_garden(group_id)
-            if not garden:
-                return False, "🌰 灵园还是空地。发送 /灵植园 查看可种作物，由任意道友 /灵植园 种下 <名字> 开园。"
-            if garden.get("ready"):
-                return False, "✨ 园中【%s】已经成熟待收！发送 /收取灵园 分配灵石。" % garden.get("crop", "?")
-
-            # 每日限流（v3.23.0 原子认领，并发不可绕过）
+            # v3.56.0 修复：每日限次扣减、贡献累加、成熟判定写回放进同一事务并在事务内重读
+            # 园地（原实现先提交限次再读-改-写园地：并发照料会互相覆盖贡献人次，
+            # 园区写失败则当日次数白白消耗；成熟状态也可能因覆盖丢失）
+            await self.db.ext.ensure_system_config_table()
+            gkey = self._garden_key(group_id)
             limit_key = f"garden_tend_{player.user_id}_{_today()}"
-            if not await self.db.ext.syscfg_claim_slot(limit_key, GARDEN_TEND_DAILY_LIMIT):
-                return False, f"💦 你今天已照料 {GARDEN_TEND_DAILY_LIMIT} 次，灵力不济，明日再来吧（每日上限 {GARDEN_TEND_DAILY_LIMIT} 次）。"
-            used = await self.db.ext.syscfg_get_number(limit_key)
+            now = int(time.time())
+            await self.db.begin_immediate()
+            try:
+                garden = await self._load_garden(group_id)
+                if not garden:
+                    await self.db.conn.rollback()
+                    return False, "🌰 灵园还是空地。发送 /灵植园 查看可种作物，由任意道友 /灵植园 种下 <名字> 开园。"
+                if garden.get("ready"):
+                    await self.db.conn.rollback()
+                    return False, "✨ 园中【%s】已经成熟待收！发送 /收取灵园 分配灵石。" % garden.get("crop", "?")
 
-            crop = GARDEN_CROPS.get(garden.get("crop", ""), {"need": 1, "pool": 0})
-            contributors: Dict[str, int] = garden.setdefault("contributors", {})
-            contributors[player.user_id] = contributors.get(player.user_id, 0) + 1
-            total = self._total_tends(garden)
-            garden["last_tend_name"] = player.user_name
+                # 每日限流原子认领（事务内挂账，随园地更新一起提交/回滚）
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, '0', ?) ON CONFLICT(key) DO NOTHING",
+                    (limit_key, now)
+                )
+                slot_cur = await self.db.conn.execute(
+                    "UPDATE system_config SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = ? "
+                    "WHERE key = ? AND CAST(value AS INTEGER) < ?",
+                    (now, limit_key, GARDEN_TEND_DAILY_LIMIT)
+                )
+                if slot_cur.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, f"💦 你今天已照料 {GARDEN_TEND_DAILY_LIMIT} 次，灵力不济，明日再来吧（每日上限 {GARDEN_TEND_DAILY_LIMIT} 次）。"
+                async with self.db.conn.execute(
+                    "SELECT value FROM system_config WHERE key = ?", (limit_key,)
+                ) as _c:
+                    _row = await _c.fetchone()
+                used = int(_row[0]) if _row and str(_row[0]).lstrip('-').isdigit() else 0
 
-            msg = f"💧 {player.user_name} 为【{garden.get('crop')}】灵植浇灌灵泉（今日第 {used} 次）。\n农事进度：{total}/{crop['need']} 人次"
+                crop = GARDEN_CROPS.get(garden.get("crop", ""), {"need": 1, "pool": 0})
+                contributors: Dict[str, int] = garden.setdefault("contributors", {})
+                if not isinstance(contributors, dict):
+                    contributors = {}
+                    garden["contributors"] = contributors
+                contributors[player.user_id] = contributors.get(player.user_id, 0) + 1
+                total = self._total_tends(garden)
+                garden["last_tend_name"] = player.user_name
 
-            if total >= crop["need"]:
-                garden["ready"] = True
-                await self._save_garden(group_id, garden)
+                msg = f"💧 {player.user_name} 为【{garden.get('crop')}】灵植浇灌灵泉（今日第 {used} 次）。\n农事进度：{total}/{crop['need']} 人次"
+
+                if total >= crop["need"]:
+                    garden["ready"] = True
+                await self.db.ext.set_system_config(
+                    gkey, json.dumps(garden, ensure_ascii=False), commit=False
+                )
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
+
+            if garden.get("ready"):
                 return True, (
                     f"{msg}\n"
                     f"━━━━━━━━━━━━━━━\n"
                     f"🎉 灵气汇聚，【{garden.get('crop')}】硕果累累，灵园成熟了！\n"
                     f"📦 灵石池 {crop['pool']:,} 灵石待分配，参与照料的道友发送 /收取灵园 领取！"
                 )
-            await self._save_garden(group_id, garden)
             return True, msg
         except Exception as e:
             logger.error(f"[群聊灵植园] 照料失败: {e}")
@@ -150,50 +196,72 @@ class GroupGardenManager:
         """收取灵园：任何参与者可收，按贡献人次比例分配灵石池，发完清空园地
         v3.23.0：CAS 抢占清空——谁先把园地键清空谁组织分配，杜绝并发双发"""
         try:
-            raw = await self.db.ext.get_system_config(f"garden_{group_id}")
-            garden = None
-            if raw:
-                try:
-                    garden = json.loads(raw)
-                except (json.JSONDecodeError, TypeError):
-                    garden = None
-            if not garden:
-                return False, "🌰 灵园还是空地，何来收获？发送 /灵植园 先种下灵植吧。"
-            if not garden.get("ready"):
+            # v3.56.0 修复：清空园地与逐人发奖放进同一事务
+            # （原实现 CAS 清空先提交再逐个发奖：中途失败则剩余参与者灵石永久丢失）
+            await self.db.ext.ensure_system_config_table()
+            gkey = f"garden_{group_id}"
+            await self.db.begin_immediate()
+            try:
+                raw = await self.db.ext.get_system_config(gkey)
+                garden = None
+                if raw:
+                    try:
+                        garden = json.loads(raw)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        garden = None
+                if not isinstance(garden, dict):
+                    await self.db.conn.rollback()
+                    return False, "🌰 灵园还是空地，何来收获？发送 /灵植园 先种下灵植吧。"
+                if not garden.get("ready"):
+                    await self.db.conn.rollback()
+                    total = self._total_tends(garden)
+                    crop = GARDEN_CROPS.get(garden.get("crop", ""), {"need": 1})
+                    return False, f"⏳ 【{garden.get('crop')}】尚未成熟（{total}/{crop['need']} 人次），继续照料吧。"
+
+                crop = GARDEN_CROPS.get(garden.get("crop", ""), {"need": 1, "pool": 0})
+                contributors: Dict[str, int] = garden.get("contributors", {})
+                if not isinstance(contributors, dict):
+                    contributors = {}
+                my_tends = contributors.get(player.user_id, 0)
+                if my_tends < 1:
+                    await self.db.conn.rollback()
+                    return False, "🚫 你未参与过本轮照料（至少照料 1 次），无权收取。快去 /照料灵园 出一份力！"
+
+                # CAS 抢占：以原 JSON 为期望值清空园地，成功者才分账
+                cleared = await self.db.conn.execute(
+                    "UPDATE system_config SET value = '', updated_at = ? WHERE key = ? AND value = ?",
+                    (int(time.time()), gkey, raw)
+                )
+                if cleared.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, "🌾 手慢了！灵园刚被其他道友收取完毕。"
+
+                pool = crop["pool"]
                 total = self._total_tends(garden)
-                crop = GARDEN_CROPS.get(garden.get("crop", ""), {"need": 1})
-                return False, f"⏳ 【{garden.get('crop')}】尚未成熟（{total}/{crop['need']} 人次），继续照料吧。"
+                if total <= 0:
+                    await self.db.conn.rollback()
+                    return False, "🌰 灵园没有有效的照料记录。"
+                lines = [f"🌾 【{garden.get('crop')}】丰收！灵石池 {pool:,} 灵石按贡献分配：", "━━━━━━━━━━━━━━━"]
 
-            crop = GARDEN_CROPS.get(garden.get("crop", ""), {"need": 1, "pool": 0})
-            contributors: Dict[str, int] = garden.get("contributors", {})
-            my_tends = contributors.get(player.user_id, 0)
-            if my_tends < 1:
-                return False, "🚫 你未参与过本轮照料（至少照料 1 次），无权收取。快去 /照料灵园 出一份力！"
-
-            # CAS 抢占：以原 JSON 为期望值清空园地，成功者才分账
-            claimed = await self.db.ext.syscfg_cas(f"garden_{group_id}", "", raw)
-            if not claimed:
-                return False, "🌾 手慢了！灵园刚被其他道友收取完毕。"
-
-            pool = crop["pool"]
-            total = self._total_tends(garden)
-            lines = [f"🌾 【{garden.get('crop')}】丰收！灵石池 {pool:,} 灵石按贡献分配：", "━━━━━━━━━━━━━━━"]
-
-            # 逐人发放（贡献人次 / 总人次 × 池子）
-            for uid, tends in contributors.items():
-                if tends < 1:
-                    continue
-                share = int(pool * tends / total)
-                await self.db.add_player_gold(uid, share)
-                # 尽量显示道号，查不到就用 UID 尾号
-                name = uid[-4:]
-                try:
-                    p = await self.db.get_player_by_id(uid)
-                    if p:
-                        name = p.user_name
-                except Exception:
-                    pass
-                lines.append(f"💧 {name}（贡献 {tends} 次）→ {share:,} 灵石")
+                # 逐人发放（贡献人次 / 总人次 × 池子），事务内挂账
+                for uid, tends in contributors.items():
+                    if tends < 1:
+                        continue
+                    share = int(pool * tends / total)
+                    await self.db.add_player_gold(uid, share, commit=False)
+                    # 尽量显示道号，查不到就用 UID 尾号
+                    name = uid[-4:]
+                    try:
+                        p = await self.db.get_player_by_id(uid)
+                        if p:
+                            name = p.user_name
+                    except Exception:
+                        pass
+                    lines.append(f"💧 {name}（贡献 {tends} 次）→ {share:,} 灵石")
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
             lines.append("━━━━━━━━━━━━━━━")
             lines.append(f"倡议人：{garden.get('planted_name', '匿名道友')} · 本次共 {total} 人次协力 🙌")
             return True, "\n".join(lines)

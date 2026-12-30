@@ -72,6 +72,17 @@ class MeritManager:
         if goods.get("require") and karma < goods["require"]:
             return False, f"❌ 兑换【{goods['name']}】需当前功德 ≥ {goods['require']}（你 {karma}）。\n💡 /行善 积德后再来。"
 
+        # v3.56.0 修复：称号类先查图鉴是否已拥有再扣功德（原实现先扣后查再退款，
+        # 期间并发/异常窗口可能出现已拥有仍扣款或退款失败）
+        if goods["type"] == "title":
+            try:
+                import json as _json
+                owned = _json.loads(player.permanent_bonus or "{}").get("titles", {}) if player.permanent_bonus else {}
+            except Exception:
+                owned = {}
+            if isinstance(owned, dict) and goods.get("title") in owned:
+                return False, "❌ 你已拥有该称号，无需重复兑换。"
+
         # 原子扣功德（不可透支为负——善堂只收善功）
         cursor = await self.db.conn.execute(
             "UPDATE players SET karma = karma - ? WHERE user_id = ? AND karma >= ?",

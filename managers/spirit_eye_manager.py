@@ -72,35 +72,45 @@ class SpiritEyeManager:
         v3.25.5：去掉共享连接上的显式 BEGIN IMMEDIATE（并发协程会互相裹挟/回滚事务），
         并发安全改由条件 UPDATE 的 rowcount 保证（原 total_changes 是连接打开以来的
         累计变更数，恒不为 0，该防并发检查形同虚设）"""
-        # 检查是否已有灵眼
-        existing = await self.get_user_spirit_eye(player.user_id)
-        if existing:
-            return False, f"❌ 你已占据【{existing['eye_name']}】，无法再抢占。"
+        # v3.56.0 修复：已有灵眼检查与抢占放进同一事务（原实现先查再条件更新，
+        # 并发抢占两个不同灵眼时两次检查都通过，同一玩家可同时占据多个灵眼）
+        await self.db.begin_immediate()
+        try:
+            existing = await self.get_user_spirit_eye(player.user_id)
+            if existing:
+                await self.db.conn.rollback()
+                return False, f"❌ 你已占据【{existing['eye_name']}】，无法再抢占。"
 
-        # 获取目标灵眼
-        async with self.db.conn.execute(
-            "SELECT * FROM spirit_eyes WHERE eye_id = ?",
-            (eye_id,)
-        ) as cursor:
-            row = await cursor.fetchone()
-        if not row:
-            return False, "❌ 灵眼不存在。"
-        eye = dict(row)
+            # 获取目标灵眼
+            async with self.db.conn.execute(
+                "SELECT * FROM spirit_eyes WHERE eye_id = ?",
+                (eye_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+            if not row:
+                await self.db.conn.rollback()
+                return False, "❌ 灵眼不存在。"
+            eye = dict(row)
 
-        # 检查是否有主
-        if eye["owner_id"]:
-            return False, f"❌ 此灵眼已被【{eye['owner_name'] or '某人'}】占据。"
+            # 检查是否有主
+            if eye["owner_id"]:
+                await self.db.conn.rollback()
+                return False, f"❌ 此灵眼已被【{eye['owner_name'] or '某人'}】占据。"
 
-        # 条件抢占（owner 仍为空才生效，并发下只有一个成功）
-        now = int(time.time())
-        cursor = await self.db.conn.execute(
-            """UPDATE spirit_eyes SET owner_id = ?, owner_name = ?, claim_time = ?, last_collect_time = ?
-               WHERE eye_id = ? AND (owner_id IS NULL OR owner_id = '')""",
-            (player.user_id, player.user_name or player.user_id[:8], now, now, eye_id)
-        )
-        if cursor.rowcount == 0:
-            return False, "❌ 抢占失败，灵眼已被他人占据。"
-        await self.db.conn.commit()
+            # 条件抢占（owner 仍为空才生效，并发下只有一个成功）
+            now = int(time.time())
+            cursor = await self.db.conn.execute(
+                """UPDATE spirit_eyes SET owner_id = ?, owner_name = ?, claim_time = ?, last_collect_time = ?
+                   WHERE eye_id = ? AND (owner_id IS NULL OR owner_id = '')""",
+                (player.user_id, player.user_name or player.user_id[:8], now, now, eye_id)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 抢占失败，灵眼已被他人占据。"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, (
             f"✨ 成功抢占【{eye['eye_name']}】！\n"
             f"每小时可获得 {eye['exp_per_hour']:,} 修为！\n"
@@ -126,17 +136,24 @@ class SpiritEyeManager:
         hours = min(24, int(hours_passed))
         exp_income = eye["exp_per_hour"] * hours
 
-        # v3.25.5：先原子占用收取权（原读-改-写可并发双收），成功后才发修为；
-        # 修为改原子累加，不再整行覆写玩家快照
+        # v3.56.0 修复：占用收取权与发放修为放进同一事务
+        # （原实现先提交收取权再发修为，发奖失败则灵眼收益永久丢失）
         now = int(time.time())
-        cursor = await self.db.conn.execute(
-            "UPDATE spirit_eyes SET last_collect_time = ? WHERE owner_id = ? AND COALESCE(last_collect_time, claim_time, 0) = ?",
-            (now, player.user_id, last_collect)
-        )
-        if cursor.rowcount == 0:
-            return False, "❌ 收取失败：收益可能刚被领取过，请稍后再试。"
-        await self.db.conn.commit()
-        await self.db.add_player_exp(player.user_id, exp_income)
+        await self.db.begin_immediate()
+        try:
+            cursor = await self.db.conn.execute(
+                "UPDATE spirit_eyes SET last_collect_time = ? WHERE owner_id = ? AND COALESCE(last_collect_time, claim_time, 0) = ?",
+                (now, player.user_id, last_collect)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 收取失败：收益可能刚被领取过，请稍后再试。"
+            await self.db.add_player_exp(player.user_id, exp_income, commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        player.experience += exp_income
 
         return True, (
             f"✅ 灵眼收取成功！\n"

@@ -414,8 +414,9 @@ class BankManager:
                     await self.db.conn.rollback()
                     continue
 
+                # 级联删除内部不提交（v3.56.0），由本事务统一提交/回滚
                 await self.db.delete_player_cascade(player.user_id)
-                await self.db.ext.mark_loan_overdue(loan["id"])
+                await self.db.ext.mark_loan_overdue(loan["id"], commit=False)
 
                 # 写流水（角色已注销，流水保留作审计记录）
                 await self.db.conn.execute(

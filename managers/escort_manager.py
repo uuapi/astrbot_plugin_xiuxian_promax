@@ -211,18 +211,23 @@ class EscortManager:
 
         if result["winner"] == attacker.user_id:
             # 事务内重读镖银并原子扣减：并发劫镖各自按原始镖银算 30% 会重复扣款
+            # v3.56.0 修复：必须复核目标仍在押镖状态；原实现未校验 type，目标已结束/放弃
+            # 押镖仍按默认 2000 造币发奖（凭空增发）
             await self.db.begin_immediate()
             try:
                 fresh_cd = await self.db.ext.get_user_cd(target_id)
+                if not fresh_cd or fresh_cd.type != UserStatus.DELIVERING:
+                    await self.db.conn.rollback()
+                    return False, "❌ 对方已结束押镖，镖车早已抵达（迷神香已消耗，本次劫镖落空）。"
                 fresh_extra = fresh_cd.get_extra_data() if hasattr(fresh_cd, "get_extra_data") else {}
-                fresh_gold = int(fresh_extra.get("escort_gold", 2000))
+                fresh_gold = max(0, int(fresh_extra.get("escort_gold", 0) or 0))
                 robbed = min(int(fresh_gold * self.ROB_WIN_CUT), fresh_gold)
                 fresh_extra["escort_gold"] = fresh_gold - robbed
                 fresh_cd.extra_data = json.dumps(fresh_extra, ensure_ascii=False)
                 # 裸 SQL 而非 ext.update_user_cd()：后者内部 commit 会击穿本事务，导致并发劫镖丢更新
                 await self.db.conn.execute(
-                    "UPDATE user_cd SET extra_data = ? WHERE user_id = ?",
-                    (fresh_cd.extra_data, target_id)
+                    "UPDATE user_cd SET extra_data = ? WHERE user_id = ? AND type = ?",
+                    (fresh_cd.extra_data, target_id, UserStatus.DELIVERING)
                 )
                 await self.db.conn.commit()
             except Exception:
@@ -259,12 +264,35 @@ class EscortManager:
             # 劫镖失败：赔偿押镖人。取"境界标准赔偿"与"镖银 60%"的较高者，
             # 保证失败方代价随镖银水涨船高（此前满级劫镖期望收益为正）
             compensation = max(2000 + attacker.level_index * 200, int(escort_gold * 0.6))
-            paid = min(compensation, max(0, attacker.gold))
-            if paid > 0:
-                await self.db.add_player_gold(attacker.user_id, -paid)
-                await self.db.add_player_gold(target.user_id, paid)
-                attacker.gold -= paid
-                target.gold += paid
+            # v3.56.0 修复：事务内按实时余额条件扣款再赔付，扣多少赔多少
+            # （原实现用旧快照 attacker.gold + add_player_gold 钳零，可凭空增发）
+            paid = 0
+            await self.db.begin_immediate()
+            try:
+                async with self.db.conn.execute(
+                    "SELECT gold FROM players WHERE user_id = ?", (attacker.user_id,)
+                ) as cur:
+                    row = await cur.fetchone()
+                avail = max(0, int(row[0])) if row and row[0] is not None else 0
+                paid = min(compensation, avail)
+                if paid > 0:
+                    changed = await self.db.conn.execute(
+                        "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                        (paid, attacker.user_id, paid)
+                    )
+                    if changed.rowcount > 0:
+                        await self.db.conn.execute(
+                            "UPDATE players SET gold = gold + ? WHERE user_id = ?",
+                            (paid, target.user_id)
+                        )
+                    else:
+                        paid = 0
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
+            attacker.gold = max(0, attacker.gold - paid)
+            target.gold += paid
 
             short_note = f"\n💸 灵石不足，实际赔付 {paid:,}（应赔 {compensation:,}）。" if paid < compensation else ""
             return True, (

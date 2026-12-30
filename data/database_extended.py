@@ -396,6 +396,35 @@ class DatabaseExtended:
         """设置用户为空闲状态"""
         await self.set_user_busy(user_id, 0, 0)
 
+    async def claim_user_busy_if_idle(self, user_id: str, busy_type: int, scheduled_time: int = 0, extra_data: dict = None) -> bool:
+        """v3.56.0：仅当用户当前空闲（或尚无记录）时原子置为忙碌。返回是否抢占成功。
+        用于开始历练/进入秘境等"先查状态再置忙"的入口：原实现两步分离，并发双开时
+        两个请求都通过空闲检查，后写者覆盖先写者的状态与 extra_data，导致先开始的那次
+        历练/探索悬空（完成时读到的是另一次的数据）。"""
+        import time
+        import json
+        extra_json = json.dumps(extra_data or {}, ensure_ascii=False)
+        now = int(time.time())
+        async with self.conn.execute(
+            "SELECT type FROM user_cd WHERE user_id = ?", (user_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            cursor = await self.conn.execute(
+                "INSERT OR IGNORE INTO user_cd (user_id, type, create_time, scheduled_time, extra_data) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (user_id, busy_type, now, scheduled_time, extra_json),
+            )
+            await self.conn.commit()
+            return cursor.rowcount > 0
+        cursor = await self.conn.execute(
+            "UPDATE user_cd SET type = ?, create_time = ?, scheduled_time = ?, extra_data = ? "
+            "WHERE user_id = ? AND type = 0",
+            (busy_type, now, scheduled_time, extra_json, user_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
     async def claim_user_free_if_type(self, user_id: str, expected_type: int) -> bool:
         """原子结算门禁（v3.25.5）：仅当当前状态为 expected_type 时置为空闲。
         用于"完成类"指令先抢占结算权再发奖，防并发双交双拿奖励。返回是否成功。"""
@@ -629,7 +658,13 @@ class DatabaseExtended:
     async def syscfg_cas(self, key: str, new_value: str, expect_old: str) -> bool:
         """比较并交换：仅当 key 当前值等于 expect_old 时写入 new_value。
         expect_old 为 None 时表示"仅当 key 不存在或为空时写入"（抢占语义）。
-        返回是否成功。"""
+        返回是否成功。
+
+        v3.56.0 修复：
+        - expect_old 非 None 时不再走 INSERT 兜底（key 不存在 ≠ 旧值匹配，否则
+          "期望旧值非空但键缺失"会被误判为抢占成功）；
+        - new_value == expect_old 时直接返回 False（无状态变迁不算抢占成功，
+          防止已结算状态被重复认领）。"""
         import time
         await self.ensure_system_config_table()
         now = int(time.time())
@@ -643,16 +678,12 @@ class DatabaseExtended:
                 (key, new_value, now, new_value, now)
             )
         else:
+            if new_value == expect_old:
+                return False
             cursor = await self.conn.execute(
                 "UPDATE system_config SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
                 (new_value, now, key, expect_old)
             )
-            if cursor.rowcount == 0:
-                # key 不存在视为空值；OR IGNORE 防并发下另一协程恰好已插入（此时视为失败）
-                cursor = await self.conn.execute(
-                    "INSERT OR IGNORE INTO system_config (key, value, updated_at) VALUES (?, ?, ?)",
-                    (key, new_value, now)
-                )
         await self.conn.commit()
         return cursor.rowcount > 0
 
@@ -880,41 +911,60 @@ class DatabaseExtended:
         同一物品双方到账（复制）。占行优先后最坏情况是崩溃窗口内物品暂扣
         （无赠予行可领），绝不产生复制；并发清理/接收/拒绝也只有抢到行的一方继续。
         """
+        import asyncio
         import json
         import time
         now = int(time.time())
 
-        async with self.conn.execute(
-            """SELECT id, sender_id, item_name, count FROM pending_gifts WHERE expires_at < ?""",
-            (now,)
-        ) as cursor:
-            expired = await cursor.fetchall()
-
-        for gift_id, sender_id, item_name, count in expired:
-            # 先占行：并发路径下只有 rowcount=1 的一方负责返还
-            cursor = await self.conn.execute("DELETE FROM pending_gifts WHERE id = ?", (gift_id,))
-            if cursor.rowcount != 1:
-                continue
+        # v3.56.0 修复：整个清理放进单个事务（原实现每条 DELETE/UPDATE 自动提交，
+        # 并发清理同一发送者的多份过期赠予时读-改-写会互相覆盖导致物品蒸发；
+        # 占行后崩溃也会丢物品）
+        gate = getattr(self.conn, "_gate", None)
+        in_tx = getattr(gate, "_owner", None) is asyncio.current_task()
+        if not in_tx:
+            await self.conn.execute("BEGIN IMMEDIATE")
+        try:
             async with self.conn.execute(
-                "SELECT storage_ring_items FROM players WHERE user_id = ?",
-                (sender_id,)
+                """SELECT id, sender_id, item_name, count FROM pending_gifts WHERE expires_at < ?""",
+                (now,)
             ) as cursor:
-                row = await cursor.fetchone()
-            if row:
-                try:
-                    items = json.loads(row[0]) if row[0] else {}
-                except (json.JSONDecodeError, TypeError):
-                    items = {}
-                # 实际存储格式为 {物品名: int数量}；对历史 dict 条目做兼容合并，避免覆盖原有数量
-                old = items.get(item_name, 0)
-                if isinstance(old, dict):
-                    old = int(old.get("count", 0))
-                items[item_name] = int(old or 0) + count
-                await self.conn.execute(
-                    "UPDATE players SET storage_ring_items = ? WHERE user_id = ?",
-                    (json.dumps(items, ensure_ascii=False), sender_id)
+                expired = await cursor.fetchall()
+
+            for gift_id, sender_id, item_name, count in expired:
+                # 先占行：并发路径下只有 rowcount=1 的一方负责返还
+                cursor = await self.conn.execute(
+                    "DELETE FROM pending_gifts WHERE id = ? AND expires_at < ?",
+                    (gift_id, now)
                 )
-        await self.conn.commit()
+                if cursor.rowcount != 1:
+                    continue
+                async with self.conn.execute(
+                    "SELECT storage_ring_items FROM players WHERE user_id = ?",
+                    (sender_id,)
+                ) as cursor:
+                    row = await cursor.fetchone()
+                if row:
+                    try:
+                        items = json.loads(row[0]) if row[0] else {}
+                    except (json.JSONDecodeError, TypeError):
+                        items = {}
+                    if not isinstance(items, dict):
+                        items = {}
+                    # 实际存储格式为 {物品名: int数量}；对历史 dict 条目做兼容合并，避免覆盖原有数量
+                    old = items.get(item_name, 0)
+                    if isinstance(old, dict):
+                        old = int(old.get("count", 0))
+                    items[item_name] = int(old or 0) + count
+                    await self.conn.execute(
+                        "UPDATE players SET storage_ring_items = ? WHERE user_id = ?",
+                        (json.dumps(items, ensure_ascii=False), sender_id)
+                    )
+            if not in_tx:
+                await self.conn.commit()
+        except Exception:
+            if not in_tx:
+                await self.conn.rollback()
+            raise
     
     # ===== Phase 3: 银行贷款系统 CRUD =====
     
@@ -958,13 +1008,14 @@ class DatabaseExtended:
         )
         await self.conn.commit()
     
-    async def mark_loan_overdue(self, loan_id: int):
-        """标记贷款逾期"""
+    async def mark_loan_overdue(self, loan_id: int, commit: bool = True):
+        """标记贷款逾期（v3.56.0：事务内调用请传 commit=False，避免击穿外层事务）"""
         await self.conn.execute(
             "UPDATE bank_loans SET status = 'overdue' WHERE id = ?",
             (loan_id,)
         )
-        await self.conn.commit()
+        if commit:
+            await self.conn.commit()
     
     async def get_overdue_loans(self, current_time: int) -> List[dict]:
         """获取所有逾期贷款"""
@@ -989,14 +1040,16 @@ class DatabaseExtended:
     # ===== Phase 3: 银行交易流水 CRUD =====
     
     async def add_bank_transaction(self, user_id: str, trans_type: str, amount: int, 
-                                    balance_after: int, description: str, created_at: int):
-        """添加银行交易流水"""
+                                    balance_after: int, description: str, created_at: int,
+                                    commit: bool = True):
+        """添加银行交易流水（v3.56.0：事务内调用请传 commit=False，避免击穿外层事务）"""
         await self.conn.execute(
             """INSERT INTO bank_transactions (user_id, trans_type, amount, balance_after, description, created_at)
                VALUES (?, ?, ?, ?, ?, ?)""",
             (user_id, trans_type, amount, balance_after, description, created_at)
         )
-        await self.conn.commit()
+        if commit:
+            await self.conn.commit()
     
     async def get_bank_transactions(self, user_id: str, limit: int = 20) -> List[dict]:
         """获取用户银行交易流水"""

@@ -128,7 +128,10 @@ class CalamityManager:
         await self.db.ext.syscfg_adjust_number(contrib_key, amount)
 
         if progress >= target:
-            return True, (await self._settle_success())[1] + f"\n\n💰 你本次捐献：{amount:,} 灵石"
+            settled, settle_msg = await self._settle_success()
+            if not settled:
+                settle_msg = "🌟 魔潮已被其他道友抢先平定，奖励正在发放中。"
+            return True, settle_msg + f"\n\n💰 你本次捐献：{amount:,} 灵石"
 
         pct = min(100.0, progress * 100.0 / max(1, target))
         return True, (
@@ -138,8 +141,9 @@ class CalamityManager:
         )
 
     async def _settle_success(self) -> Tuple[bool, str]:
-        """抵御成功结算"""
-        await self.db.ext.set_system_config(self.KEY_ACTIVE, "0")
+        """抵御成功结算（v3.56.0：CAS 抢占结算权，防并发多次返还）"""
+        if not await self.db.ext.syscfg_cas(self.KEY_ACTIVE, "0", "1"):
+            return False, ""
 
         # 参与者返还捐献的 15% + 固定奖励
         async with self.db.conn.execute(
@@ -191,7 +195,9 @@ class CalamityManager:
         if progress >= target:
             return await self._settle_success()
 
-        await self.db.ext.set_system_config(self.KEY_ACTIVE, "0")
+        # v3.56.0：失败结算同样 CAS 抢占，避免与刚刚达标的捐献并发互相覆盖
+        if not await self.db.ext.syscfg_cas(self.KEY_ACTIVE, "0", "1"):
+            return False, ""
         await self.db.ext.set_system_config(self.KEY_AFTERMATH, str(int(time.time()) + 86400))
 
         # 清理贡献记录（v3.25.5：DELETE 而非置空串，避免下轮 int("") 崩溃）

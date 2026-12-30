@@ -140,28 +140,72 @@ class SamsaraManager:
                 yield event.plain_result("❌ 轮回宝阁没有该编号的商品。")
                 return
 
-            # v3.23.0：原子扣玉（余额不足即失败，并发不可双兑），成功后发放
-            if not await self._spend_jade(player.user_id, item["price"]):
-                jade = await self.get_jade(player.user_id)
-                yield event.plain_result(
-                    f"❌ 轮回玉不足！兑换【{item['name']}】需要 💠{item['price']}，你只有 💠{jade:,}。"
-                )
-                return
+            # v3.56.0 修复：扣玉与发放奖励放进同一事务（原实现扣玉先提交、发奖异常被吞仍提示成功，
+            # 玩家会白扣轮回玉；且事务外余额可能被并发修改）
+            await self.db.ext.ensure_system_config_table()
+            jade_key = self._jade_key(player.user_id)
             rewards = []
+            now = int(__import__("time").time())
+            await self.db.begin_immediate()
             try:
+                async with self.db.conn.execute(
+                    "SELECT value FROM system_config WHERE key = ?", (jade_key,)
+                ) as cur:
+                    row = await cur.fetchone()
+                raw_val = row[0] if row and row[0] is not None else None
+                cur_jade = 0
+                if raw_val not in (None, ""):
+                    sval = str(raw_val).strip()
+                    if sval.startswith('"'):
+                        try:
+                            sval = str(json.loads(sval))
+                        except Exception:
+                            sval = "0"
+                    try:
+                        cur_jade = max(0, int(sval))
+                    except (ValueError, TypeError):
+                        cur_jade = 0
+                if cur_jade < item["price"]:
+                    await self.db.conn.rollback()
+                    yield event.plain_result(
+                        f"❌ 轮回玉不足！兑换【{item['name']}】需要 💠{item['price']}，你只有 💠{cur_jade:,}。"
+                    )
+                    return
+                new_jade_val = str(cur_jade - item["price"])
+                if raw_val is None:
+                    # 理论上不会走到（price>0 且 cur_jade=0 时已不足），保留兜底
+                    upd = await self.db.conn.execute(
+                        "INSERT OR IGNORE INTO system_config (key, value, updated_at) VALUES (?, ?, ?)",
+                        (jade_key, new_jade_val, now)
+                    )
+                else:
+                    upd = await self.db.conn.execute(
+                        "UPDATE system_config SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+                        (new_jade_val, now, jade_key, raw_val)
+                    )
+                if upd.rowcount == 0:
+                    await self.db.conn.rollback()
+                    yield event.plain_result("⚠️ 轮回玉余额已被刷新，请重新 /轮回兑换。")
+                    return
+
                 if item.get("exp"):
-                    await self.db.add_player_exp(player.user_id, item["exp"])
+                    await self.db.add_player_exp(player.user_id, item["exp"], commit=False)
                     rewards.append(f"📖 修为 +{item['exp']:,}")
                 if item.get("gold"):
-                    await self.db.add_player_gold(player.user_id, item["gold"])
+                    await self.db.add_player_gold(player.user_id, item["gold"], commit=False)
                     rewards.append(f"💰 灵石 +{item['gold']:,}")
+                await self.db.conn.commit()
+                remaining_jade = cur_jade - item["price"]
             except Exception as e:
+                await self.db.conn.rollback()
                 logger.warning(f"[samsara] 兑换发放异常 uid={player.user_id}: {e}")
+                yield event.plain_result("❌ 兑换失败，轮回玉未扣除，请稍后再试。")
+                return
 
             yield event.plain_result(
                 f"🪷 兑换成功！【{item['name']}】已入手\n"
                 f"  · {'　'.join(rewards)}\n"
-                f"💠 剩余轮回玉：{await self.get_jade(player.user_id):,}"
+                f"💠 剩余轮回玉：{remaining_jade:,}"
             )
         except Exception as e:
             logger.warning(f"[samsara] handle_buy 异常: {e}")

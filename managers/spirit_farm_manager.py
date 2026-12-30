@@ -114,23 +114,30 @@ class SpiritFarmManager:
         if player.gold < cost:
             return False, f"❌ 开垦灵田需要 {cost:,} 灵石。"
 
-        # v3.25.5：条件原子扣款（防快照过期透支），不再整行覆写
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (cost, player.user_id, cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 开垦灵田需要 {cost:,} 灵石。"
-        
-        await self.db.conn.execute(
-            """
-            INSERT INTO spirit_farms (user_id, level, crops)
-            VALUES (?, 1, '[]')
-            """,
-            (player.user_id,)
-        )
-        await self.db.conn.commit()
+        # v3.56.0 修复：扣款与插田放进同一事务（原实现扣款先提交，INSERT 冲突时 10000 不退）
+        await self.db.begin_immediate()
+        try:
+            if await self.get_user_farm(player.user_id):
+                await self.db.conn.rollback()
+                return False, "❌ 你已经拥有灵田了！"
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (cost, player.user_id, cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 开垦灵田需要 {cost:,} 灵石。"
+            await self.db.conn.execute(
+                """
+                INSERT INTO spirit_farms (user_id, level, crops)
+                VALUES (?, 1, '[]')
+                """,
+                (player.user_id,)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         
         return True, (
             "🌱 灵田开垦成功！\n"
@@ -147,59 +154,81 @@ class SpiritFarmManager:
             herbs_list = "、".join(SPIRIT_HERBS.keys())
             return False, f"❌ 未知的灵草。可种植：{herbs_list}"
         
-        farm = await self.get_user_farm(player.user_id)
-        if not farm:
-            return False, "❌ 你还没有灵田！使用 /开垦灵田"
-        
-        level_config = FARM_LEVELS.get(farm["level"], FARM_LEVELS[1])
-        max_slots = level_config["slots"]
-        crops = farm["crops"]
-        
-        available_slots = max_slots - len(crops)
-        if available_slots <= 0:
-            return False, f"❌ 灵田已满！最多种植 {max_slots} 株。"
-        
-        # 调整种植数量（空位不足时截断并明确告知）
-        plant_count = min(count, available_slots)
-        truncated_note = ""
-        if count > available_slots:
-            truncated_note = f"\n⚠️ 你要求种植 {count} 株，但空位只剩 {available_slots} 个，实际种下 {plant_count} 株"
-        if plant_count <= 0:
-            return False, "❌ 种植数量必须大于0！"
+        # v3.56.0 修复：事务内重读灵田与储物戒，扣种与整段写回同事务完成
+        # （原实现旧 crops 快照整段覆盖 + 扣种独立提交，并发丢批次、崩溃丢种子）
+        await self.db.begin_immediate()
+        try:
+            farm = await self.get_user_farm(player.user_id)
+            if not farm:
+                await self.db.conn.rollback()
+                return False, "❌ 你还没有灵田！使用 /开垦灵田"
 
-        # v3.25.5 修复（经济漏洞）：原代码种植不消耗任何种子/灵草也不收费，
-        # 收获时还返还灵草本体+修为+灵石，可无限循环刷三大资源。
-        # 设计意图为"种下的那株就是种子"：种植前从储物戒扣除对应灵草。
-        if self.storage_ring_manager is not None:
-            have = self.storage_ring_manager.get_item_count(player, herb_name)
-            if have < plant_count:
-                tip = f"（拥有 {have}）" if have > 0 else "（储物戒中没有）"
-                return False, (
-                    f"❌ 储物戒中【{herb_name}】数量不足，需要 {plant_count} 株{tip}。\n"
-                    f"💡 种下的灵草即种子，收获时返还本体+产量，可先 /历练 或从坊市获取"
+            level_config = FARM_LEVELS.get(farm["level"], FARM_LEVELS[1])
+            max_slots = level_config["slots"]
+            crops = farm["crops"]
+
+            available_slots = max_slots - len(crops)
+            if available_slots <= 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵田已满！最多种植 {max_slots} 株。"
+
+            # 调整种植数量（空位不足时截断并明确告知）
+            plant_count = min(count, available_slots)
+            truncated_note = ""
+            if count > available_slots:
+                truncated_note = f"\n⚠️ 你要求种植 {count} 株，但空位只剩 {available_slots} 个，实际种下 {plant_count} 株"
+            if plant_count <= 0:
+                await self.db.conn.rollback()
+                return False, "❌ 种植数量必须大于0！"
+
+            # 设计意图为"种下的那株就是种子"：种植前从储物戒扣除对应灵草。
+            if self.storage_ring_manager is not None:
+                fresh_player = await self.db.get_player_by_id(player.user_id)
+                if not fresh_player:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在。"
+                have = self.storage_ring_manager.get_item_count(fresh_player, herb_name)
+                if have < plant_count:
+                    await self.db.conn.rollback()
+                    tip = f"（拥有 {have}）" if have > 0 else "（储物戒中没有）"
+                    return False, (
+                        f"❌ 储物戒中【{herb_name}】数量不足，需要 {plant_count} 株{tip}。\n"
+                        f"💡 种下的灵草即种子，收获时返还本体+产量，可先 /历练 或从坊市获取"
+                    )
+                ok, rmsg = await self.storage_ring_manager.retrieve_item(
+                    fresh_player, herb_name, plant_count, external_transaction=True
                 )
-            ok, rmsg = await self.storage_ring_manager.retrieve_item(player, herb_name, plant_count)
-            if not ok:
-                return False, f"❌ 扣除灵草失败：{rmsg}"
+                if not ok:
+                    await self.db.conn.rollback()
+                    return False, f"❌ 扣除灵草失败：{rmsg}"
+                await self.db.update_player_fields(
+                    fresh_player.user_id,
+                    storage_ring_items=fresh_player.storage_ring_items,
+                    commit=False,
+                )
+                player.set_storage_ring_items(fresh_player.storage_ring_items)
 
-        # 批量种植（成熟时间受季节影响）
-        herb_config = SPIRIT_HERBS[herb_name]
-        plant_time = int(time.time())
-        grow_time = int(herb_config["grow_time"] * get_season_growth_mult(herb_name))
-        mature_time = plant_time + grow_time
+            # 批量种植（成熟时间受季节影响）
+            herb_config = SPIRIT_HERBS[herb_name]
+            plant_time = int(time.time())
+            grow_time = int(herb_config["grow_time"] * get_season_growth_mult(herb_name))
+            mature_time = plant_time + grow_time
 
-        for _ in range(plant_count):
-            crops.append({
-                "name": herb_name,
-                "plant_time": plant_time,
-                "mature_time": mature_time
-            })
+            for _ in range(plant_count):
+                crops.append({
+                    "name": herb_name,
+                    "plant_time": plant_time,
+                    "mature_time": mature_time
+                })
 
-        await self.db.conn.execute(
-            "UPDATE spirit_farms SET crops = ? WHERE user_id = ?",
-            (json.dumps(crops), player.user_id)
-        )
-        await self.db.conn.commit()
+            await self.db.conn.execute(
+                "UPDATE spirit_farms SET crops = ? WHERE user_id = ?",
+                (json.dumps(crops), player.user_id)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         season = get_current_season()
         grow_hours = grow_time // 3600
@@ -214,75 +243,99 @@ class SpiritFarmManager:
         )
     
     async def harvest(self, player: Player) -> Tuple[bool, str]:
-        """收获灵草"""
-        farm = await self.get_user_farm(player.user_id)
-        if not farm:
-            return False, "❌ 你还没有灵田！"
-        
-        crops = farm["crops"]
-        if not crops:
-            return False, "❌ 灵田里没有种植任何灵草。"
-        
-        now = int(time.time())
-        mature_crops = []
-        withered_crops = []
-        remaining_crops = []
-        
-        for crop in crops:
-            if now >= crop["mature_time"]:
-                herb_config = SPIRIT_HERBS.get(crop["name"], SPIRIT_HERBS["灵草"])
-                wither_time = herb_config.get("wither_time", 172800)
-                wither_deadline = crop["mature_time"] + wither_time
-                if now >= wither_deadline:
-                    withered_crops.append(crop)
-                else:
-                    mature_crops.append(crop)
-            else:
-                remaining_crops.append(crop)
-        
-        if not mature_crops and not withered_crops:
-            return False, "❌ 没有成熟的灵草可以收获。"
-        
-        # 计算奖励（只有成熟未枯萎的才有收益；产量受土壤肥力与季节影响）
-        fertility = farm.get("fertility", 100)
-        fertility_mult = fertility / 100.0
-        season = get_current_season()
-        season_mult = get_season_yield_mult()
-        total_exp = 0
-        total_gold = 0
-        harvest_details = []
-        herb_counts = {}
+        """收获灵草
+        v3.56.0 修复：整段收获放进同一事务——先读最新灵田→更新剩余作物/肥力（占位）
+        →发奖与入库，任一步失败整体回滚。原实现先发奖最后才写回，并发 /收获 双发且可重复收。"""
+        await self.db.begin_immediate()
+        try:
+            farm = await self.get_user_farm(player.user_id)
+            if not farm:
+                await self.db.conn.rollback()
+                return False, "❌ 你还没有灵田！"
 
-        for crop in mature_crops:
-            herb_name = crop["name"]
-            herb_config = SPIRIT_HERBS.get(herb_name, SPIRIT_HERBS["灵草"])
-            total_exp += int(herb_config["exp_yield"] * fertility_mult * season_mult)
-            total_gold += int(herb_config["gold_yield"] * fertility_mult * season_mult)
-            harvest_details.append(herb_name)
-            herb_counts[herb_name] = herb_counts.get(herb_name, 0) + 1
-        
-        # 应用奖励（v3.25.5：改原子记账，不再整行覆写玩家快照）
-        if total_exp > 0 or total_gold > 0:
-            await self.db.add_player_exp(player.user_id, total_exp)
-            await self.db.add_player_gold(player.user_id, total_gold)
-        
-        # 将灵草存入储物戒
-        stored_items = []
-        if self.storage_ring_manager:
-            for herb_name, count in herb_counts.items():
-                success, _ = await self.storage_ring_manager.store_item(player, herb_name, count, silent=True)
-                if success:
-                    stored_items.append(f"{herb_name}×{count}")
+            crops = farm["crops"]
+            if not crops:
+                await self.db.conn.rollback()
+                return False, "❌ 灵田里没有种植任何灵草。"
+
+            now = int(time.time())
+            mature_crops = []
+            withered_crops = []
+            remaining_crops = []
+
+            for crop in crops:
+                if now >= crop["mature_time"]:
+                    herb_config = SPIRIT_HERBS.get(crop["name"], SPIRIT_HERBS["灵草"])
+                    wither_time = herb_config.get("wither_time", 172800)
+                    wither_deadline = crop["mature_time"] + wither_time
+                    if now >= wither_deadline:
+                        withered_crops.append(crop)
+                    else:
+                        mature_crops.append(crop)
                 else:
-                    stored_items.append(f"{herb_name}×{count}（储物戒已满，丢失）")
-        
-        # 更新灵田（收获消耗肥力，每株-8，最低20）
-        new_fertility = max(20, fertility - 8 * max(1, len(mature_crops)))
-        await self.db.conn.execute(
-            "UPDATE spirit_farms SET crops = ?, fertility = ? WHERE user_id = ?",
-            (json.dumps(remaining_crops), new_fertility, player.user_id)
-        )
-        await self.db.conn.commit()
+                    remaining_crops.append(crop)
+
+            if not mature_crops and not withered_crops:
+                await self.db.conn.rollback()
+                return False, "❌ 没有成熟的灵草可以收获。"
+
+            # 计算奖励（只有成熟未枯萎的才有收益；产量受土壤肥力与季节影响）
+            fertility = farm.get("fertility", 100)
+            fertility_mult = fertility / 100.0
+            season = get_current_season()
+            season_mult = get_season_yield_mult()
+            total_exp = 0
+            total_gold = 0
+            harvest_details = []
+            herb_counts = {}
+
+            for crop in mature_crops:
+                herb_name = crop["name"]
+                herb_config = SPIRIT_HERBS.get(herb_name, SPIRIT_HERBS["灵草"])
+                total_exp += int(herb_config["exp_yield"] * fertility_mult * season_mult)
+                total_gold += int(herb_config["gold_yield"] * fertility_mult * season_mult)
+                harvest_details.append(herb_name)
+                herb_counts[herb_name] = herb_counts.get(herb_name, 0) + 1
+
+            # 先更新灵田（收获消耗肥力，每株-8，最低20）——事务内占位
+            new_fertility = max(20, fertility - 8 * max(1, len(mature_crops)))
+            await self.db.conn.execute(
+                "UPDATE spirit_farms SET crops = ?, fertility = ? WHERE user_id = ?",
+                (json.dumps(remaining_crops), new_fertility, player.user_id)
+            )
+
+            # 应用奖励（事务内挂账，不单独提交）
+            if total_exp > 0:
+                await self.db.add_player_exp(player.user_id, total_exp, commit=False)
+            if total_gold > 0:
+                await self.db.add_player_gold(player.user_id, total_gold, commit=False)
+
+            # 将灵草存入储物戒（事务内挂账，最后统一写回储物戒）
+            stored_items = []
+            if self.storage_ring_manager:
+                fresh_player = await self.db.get_player_by_id(player.user_id) or player
+                ring_changed = False
+                for herb_name, count in herb_counts.items():
+                    success, _ = await self.storage_ring_manager.store_item(
+                        fresh_player, herb_name, count, silent=True, external_transaction=True
+                    )
+                    if success:
+                        stored_items.append(f"{herb_name}×{count}")
+                        ring_changed = True
+                    else:
+                        stored_items.append(f"{herb_name}×{count}（储物戒已满，丢失）")
+                if ring_changed:
+                    await self.db.update_player_fields(
+                        fresh_player.user_id,
+                        storage_ring_items=fresh_player.storage_ring_items,
+                        commit=False,
+                    )
+                    player.set_storage_ring_items(fresh_player.storage_ring_items)
+
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         # 构建返回消息
         msg_lines = ["🌾 收获结果", "━━━━━━━━━━━━━━━"]
@@ -311,33 +364,42 @@ class SpiritFarmManager:
         return True, "\n".join(msg_lines)
     
     async def fertilize(self, player: Player) -> Tuple[bool, str]:
-        """施肥：消耗灵石恢复土壤肥力"""
+        """施肥：消耗灵石恢复土壤肥力（v3.56.0：事务内重读肥力并条件扣款，防并发丢更新）"""
+        cost = 2000
         farm = await self.get_user_farm(player.user_id)
         if not farm:
             return False, "❌ 你还没有灵田！"
-
-        fertility = farm.get("fertility", 100)
-        if fertility >= 100:
+        if farm.get("fertility", 100) >= 100:
             return False, "✅ 你的灵田土壤肥沃（肥力100/100），无需施肥。"
-
-        cost = 2000
         if player.gold < cost:
             return False, f"❌ 施肥一次需要 {cost:,} 灵石（恢复30点肥力）。"
 
-        # v3.25.5：条件原子扣款（防快照过期透支），不再整行覆写
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (cost, player.user_id, cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 施肥一次需要 {cost:,} 灵石（恢复30点肥力）。"
-        new_fertility = min(100, fertility + 30)
-        await self.db.conn.execute(
-            "UPDATE spirit_farms SET fertility = ? WHERE user_id = ?",
-            (new_fertility, player.user_id)
-        )
-        await self.db.conn.commit()
+        await self.db.begin_immediate()
+        try:
+            farm = await self.get_user_farm(player.user_id)
+            if not farm:
+                await self.db.conn.rollback()
+                return False, "❌ 你还没有灵田！"
+            fertility = farm.get("fertility", 100)
+            if fertility >= 100:
+                await self.db.conn.rollback()
+                return False, "✅ 你的灵田土壤肥沃（肥力100/100），无需施肥。"
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (cost, player.user_id, cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 施肥一次需要 {cost:,} 灵石（恢复30点肥力）。"
+            new_fertility = min(100, fertility + 30)
+            await self.db.conn.execute(
+                "UPDATE spirit_farms SET fertility = ? WHERE user_id = ?",
+                (new_fertility, player.user_id)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         return True, (
             f"🌱 施肥成功！土壤肥力：{fertility} → {new_fertility}\n"
@@ -371,62 +433,106 @@ class SpiritFarmManager:
         if not self.storage_ring_manager:
             return False, "❌ 系统异常：储物戒管理器未加载。"
 
-        for herb in key:
-            if not self.storage_ring_manager.has_item(player, herb, 1):
-                return False, f"❌ 储物戒中没有【{herb}】（杂交每种需要1株）"
+        # v3.56.0 修复：事务内以 retrieve_item 的实际返回值为准逐株扣材料
+        # （原实现用旧快照 has_item 预检并忽略 retrieve_item 返回值，并发可白得产物/补偿）
+        await self.db.begin_immediate()
+        try:
+            fresh_player = await self.db.get_player_by_id(player.user_id)
+            if not fresh_player:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在。"
 
-        for herb in key:
-            await self.storage_ring_manager.retrieve_item(player, herb, 1)
+            for herb in key:
+                ok, _msg = await self.storage_ring_manager.retrieve_item(
+                    fresh_player, herb, 1, external_transaction=True
+                )
+                if not ok:
+                    await self.db.conn.rollback()
+                    return False, f"❌ 储物戒中没有【{herb}】（杂交每种需要1株）"
 
-        if random.random() < 0.5:
-            success, _ = await self.storage_ring_manager.store_item(player, product, 1, silent=True)
-            return True, (
-                f"🧬 杂交成功！\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"【{list(key)[0]}】+【{list(key)[1]}】融合为一株【{product}】！\n"
-                f"（已存入储物戒，可使用 /种植 {product} 种下）"
-            )
-        else:
-            compensation = 3000
-            # v3.25.5：原子记账，不再整行覆写玩家快照
-            await self.db.add_player_gold(player.user_id, compensation)
-            return False, (
-                f"💔 杂交失败...两株灵草灵气相斥枯萎了。\n"
-                f"获得安慰补偿：{compensation:,} 灵石\n"
-                f"再接再厉！"
-            )
+            if random.random() < 0.5:
+                success, _ = await self.storage_ring_manager.store_item(
+                    fresh_player, product, 1, silent=True, external_transaction=True
+                )
+                if not success:
+                    await self.db.conn.rollback()
+                    return False, "❌ 产物无法存入储物戒，杂交已取消（材料未消耗）。"
+                await self.db.update_player_fields(
+                    fresh_player.user_id,
+                    storage_ring_items=fresh_player.storage_ring_items,
+                    commit=False,
+                )
+                await self.db.conn.commit()
+                player.set_storage_ring_items(fresh_player.storage_ring_items)
+                return True, (
+                    f"🧬 杂交成功！\n"
+                    f"━━━━━━━━━━━━━━━\n"
+                    f"【{list(key)[0]}】+【{list(key)[1]}】融合为一株【{product}】！\n"
+                    f"（已存入储物戒，可使用 /种植 {product} 种下）"
+                )
+            else:
+                compensation = 3000
+                # 失败：材料已扣，发安慰补偿（同事务落库）
+                await self.db.update_player_fields(
+                    fresh_player.user_id,
+                    storage_ring_items=fresh_player.storage_ring_items,
+                    commit=False,
+                )
+                await self.db.add_player_gold(player.user_id, compensation, commit=False)
+                await self.db.conn.commit()
+                player.set_storage_ring_items(fresh_player.storage_ring_items)
+                return False, (
+                    f"💔 杂交失败...两株灵草灵气相斥枯萎了。\n"
+                    f"获得安慰补偿：{compensation:,} 灵石\n"
+                    f"再接再厉！"
+                )
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
     async def upgrade_farm(self, player: Player) -> Tuple[bool, str]:
-        """升级灵田"""
+        """升级灵田（v3.56.0：事务内重读等级 + 条件扣款 + 按旧等级 CAS 升级，防重复付费）"""
         farm = await self.get_user_farm(player.user_id)
         if not farm:
             return False, "❌ 你还没有灵田！"
-        
-        current_level = farm["level"]
-        if current_level >= 5:
+
+        pre_level = farm["level"]
+        if pre_level >= 5:
             return False, "❌ 灵田已达最高等级！"
-        
-        level_config = FARM_LEVELS.get(current_level, FARM_LEVELS[1])
-        cost = level_config["upgrade_cost"]
-        
-        if player.gold < cost:
-            return False, f"❌ 升级需要 {cost:,} 灵石。"
+        pre_cost = FARM_LEVELS.get(pre_level, FARM_LEVELS[1])["upgrade_cost"]
+        if player.gold < pre_cost:
+            return False, f"❌ 升级需要 {pre_cost:,} 灵石。"
 
-        # v3.25.5：条件原子扣款（防快照过期透支），不再整行覆写
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (cost, player.user_id, cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 升级需要 {cost:,} 灵石。"
-
-        new_level = current_level + 1
-        await self.db.conn.execute(
-            "UPDATE spirit_farms SET level = ? WHERE user_id = ?",
-            (new_level, player.user_id)
-        )
-        await self.db.conn.commit()
+        await self.db.begin_immediate()
+        try:
+            farm = await self.get_user_farm(player.user_id)
+            if not farm:
+                await self.db.conn.rollback()
+                return False, "❌ 你还没有灵田！"
+            current_level = farm["level"]
+            if current_level >= 5:
+                await self.db.conn.rollback()
+                return False, "❌ 灵田已达最高等级！"
+            cost = FARM_LEVELS.get(current_level, FARM_LEVELS[1])["upgrade_cost"]
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (cost, player.user_id, cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 升级需要 {cost:,} 灵石。"
+            new_level = current_level + 1
+            upgraded = await self.db.conn.execute(
+                "UPDATE spirit_farms SET level = ? WHERE user_id = ? AND level = ?",
+                (new_level, player.user_id, current_level)
+            )
+            if upgraded.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 灵田升级冲突，请重试。"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         
         new_slots = FARM_LEVELS[new_level]["slots"]
         return True, f"🎉 灵田升级到 Lv.{new_level}！格数增加到 {new_slots}"

@@ -106,13 +106,20 @@ def player_required(func: Callable[..., Coroutine[any, any, AsyncGenerator[any, 
 
 
 def _is_command_allowed(message_text: str, allowed_commands: list) -> bool:
-    """检查命令是否在允许列表中"""
+    """检查命令是否在允许列表中（v3.56.0：改为精确匹配指令名，避免
+    「储物戒」「押镖」等白名单前缀放行同前缀的其他指令）"""
     # 兼容带前缀斜杠的情况（如 /签到）
-    clean_text = message_text.lstrip("/")
+    clean_text = message_text.lstrip("/").strip()
+    cmd_name = clean_text.split()[0] if clean_text else ""
     for cmd in allowed_commands:
-        if clean_text.startswith(cmd) or message_text.startswith(cmd):
+        if cmd_name == cmd:
             return True
     return False
+
+
+# v3.56.0 修复(误杀)：贷款逾期宽限期 7 天，宽限期内只催收不删号
+# （与 managers/bank_manager.py 的 BankManager.GRACE_PERIOD 保持一致）
+LOAN_GRACE_PERIOD = 7 * 86400
 
 
 async def _check_loan_status(db, player: Player) -> dict:
@@ -125,8 +132,8 @@ async def _check_loan_status(db, player: Player) -> dict:
         now = int(time.time())
         due_at = loan["due_at"]
         
-        # 检查是否已逾期
-        if now > due_at:
+        # 检查是否已超过宽限期（逾期宽限期内只提醒，不删号）
+        if now > due_at + LOAN_GRACE_PERIOD:
             # 使用事务保护，防止并发删除
             await db.begin_immediate()
             try:
@@ -136,22 +143,23 @@ async def _check_loan_status(db, player: Player) -> dict:
                     await db.conn.rollback()
                     return None
                 
-                if now <= loan["due_at"]:
+                if now <= loan["due_at"] + LOAN_GRACE_PERIOD:
                     await db.conn.rollback()
                     return None
                 
                 player_name = player.user_name or f"道友{player.user_id[:6]}"
                 
-                # 删除玩家（级联删除所有关联数据）
+                # 删除玩家（级联删除所有关联数据；事务内不再内部提交）
                 await db.delete_player_cascade(player.user_id)
                 
-                # 标记贷款逾期
-                await db.ext.mark_loan_overdue(loan["id"])
+                # 标记贷款逾期（事务内挂账）
+                await db.ext.mark_loan_overdue(loan["id"], commit=False)
                 
-                # 记录流水
+                # 记录流水（事务内挂账）
                 await db.ext.add_bank_transaction(
                     player.user_id, "bank_kill", 0, 0,
-                    "逾期未还款，被银行追杀致死", now
+                    "逾期未还款，被银行追杀致死", now,
+                    commit=False
                 )
                 
                 await db.conn.commit()
@@ -176,8 +184,8 @@ async def _check_loan_status(db, player: Player) -> dict:
                 await db.conn.rollback()
                 raise
         
-        # 计算剩余时间
-        remaining_seconds = due_at - now
+        # 计算剩余时间（v3.56.0：逾期但仍在宽限期时显示宽限期倒计时）
+        remaining_seconds = max(0, due_at + LOAN_GRACE_PERIOD - now)
         remaining_days = remaining_seconds // 86400
         remaining_hours = (remaining_seconds % 86400) // 3600
         
@@ -203,8 +211,8 @@ async def _check_loan_status(db, player: Player) -> dict:
             f"\n━━━━━━━━━━━━━━━\n"
             f"{urgency}【{loan_type_name}还款提醒】\n"
             f"应还金额：{total_due:,} 灵石\n"
-            f"剩余时间：{time_str}\n"
-            f"⚠️ 逾期将被银行追杀致死！\n"
+            f"剩余时间：{time_str}（含 {LOAN_GRACE_PERIOD // 86400} 天宽限期）\n"
+            f"⚠️ 宽限期满仍未还款将被银行注销修籍！\n"
             f"请使用 /还款 命令还款"
         )
         

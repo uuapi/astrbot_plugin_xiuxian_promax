@@ -135,25 +135,39 @@ class TribulationBetManager:
     async def _refund_pool(self, uid: str, pool: dict):
         """退还奖池全部托管款并关闭（异常池兜底）"""
         try:
-            # v3.25.5：CAS 抢占作废权（原无条件退款在并发双 tick 下双退款），
-            # 抢占成功后才退款
-            raw = await self.db.ext.get_system_config(self._pool_key(uid))
-            if not raw:
-                return
+            # v3.56.0 修复：CAS 关闭奖池、逐人退款、删除池键放进同一事务并在事务内重读最新奖池
+            # （原实现 CAS 关闭先提交、逐人退款各自提交：退款中途失败则奖池已关但托管款
+            #  未退；且按调用方传入的旧 pool 退款，可能与最新注单不一致）
+            await self.db.ext.ensure_system_config_table()
+            key = self._pool_key(uid)
+            await self.db.begin_immediate()
             try:
-                cur = json.loads(raw)
+                raw = await self.db.ext.get_system_config(key)
+                if not raw:
+                    await self.db.conn.rollback()
+                    return
+                try:
+                    cur = json.loads(raw)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    cur = None
+                if not (isinstance(cur, dict) and cur.get("open")):
+                    await self.db.conn.rollback()
+                    return
+                closed = {**cur, "open": False}
+                upd = await self.db.conn.execute(
+                    "UPDATE system_config SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+                    (json.dumps(closed, ensure_ascii=False), int(time.time()), key, raw)
+                )
+                if upd.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return  # 已被其他路径抢占处理
+                for better_id, bet in self._normalize_bets(cur.get("bets")).items():
+                    await self.db.add_player_gold(better_id, bet["amount"], commit=False)
+                await self.db.conn.execute("DELETE FROM system_config WHERE key = ?", (key,))
+                await self.db.conn.commit()
             except Exception:
-                cur = None
-            if not (isinstance(cur, dict) and cur.get("open")):
-                return
-            closed = {**cur, "open": False}
-            if not await self.db.ext.syscfg_cas(
-                self._pool_key(uid), json.dumps(closed, ensure_ascii=False), raw
-            ):
-                return  # 已被其他路径抢占处理
-            for better_id, bet in self._normalize_bets(pool.get("bets")).items():
-                await self.db.add_player_gold(better_id, bet["amount"])
-            await self.db.ext.set_system_config(self._pool_key(uid), "")
+                await self.db.conn.rollback()
+                raise
             logger.info(f"[tribbet] 遗留奖池已作废退款: {uid}")
         except Exception as e:
             logger.warning(f"[tribbet] 遗留奖池退款失败: {e}")
@@ -188,42 +202,46 @@ class TribulationBetManager:
             if better.gold < amount:
                 return False, f"❌ 灵石不足！你只有 {better.gold:,} 灵石。"
 
-            # v3.25.5 并发加固：注单落库改 CAS 抢占（原"读池→扣款→整体覆写"在并发下
-            # 会覆盖他人注单致托管款蒸发；覆写若落在开奖 CAS 之后还会复活已开奖池致双退款）。
-            # 条件原子扣款在前，CAS 失败自动退款重读重试
-            pool = None
-            for _ in range(3):
-                raw = await self.db.ext.get_system_config(self._pool_key(pool_uid))
+            # v3.56.0 修复：重读奖池、条件扣款、写入注单放进同一事务
+            # （原实现先扣款提交再 CAS 写池，CAS 失败再单独退款：扣款与写池之间崩溃/异常
+            #  则托管款无记录丢失，退款失败亦无法对账；并发下还会互相覆盖注单）
+            await self.db.ext.ensure_system_config_table()
+            key = self._pool_key(pool_uid)
+            await self.db.begin_immediate()
+            try:
+                raw = await self.db.ext.get_system_config(key)
                 try:
                     cur = json.loads(raw) if raw else None
-                except Exception:
+                except (json.JSONDecodeError, TypeError, ValueError):
                     cur = None
                 if not (isinstance(cur, dict) and cur.get("open")):
+                    await self.db.conn.rollback()
                     return False, "❌ 当前没有进行中的渡劫观礼。"
                 if float(cur.get("end_ts", 0) or 0) < time.time():
+                    await self.db.conn.rollback()
                     return False, "❌ 本场观礼下注窗口已关闭，静候开奖。"
                 bets = self._normalize_bets(cur.get("bets"))
                 if better.user_id in bets:
+                    await self.db.conn.rollback()
                     return False, "❌ 本场观礼你已下注，每人限押一次。"
 
                 cursor = await self.db.conn.execute(
                     "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                     (amount, better.user_id, amount)
                 )
-                await self.db.conn.commit()
                 if cursor.rowcount == 0:
+                    await self.db.conn.rollback()
                     return False, f"❌ 灵石不足！你只有 {better.gold:,} 灵石。"
 
                 bets[better.user_id] = {"amount": amount, "side": side}
                 cur["bets"] = bets
-                if await self.db.ext.syscfg_cas(
-                    self._pool_key(pool_uid), json.dumps(cur, ensure_ascii=False), raw or None
-                ):
-                    pool = cur
-                    break
-                await self.db.add_player_gold(better.user_id, amount)  # CAS 失败回滚扣款
-            else:
-                return False, "❌ 观礼下注正忙，请稍后再试。"
+                await self.db.ext.set_system_config(key, json.dumps(cur, ensure_ascii=False), commit=False)
+                await self.db.conn.commit()
+                pool = cur
+            except Exception:
+                await self.db.conn.rollback()
+                raise
+            better.gold = max(0, getattr(better, "gold", 0) - amount)
 
             bets = pool["bets"]
             total = sum(v["amount"] for v in bets.values())
@@ -271,48 +289,70 @@ class TribulationBetManager:
     async def _settle_pool(self, pool_uid: str, pool: dict) -> str:
         """开奖：押对者瓜分奖池（含本金），返回摘要文本供主控广播。"""
         try:
-            # CAS 抢占关闭：防止定时与手动并发双开奖
-            closed = await self.db.ext.syscfg_cas(self._pool_key(pool_uid), "", json.dumps(pool, ensure_ascii=False))
-            if not closed:
-                return ""
-            player = await self.db.get_player_by_id(pool_uid)
-            target_name = pool.get("target_name") or (player.user_name if player else "神秘修士")
-            success = bool(pool.get("sealed_success"))
-            win_side = "success" if success else "fail"
-
-            bets = self._normalize_bets(pool.get("bets"))
-            total_pool = sum(v["amount"] for v in bets.values())
-            win_total = sum(v["amount"] for v in bets.values() if v["side"] == win_side)
-
-            lines = [
-                "🗡️【渡劫观礼 · 开奖】",
-                "━━━━━━━━━━━━━━━",
-            ]
-
-            if success:
-                lines.append(f"🎉 {target_name} 渡劫成功，天地同贺！")
-            else:
-                lines.append(f"💀 {target_name} 渡劫失败……观礼众修哗然。")
-
-            if total_pool <= 0:
-                lines.append("（本届观礼无人下注）")
-            elif win_total <= 0:
-                lines.append("❌ 无人押中，奖池灵石散入天地，充作天道灵机。")
-            else:
-                lines.append(f"💰 总奖池 {total_pool:,} 灵石，押对总额 {win_total:,} 灵石")
-                for uid, bet in bets.items():
-                    if bet["side"] != win_side:
-                        continue
-                    payout = int(total_pool * bet["amount"] / win_total)
+            # v3.56.0 修复：CAS 关闭奖池、逐人派奖挂账放进同一事务并在事务内重读奖池原文
+            # （原实现 CAS 关闭先提交、逐人派奖各自提交且失败只记日志：派奖中途失败则
+            #  奖池已关，中奖者灵石永久丢失；CAS 期望值来自调用方旧快照，并发下易失配）
+            await self.db.ext.ensure_system_config_table()
+            key = self._pool_key(pool_uid)
+            await self.db.begin_immediate()
+            try:
+                raw = await self.db.ext.get_system_config(key)
+                cur = None
+                if raw:
                     try:
-                        await self.db.add_player_gold(uid, payout)
+                        cur = json.loads(raw)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        cur = None
+                if not (isinstance(cur, dict) and cur.get("open")):
+                    await self.db.conn.rollback()
+                    return ""
+                pool = cur
+                upd = await self.db.conn.execute(
+                    "UPDATE system_config SET value = '', updated_at = ? WHERE key = ? AND value = ?",
+                    (int(time.time()), key, raw)
+                )
+                if upd.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return ""
+                player = await self.db.get_player_by_id(pool_uid)
+                target_name = pool.get("target_name") or (player.user_name if player else "神秘修士")
+                success = bool(pool.get("sealed_success"))
+                win_side = "success" if success else "fail"
+
+                bets = self._normalize_bets(pool.get("bets"))
+                total_pool = sum(v["amount"] for v in bets.values())
+                win_total = sum(v["amount"] for v in bets.values() if v["side"] == win_side)
+
+                lines = [
+                    "🗡️【渡劫观礼 · 开奖】",
+                    "━━━━━━━━━━━━━━━",
+                ]
+
+                if success:
+                    lines.append(f"🎉 {target_name} 渡劫成功，天地同贺！")
+                else:
+                    lines.append(f"💀 {target_name} 渡劫失败……观礼众修哗然。")
+
+                if total_pool <= 0:
+                    lines.append("（本届观礼无人下注）")
+                elif win_total <= 0:
+                    lines.append("❌ 无人押中，奖池灵石散入天地，充作天道灵机。")
+                else:
+                    lines.append(f"💰 总奖池 {total_pool:,} 灵石，押对总额 {win_total:,} 灵石")
+                    for uid, bet in bets.items():
+                        if bet["side"] != win_side:
+                            continue
+                        payout = int(total_pool * bet["amount"] / win_total)
+                        await self.db.add_player_gold(uid, payout, commit=False)
                         winner = await self.db.get_player_by_id(uid)
                         name = winner.user_name if winner else "神秘修士"
                         lines.append(f"  🏅 {name}：押对 {bet['amount']:,} → 获得 {payout:,} 灵石")
-                    except Exception as e:
-                        logger.warning(f"[tribbet] 派奖失败 uid={uid}: {e}")
 
-            lines.append("━━━━━━━━━━━━━━━")
+                lines.append("━━━━━━━━━━━━━━━")
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
             return "\n".join(lines)
         except Exception as e:
             logger.warning(f"[tribbet] settle 异常: {e}")

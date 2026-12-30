@@ -75,23 +75,35 @@ class BlessedLandManager:
         if player.gold < price:
             return False, f"❌ 灵石不足！【{name}】需要 {price:,} 灵石。"
 
-        # v3.25.5：条件原子扣款（不再整行覆写；家具存于 blessed_lands 表，无需动 players 其他字段）
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (price, player.user_id, price)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 灵石不足！【{name}】需要 {price:,} 灵石。"
-        player.gold -= price
-
-        furniture = land.get("furniture_list") or []
-        furniture.append(name)
-        await self.db.conn.execute(
-            "UPDATE blessed_lands SET furniture = ? WHERE user_id = ?",
-            (json.dumps(furniture, ensure_ascii=False), player.user_id)
-        )
-        await self.db.conn.commit()
+        # v3.56.0 修复：扣款与写家具放进同一事务并在事务内重读最新家具列表
+        # （原实现先扣款、后整段覆写家具列表，并发可重复购买同一家具或丢失对方的购买）
+        await self.db.begin_immediate()
+        try:
+            land = await self.get_user_blessed_land(player.user_id)
+            if not land:
+                await self.db.conn.rollback()
+                return False, "❌ 你还没有洞天！先使用 /购买洞天 1。"
+            if self.has_furniture(land, name):
+                await self.db.conn.rollback()
+                return False, f"❌ 你的洞天已经放置了【{name}】。"
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (price, player.user_id, price)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！【{name}】需要 {price:,} 灵石。"
+            furniture = land.get("furniture_list") or []
+            furniture.append(name)
+            await self.db.conn.execute(
+                "UPDATE blessed_lands SET furniture = ? WHERE user_id = ?",
+                (json.dumps(furniture, ensure_ascii=False), player.user_id)
+            )
+            await self.db.conn.commit()
+            player.gold = max(0, player.gold - price)
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         return True, (
             f"🛋️ 装修成功！\n"
@@ -121,34 +133,40 @@ class BlessedLandManager:
         if player.gold < price:
             return False, f"❌ 灵石不足！购买{land_config['name']}需要 {price:,} 灵石。"
 
-        # v3.25.5 修复落库顺序：先 INSERT 占坑（UNIQUE 冲突→并发双击友好提示），
-        # 再条件原子扣款；原顺序先扣款后 INSERT，并发双击时钱已扣、洞天没拿到
+        # v3.56.0 修复：扣款与 INSERT 放进同一事务（原实现先占坑提交再扣款，且失败回滚依赖
+        # 后续 DELETE；并发购买/中途异常都可能留下无主洞天或白扣灵石）
+        await self.db.begin_immediate()
         try:
-            await self.db.conn.execute(
-                """
-                INSERT INTO blessed_lands (user_id, land_type, land_name, level, exp_bonus,
-                                           gold_per_hour, last_collect_time)
-                VALUES (?, ?, ?, 1, ?, ?, ?)
-                """,
-                (player.user_id, land_type, land_config["name"], land_config["exp_bonus"],
-                 land_config["gold_per_hour"], int(time.time()))
-            )
-            await self.db.conn.commit()
-        except Exception as e:
-            if "UNIQUE" in str(e):
+            if await self.get_user_blessed_land(player.user_id):
+                await self.db.conn.rollback()
                 return False, "❌ 你已拥有洞天，请先升级而非重新购买。"
-            raise
-
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (price, player.user_id, price)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            # 扣款失败：释放占坑
-            await self.db.conn.execute("DELETE FROM blessed_lands WHERE user_id = ?", (player.user_id,))
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (price, player.user_id, price)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！购买{land_config['name']}需要 {price:,} 灵石。"
+            try:
+                await self.db.conn.execute(
+                    """
+                    INSERT INTO blessed_lands (user_id, land_type, land_name, level, exp_bonus,
+                                               gold_per_hour, last_collect_time)
+                    VALUES (?, ?, ?, 1, ?, ?, ?)
+                    """,
+                    (player.user_id, land_type, land_config["name"], land_config["exp_bonus"],
+                     land_config["gold_per_hour"], int(time.time()))
+                )
+            except Exception as e:
+                await self.db.conn.rollback()
+                if "UNIQUE" in str(e):
+                    return False, "❌ 你已拥有洞天，请先升级而非重新购买。"
+                raise
             await self.db.conn.commit()
-            return False, f"❌ 灵石不足！购买{land_config['name']}需要 {price:,} 灵石。"
+            player.gold = max(0, player.gold - price)
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         return True, (
             f"✨ 恭喜获得【{land_config['name']}】！\n"
@@ -187,28 +205,46 @@ class BlessedLandManager:
         if player.gold < upgrade_cost:
             return False, f"❌ 灵石不足！升级需要 {upgrade_cost:,} 灵石。"
 
-        # 升级加成
-        new_level = current_level + 1
-        new_exp_bonus = config["exp_bonus"] * (1 + new_level * 0.1)
-        new_gold_per_hour = int(config["gold_per_hour"] * (1 + new_level * 0.15))
+        # v3.56.0 修复：事务内重读洞天等级并条件扣款 + 按旧等级更新
+        # （原实现扣款与更新分离，并发升级会重复扣款只升一级或整行覆盖）
+        await self.db.begin_immediate()
+        try:
+            land = await self.get_user_blessed_land(player.user_id)
+            if not land:
+                await self.db.conn.rollback()
+                return False, "❌ 你还没有洞天！使用 /购买洞天 <类型> 获取。"
+            land_type = land["land_type"]
+            current_level = land["level"]
+            config = BLESSED_LANDS.get(land_type, BLESSED_LANDS[1])
+            if current_level >= config["max_level"]:
+                await self.db.conn.rollback()
+                return False, f"❌ 你的{land['land_name']}已达最高等级 {config['max_level']}！"
+            upgrade_cost = level_cost_map.get(land_type, 1000)
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (upgrade_cost, player.user_id, upgrade_cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！升级需要 {upgrade_cost:,} 灵石。"
 
-        # v3.25.5：条件原子扣款（防快照过期透支），不再整行覆写
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (upgrade_cost, player.user_id, upgrade_cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 灵石不足！升级需要 {upgrade_cost:,} 灵石。"
-
-        await self.db.conn.execute(
-            """
-            UPDATE blessed_lands SET level = ?, exp_bonus = ?, gold_per_hour = ?
-            WHERE user_id = ?
-            """,
-            (new_level, new_exp_bonus, new_gold_per_hour, player.user_id)
-        )
-        await self.db.conn.commit()
+            new_level = current_level + 1
+            new_exp_bonus = config["exp_bonus"] * (1 + new_level * 0.1)
+            new_gold_per_hour = int(config["gold_per_hour"] * (1 + new_level * 0.15))
+            upd = await self.db.conn.execute(
+                """
+                UPDATE blessed_lands SET level = ?, exp_bonus = ?, gold_per_hour = ?
+                WHERE user_id = ? AND level = ?
+                """,
+                (new_level, new_exp_bonus, new_gold_per_hour, player.user_id, current_level)
+            )
+            if upd.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 洞天升级冲突，请重试。"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         
         return True, (
             f"🎉 {land['land_name']}升级到 Lv.{new_level}！\n"
@@ -246,17 +282,25 @@ class BlessedLandManager:
         exp_income = int(player.experience * land["exp_bonus"] * hours * 0.01)
         exp_income = min(exp_income, max_exp_per_hour * hours)
 
-        # v3.25.5：先原子占用收取权（原读-改-写可并发双收），成功后发奖励；
-        # 奖励改原子累加，不再整行覆写玩家快照
-        cursor = await self.db.conn.execute(
-            "UPDATE blessed_lands SET last_collect_time = ? WHERE user_id = ? AND last_collect_time = ?",
-            (now, player.user_id, last_collect)
-        )
-        if cursor.rowcount == 0:
-            return False, "❌ 收取失败：产出可能刚被领取过，请稍后再试。"
-        await self.db.conn.commit()
-        await self.db.add_player_gold(player.user_id, gold_income)
-        await self.db.add_player_exp(player.user_id, exp_income)
+        # v3.56.0 修复：占用收取权与发放奖励放进同一事务（原实现先提交收取权再发奖，
+        # 发奖失败则产出永久丢失）
+        await self.db.begin_immediate()
+        try:
+            cursor = await self.db.conn.execute(
+                "UPDATE blessed_lands SET last_collect_time = ? WHERE user_id = ? AND last_collect_time = ?",
+                (now, player.user_id, last_collect)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 收取失败：产出可能刚被领取过，请稍后再试。"
+            await self.db.add_player_gold(player.user_id, gold_income, commit=False)
+            await self.db.add_player_exp(player.user_id, exp_income, commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        player.gold += gold_income
+        player.experience += exp_income
         
         return True, (
             f"✅ 洞天收取成功！\n"
@@ -301,37 +345,47 @@ class BlessedLandManager:
         if player.gold < advance_cost:
             return False, f"❌ 灵石不足！进阶需要 {advance_cost:,} 灵石。"
 
-        # v3.25.5：条件原子扣款（防快照过期透支），不再整行覆写
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (advance_cost, player.user_id, advance_cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 灵石不足！进阶需要 {advance_cost:,} 灵石。"
-
         # 取消等级保留，每次进阶后从1级开始
         initial_level = 1
 
-        # v3.25.5 修复：进阶保留已购家具（原 DELETE 整行重建，2-10 万灵石/件的家具静默蒸发）
-        furniture_json = existing.get("furniture") or "[]"
+        # v3.56.0 修复：扣款 + 删除旧洞天 + 插入新洞天放进同一事务并复核旧类型/等级
+        # （原实现扣款先提交，后续写库失败则灵石白扣；并发进阶还可能重复扣款）
+        await self.db.begin_immediate()
+        try:
+            existing = await self.get_user_blessed_land(player.user_id)
+            if not existing:
+                await self.db.conn.rollback()
+                return False, "❌ 你还没有洞天！"
+            if existing["land_type"] != current_type or existing["level"] < current_config["max_level"]:
+                await self.db.conn.rollback()
+                return False, "❌ 洞天状态已变化，请重试。"
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (advance_cost, player.user_id, advance_cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！进阶需要 {advance_cost:,} 灵石。"
 
-        # 删除原洞天，创建新洞天
-        await self.db.conn.execute(
-            "DELETE FROM blessed_lands WHERE user_id = ?",
-            (player.user_id,)
-        )
-        await self.db.conn.execute(
-            """
-            INSERT INTO blessed_lands (user_id, land_type, land_name, level, exp_bonus,
-                                       gold_per_hour, last_collect_time, furniture)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (player.user_id, target_type, target_config["name"], initial_level,
-             target_config["exp_bonus"], target_config["gold_per_hour"], int(time.time()),
-             furniture_json)
-        )
-        await self.db.conn.commit()
+            # v3.25.5 修复：进阶保留已购家具（原 DELETE 整行重建，2-10 万灵石/件的家具静默蒸发）
+            furniture_json = existing.get("furniture") or "[]"
+
+            upd = await self.db.conn.execute(
+                "UPDATE blessed_lands SET land_type = ?, land_name = ?, level = ?, exp_bonus = ?, "
+                "gold_per_hour = ?, last_collect_time = ?, furniture = ? "
+                "WHERE user_id = ? AND land_type = ? AND level >= ?",
+                (target_type, target_config["name"], initial_level,
+                 target_config["exp_bonus"], target_config["gold_per_hour"], int(time.time()),
+                 furniture_json, player.user_id, current_type, current_config["max_level"])
+            )
+            if upd.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 洞天状态已变化，请重试。"
+            await self.db.conn.commit()
+            player.gold = max(0, player.gold - advance_cost)
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         # 家具保留提示
         try:

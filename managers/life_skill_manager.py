@@ -97,11 +97,20 @@ class LifeSkillManager:
         if not self.storage_ring_mgr:
             return False, "❌ 系统异常：储物戒管理器未加载。"
 
+        # v3.56.0 修复：先用 CAS 抢占今日名额，再入库；入库失败则回滚日期标记
+        # （原实现先入库后写日期，并发 /制符 可多领、写标记失败可无限重复领）
+        expect_old = last_day if last_day else None
+        if not await self.db.ext.syscfg_cas(key, today, expect_old):
+            return False, "❌ 你今日已经绘制过符箓了，明日再来。"
+
         success, msg = await self.storage_ring_mgr.store_item(player, "引雷符", 1, silent=True)
         if not success:
+            # 回滚今日名额标记（仅当标记仍是本次写入的 today）
+            try:
+                await self.db.ext.syscfg_cas(key, last_day or "", today)
+            except Exception:
+                pass
             return False, f"❌ 绘制成功但存入储物戒失败：{msg}"
-
-        await self.db.ext.set_system_config(key, today)
         return True, (
             "🖌️ 符箓绘制成功！\n"
             "━━━━━━━━━━━━━━━\n"

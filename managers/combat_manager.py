@@ -287,7 +287,9 @@ class CombatManager:
                 player1.hp -= reflect_dmg
                 combat_log.append(f"🛡️ {player2.name} 触发反伤，反弹 {reflect_dmg} 点伤害！")
             
-            if player2.hp <= 0: break
+            # v3.56.0 修复：反伤可能同归于尽，player1 阵亡也必须立即结束回合
+            # （原实现只判断 player2.hp，已阵亡的玩家1还会继续被攻击）
+            if player2.hp <= 0 or player1.hp <= 0: break
             
             # 玩家2攻击
             dmg2, logs2, heal2 = cls._execute_attack(player2, player1)

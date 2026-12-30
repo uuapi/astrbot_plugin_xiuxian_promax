@@ -140,7 +140,8 @@ class MarriageManager:
             )
             await self.db.conn.commit()
             if cursor.rowcount == 0:
-                await self._save_req(other, None)
+                # v3.56.0 修复：按本次写入的请求内容 CAS 清空，避免误清并发写入的新请求
+                await self.db.ext.syscfg_cas(self._req_key(other), "", req_json)
                 return False, f"❌ 结契需 {PROPOSAL_COST:,} 灵石礼金，你当前持有 {player.gold:,}，灵石不足。"
 
             remain_min = REQUEST_EXPIRE // 60
@@ -169,24 +170,84 @@ class MarriageManager:
                 return False, "⌛ 结契请求已过期（300 秒内未应允）。"
 
             proposer_id = req.get("proposer_id", "")
+            if not proposer_id or proposer_id == me:
+                await self._save_req(me, None)
+                return False, "❌ 该结契请求无效。"
             # 再次校验双方均未结契（防止请求期间另有结契）
             if await self._load_marriage(me) or await self._load_marriage(proposer_id):
-                await self._save_req(me, None)
+                await self.db.ext.syscfg_cas(self._req_key(me), "", json.dumps(req, ensure_ascii=False))
                 return False, "❌ 双方中已有人另结道侣，此段姻缘作罢。"
 
-            # v3.23.0：CAS 抢占清空请求（成功者才发贺礼），并发双发已封堵
-            req_raw = json.dumps(req, ensure_ascii=False)
-            cleared = await self.db.ext.syscfg_cas(self._req_key(me), "", req_raw)
-            if not cleared:
-                return False, "❌ 该请求已被处理。"
+            # v3.56.0 修复：清空请求、双向写入婚契、发放贺礼放进同一事务，并在事务内复核
+            # 请求内容与双方婚契状态（原实现 CAS 清请求后分多步提交：并发接受两份不同请求时
+            # 可让一方同时拥有两个道侣并覆盖婚契；中途失败会丢婚契或丢贺礼）
+            await self.db.ext.ensure_system_config_table()
+            req_key = self._req_key(me)
+            await self.db.begin_immediate()
+            try:
+                raw_req2 = await self.db.ext.get_system_config(req_key)
+                try:
+                    req2 = json.loads(raw_req2) if raw_req2 else None
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    req2 = None
+                if not isinstance(req2, dict):
+                    await self.db.conn.rollback()
+                    return False, "❌ 该请求已被处理。"
+                if int(time.time()) - int(req2.get("ts", 0)) > REQUEST_EXPIRE:
+                    await self.db.conn.execute("DELETE FROM system_config WHERE key = ?", (req_key,))
+                    await self.db.conn.commit()
+                    return False, "⌛ 结契请求已过期（300 秒内未应允）。"
+                proposer_id = req2.get("proposer_id", "")
+                if not proposer_id or proposer_id == me:
+                    await self.db.conn.execute("DELETE FROM system_config WHERE key = ?", (req_key,))
+                    await self.db.conn.commit()
+                    return False, "❌ 该结契请求无效。"
 
-            now = int(time.time())
-            await self._save_marriage(me, proposer_id, now)
-            await self._save_marriage(proposer_id, me, now)
+                # 事务内复核双方均无婚契
+                for _uid in (me, proposer_id):
+                    async with self.db.conn.execute(
+                        "SELECT value FROM system_config WHERE key = ?",
+                        (self._marriage_key(_uid),)
+                    ) as cur:
+                        _row = await cur.fetchone()
+                    if _row and _row[0]:
+                        try:
+                            _m = json.loads(_row[0])
+                        except (json.JSONDecodeError, TypeError, ValueError):
+                            _m = None
+                        if isinstance(_m, dict) and _m.get("partner_id"):
+                            await self.db.conn.execute(
+                                "UPDATE system_config SET value = '', updated_at = ? WHERE key = ? AND value = ?",
+                                (int(time.time()), req_key, raw_req2)
+                            )
+                            await self.db.conn.commit()
+                            return False, "❌ 双方中已有人另结道侣，此段姻缘作罢。"
 
-            # 双方各得 2 万修为贺礼
-            await self.db.add_player_exp(me, GIFT_EXP)
-            await self.db.add_player_exp(proposer_id, GIFT_EXP)
+                # CAS 清空请求（基于事务内读到的原始文本）
+                cleared = await self.db.conn.execute(
+                    "UPDATE system_config SET value = '', updated_at = ? WHERE key = ? AND value = ?",
+                    (int(time.time()), req_key, raw_req2)
+                )
+                if cleared.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, "❌ 该请求已被处理。"
+
+                now = int(time.time())
+                for _a, _b in ((me, proposer_id), (proposer_id, me)):
+                    _val = json.dumps({"partner_id": _b, "since": now, "bond": 0}, ensure_ascii=False)
+                    await self.db.conn.execute(
+                        "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = ?",
+                        (self._marriage_key(_a), _val, now, _val, now)
+                    )
+
+                # 双方各得 2 万修为贺礼（事务内挂账）
+                await self.db.add_player_exp(me, GIFT_EXP, commit=False)
+                await self.db.add_player_exp(proposer_id, GIFT_EXP, commit=False)
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
 
             since_str = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M")
             return True, (
@@ -216,13 +277,55 @@ class MarriageManager:
                     f"你当前持有 {player.gold:,}，灵石不足。"
                 )
 
-            partner_id = marriage.get("partner_id", "")
-            await self.db.add_player_gold(me, -DIVORCE_COST)
-            await self.db.ext.set_system_config(self._marriage_key(me), "")
-            await self.db.ext.set_system_config(self._marriage_key(partner_id), "")
-
-            # 同步清除可能残留的未过期请求（对方再发来的）
-            await self._save_req(me, None)
+            # v3.56.0 修复：事务内重读婚契、条件扣费并原子清除双方婚契
+            # （原实现用旧快照直接扣款+无条件清键：并发 /解除结契 可重复扣费，
+            #  且对方若已另结新缘会被误清；中途失败导致扣了钱婚契还在）
+            await self.db.ext.ensure_system_config_table()
+            now = int(time.time())
+            await self.db.begin_immediate()
+            try:
+                raw_me = await self.db.ext.get_system_config(self._marriage_key(me))
+                try:
+                    m = json.loads(raw_me) if raw_me else None
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    m = None
+                if not isinstance(m, dict) or not m.get("partner_id"):
+                    await self.db.conn.rollback()
+                    return False, "❌ 你尚未与任何道侣结契。"
+                partner_id = m.get("partner_id", "")
+                cursor = await self.db.conn.execute(
+                    "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                    (DIVORCE_COST, me, DIVORCE_COST)
+                )
+                if cursor.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, (
+                        f"❌ 解除结契需 {DIVORCE_COST:,} 灵石分手费，"
+                        f"你当前持有 {player.gold:,}，灵石不足。"
+                    )
+                await self.db.conn.execute(
+                    "DELETE FROM system_config WHERE key = ?", (self._marriage_key(me),)
+                )
+                # 仅当对方婚契仍指向自己时才清除，避免误删对方的新婚契
+                if partner_id:
+                    raw_p = await self.db.ext.get_system_config(self._marriage_key(partner_id))
+                    try:
+                        pd = json.loads(raw_p) if raw_p else None
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        pd = None
+                    if isinstance(pd, dict) and pd.get("partner_id") == me:
+                        await self.db.conn.execute(
+                            "DELETE FROM system_config WHERE key = ?", (self._marriage_key(partner_id),)
+                        )
+                # 同步清除可能残留的未过期请求
+                await self.db.conn.execute(
+                    "DELETE FROM system_config WHERE key = ?", (self._req_key(me),)
+                )
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
+            player.gold = max(0, player.gold - DIVORCE_COST)
 
             return True, (
                 f"💔 缘尽情断，结契已解除。\n"
@@ -266,17 +369,28 @@ class MarriageManager:
             if n <= 0 or uid_a == uid_b:
                 return
             for uid, other in ((uid_a, uid_b), (uid_b, uid_a)):
-                marriage = await self._load_marriage(uid)
-                if not marriage or marriage.get("partner_id") != other:
-                    continue
-                try:
-                    bond = int(marriage.get("bond", 0)) + n
-                except (TypeError, ValueError):
-                    bond = n
-                marriage["bond"] = bond
-                await self.db.ext.set_system_config(
-                    self._marriage_key(uid), json.dumps(marriage, ensure_ascii=False)
-                )
+                # v3.56.0 修复：羁绊值改 CAS 重试累加（原实现读-改-写整段覆写，
+                # 双修/送礼/共同历练并发时会互相覆盖丢羁绊）
+                key = self._marriage_key(uid)
+                for _ in range(5):
+                    raw = await self.db.ext.get_system_config(key)
+                    if not raw:
+                        break
+                    try:
+                        marriage = json.loads(raw)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        break
+                    if not isinstance(marriage, dict) or marriage.get("partner_id") != other:
+                        break
+                    try:
+                        bond = int(marriage.get("bond", 0)) + n
+                    except (TypeError, ValueError):
+                        bond = n
+                    marriage["bond"] = bond
+                    if await self.db.ext.syscfg_cas(
+                        key, json.dumps(marriage, ensure_ascii=False), raw
+                    ):
+                        break
         except Exception as e:
             logger.error(f"[玩家结契] 增加羁绊失败: {e}")
 
@@ -313,17 +427,61 @@ class MarriageManager:
             await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
             return False, "❌ 储物戒系统未加载，送礼失败（名额已退回）。"
 
-        ok, msg = await storage_ring_mgr.retrieve_item(player, item_name, 1)
-        if not ok:
+        # v3.56.0 修复：扣除送礼者物品与存入道侣储物戒放进同一事务
+        # （原实现两次独立提交，中途失败或并发会丢物品/复制物品）
+        ext_ok = False
+        item_taken = False
+        await self.db.begin_immediate()
+        try:
+            fresh_me = await self.db.get_player_by_id(me)
+            fresh_partner = await self.db.get_player_by_id(partner_id)
+            if not fresh_me or not fresh_partner:
+                await self.db.conn.rollback()
+                await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
+                return False, "❌ 道侣数据异常，送礼失败（名额已退回）。"
+            try:
+                ok, msg = await storage_ring_mgr.retrieve_item(
+                    fresh_me, item_name, 1, external_transaction=True
+                )
+                ext_ok = True
+            except TypeError:
+                # 兼容不支持 external_transaction 的储物戒实现（如测试桩）
+                ok, msg = await storage_ring_mgr.retrieve_item(fresh_me, item_name, 1)
+            if not ok:
+                await self.db.conn.rollback()
+                await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
+                return False, f"❌ 赠送失败：你的储物戒里没有【{item_name}】x1。"
+            item_taken = True
+            ok2, msg2 = await storage_ring_mgr.store_item(
+                fresh_partner, item_name, 1, silent=True, external_transaction=True
+            )
+            if not ok2:
+                await self.db.conn.rollback()
+                if item_taken and not ext_ok:
+                    await storage_ring_mgr.store_item(player, item_name, 1, silent=True)
+                await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
+                return False, f"❌ 道侣储物戒已满，礼物已退回（{msg2}）"
+            await self.db.update_player_fields(
+                fresh_me.user_id, storage_ring_items=fresh_me.storage_ring_items, commit=False
+            )
+            await self.db.update_player_fields(
+                fresh_partner.user_id, storage_ring_items=fresh_partner.storage_ring_items, commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            if item_taken and not ext_ok:
+                try:
+                    await storage_ring_mgr.store_item(player, item_name, 1, silent=True)
+                except Exception:
+                    pass
             await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
-            return False, f"❌ 赠送失败：你的储物戒里没有【{item_name}】x1。"
-
-        ok2, msg2 = await storage_ring_mgr.store_item(partner, item_name, 1, silent=True)
-        if not ok2:
-            # 对方装不下 → 退回自己的储物戒
-            await storage_ring_mgr.store_item(player, item_name, 1, silent=True)
-            await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
-            return False, f"❌ 道侣储物戒已满，礼物已退回（{msg2}）"
+            raise
+        try:
+            player.set_storage_ring_items(fresh_me.storage_ring_items)
+            partner.set_storage_ring_items(fresh_partner.storage_ring_items)
+        except Exception:
+            pass
 
         await self.add_bond(me, partner_id, self.GIFT_BOND)
         # v3.49.0 周报记录

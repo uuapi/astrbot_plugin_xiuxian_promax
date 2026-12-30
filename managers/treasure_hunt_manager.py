@@ -104,19 +104,28 @@ class TreasureHuntManager:
     async def grab(self, player: Player) -> Tuple[bool, str]:
         """/夺宝：先到先得（v3.23.0 改 CAS 抢占：修改后的 JSON 原子覆写，失败即被人抢先）"""
         now = int(time.time())
-        active = await self._load_active()
+        # v3.56.0 修复：以数据库里读到的原始 JSON 作为 CAS 期望旧值
+        # （原实现自造 {claimed: False, claimed_by: None} 旧值，与 try_spawn 写入的
+        # 无 claimed_by 键的 JSON 永不相等，导致 /夺宝 永远失败）
+        old_raw = await self.db.ext.get_system_config(self._active_key())
+        active = {}
+        if old_raw:
+            try:
+                parsed = json.loads(old_raw)
+                active = parsed if isinstance(parsed, dict) else {}
+            except (json.JSONDecodeError, TypeError):
+                active = {}
         if not active or active.get("claimed"):
             return False, "🏜️ 原野空空，当前没有现世的天材地宝。静待天道异象吧。"
         if now > active.get("expire_ts", 0):
             return False, "💨 宝物灵光已散（已过期消散）。"
 
-        # CAS 抢占：以当前完整 JSON 为期望旧值，原子写入已领取状态
-        active["claimed"] = True
-        active["claimed_by"] = player.user_name or player.user_id[:8]
-        old_raw = json.dumps({**active, "claimed": False, "claimed_by": None}, ensure_ascii=False)
-        claimed = await self.db.ext.syscfg_cas(self._active_key(), json.dumps(active, ensure_ascii=False), old_raw)
+        # CAS 抢占：原子写入已领取状态
+        new_active = {**active, "claimed": True, "claimed_by": player.user_name or player.user_id[:8]}
+        claimed = await self.db.ext.syscfg_cas(self._active_key(), json.dumps(new_active, ensure_ascii=False), old_raw)
         if not claimed:
             return False, "💨 差之毫厘！宝物刚被其他道友夺走……"
+        active = new_active
 
         exp_gain = int(active.get("exp", 0))
         gold_gain = int(active.get("gold", 0))

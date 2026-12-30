@@ -51,14 +51,36 @@ class NestDefenseManager:
             return None
         try:
             data = json.loads(raw)
-            return data if isinstance(data, dict) else None
         except (json.JSONDecodeError, TypeError):
             return None
+        if not isinstance(data, dict):
+            return None
+        return data
+
+    async def get_active_state(self) -> Optional[dict]:
+        """仅返回进行中的活动状态；已结算终态（open=False）视为无活动。
+
+        v3.56.0 修复：终态保留 open=False 供查询/排障，但不再视为进行中，
+        否则活动永久卡死且过期结算可被反复触发（每次全服扣 5%）。
+        """
+        data = await self.get_state()
+        if not data or data.get("open") is False:
+            return None
+        return data
 
     async def start(self) -> Tuple[bool, str]:
         """管理员开启（CAS 防重复开启）"""
-        if await self.get_state():
+        if await self.get_active_state():
             return False, "❌ 妖兽巢穴入侵已在进行中！/巢穴状态 查看。"
+        # v3.56.0：清理历史遗留的已结算终态键，避免旧键阻塞新事件
+        stale_raw = await self.db.ext.get_system_config(self.STATE_KEY)
+        if stale_raw:
+            try:
+                stale = json.loads(stale_raw)
+            except (json.JSONDecodeError, TypeError):
+                stale = {}
+            if isinstance(stale, dict) and stale.get("open") is False:
+                await self.db.ext.syscfg_cas(self.STATE_KEY, "", stale_raw)
         players = await self.db.get_all_players()
         target = max(self.MIN_TARGET, len(players) * self.PER_CAPITA)
         state = {
@@ -93,6 +115,7 @@ class NestDefenseManager:
         )
         if not claimed:
             return ""
+        # v3.56.0：CAS 已将状态置为 open=False（终态保留，便于查询且防止重复结算）
         event_id = state["event_id"]
         prefix = self._dmg_prefix(event_id)
 
@@ -174,13 +197,16 @@ class NestDefenseManager:
     async def contribute(self, player: Player) -> Tuple[bool, str]:
         """驰援巢穴：迎战浪潮妖兽，胜利的伤害计入镇压值"""
         uid = player.user_id
-        state = await self.get_state()
+        state = await self.get_active_state()
         if not state:
             return False, "🌫 当前没有妖兽巢穴入侵。留意管理员开启！"
         expire_msg = await self._check_expire(state)
         if expire_msg:
             return True, expire_msg
-        state = await self.get_state() or state
+        # v3.56.0：并发结算后状态已置为终态（open=False），不能再按旧快照继续贡献
+        state = await self.get_active_state()
+        if not state:
+            return True, "🌫 本次妖兽巢穴入侵已结算，敬请期待下一次开启！"
 
         event_id = state["event_id"]
         if not await self.db.ext.syscfg_claim_slot(f"nest_cnt_{event_id}_{uid}", self.DAILY_HUNTS):
@@ -249,13 +275,15 @@ class NestDefenseManager:
         return True, "\n".join(lines)
 
     async def get_status(self) -> str:
-        state = await self.get_state()
+        state = await self.get_active_state()
         if not state:
             return "🌫 当前没有妖兽巢穴入侵。管理员可 /开启巢穴入侵。"
         expire_msg = await self._check_expire(state)
         if expire_msg:
             return expire_msg
-        state = await self.get_state() or state
+        state = await self.get_active_state()
+        if not state:
+            return "🌫 本次妖兽巢穴入侵已结算，敬请期待下一次开启！"
         progress = await self.db.ext.syscfg_get_number(self.PROGRESS_KEY)
         target = int(state.get("target", 1))
         remain = max(0, int(state.get("end_ts", 0)) - int(time.time()))

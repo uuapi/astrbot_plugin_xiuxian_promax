@@ -1,5 +1,6 @@
 # managers/title_manager.py
 """称号系统 v6.17 - 110 称号六品阶，最高品阶生效加成"""
+import asyncio
 import json
 import time
 from typing import Tuple, Optional, Dict
@@ -79,90 +80,115 @@ class TitleManager:
     # ================= 新增：历史称号自动补齐 =================
     async def sync_missing_titles(self, player: Player) -> str:
         """玩家查询时自动校准历史数据，补发遗漏的称号"""
-        owned = self._load_owned(player)
-        if len(owned) >= len(TITLES):
-            return ""  # 全都有了，无需校验
-
-        newly_granted = []
-        
-        # 1. 提前获取需要查外部表的属性
-        pet_level = 0
-        land_level = 0
-        
+        db = self.db
+        gate = getattr(db.conn, "_gate", None)
+        in_tx = getattr(gate, "_owner", None) is asyncio.current_task()
+        if not in_tx:
+            await db.begin_immediate()
         try:
-            async with self.db.conn.execute("SELECT level FROM player_pets WHERE user_id = ?", (player.user_id,)) as cur:
-                row = await cur.fetchone()
-                if row: pet_level = row[0]
-        except Exception: pass
-        
-        try:
-            async with self.db.conn.execute("SELECT level FROM blessed_lands WHERE user_id = ?", (player.user_id,)) as cur:
-                row = await cur.fetchone()
-                if row: land_level = row[0]
-        except Exception: pass
+            # v3.56.0 修复：事务内重读最新 permanent_bonus 判档与写入
+            # （原实现基于调用方旧快照改内存后整段覆盖落库，会覆盖并发写入的称号/天赋等）
+            fresh = await db.get_player_by_id(player.user_id)
+            if fresh is None:
+                if not in_tx:
+                    await db.conn.rollback()
+                return ""
+            owned = self._load_owned(fresh)
+            if len(owned) >= len(TITLES):
+                if not in_tx:
+                    await db.conn.rollback()
+                return ""  # 全都有了，无需校验
 
-        # v3.24.0：一次性批量读取该玩家全部行为计数（此前每个称号一条 SELECT，最多 30+ 次）
-        counters = {}
-        try:
-            async with self.db.conn.execute(
-                "SELECT key, value FROM system_config WHERE key LIKE ?",
-                (f"title_cnt_%_{player.user_id}",)
-            ) as cur:
-                async for k, v in cur:
-                    # key 形如 title_cnt_<how>_<uid>；uid 不含下划线无法切分前缀，
-                    # 因此剥掉已知前缀与 uid 尾部
-                    if k.startswith("title_cnt_") and k.endswith(f"_{player.user_id}"):
-                        how = k[len("title_cnt_"):-len(f"_{player.user_id}")]
-                        counters[how] = int(v) if str(v).isdigit() else 0
-        except Exception:
-            pass
+            newly_granted = []
 
-        # 2. 遍历所有称号，判断是否遗漏
-        for t in TITLES:
-            if t["name"] in owned: continue
-            how = t["how"]
-            cond = t.get("condition")
-            
-            # 无条件的（如手动授予、满级等）不参与自动补齐
-            if cond is None: continue
-            
-            met = False
+            # 1. 提前获取需要查外部表的属性
+            pet_level = 0
+            land_level = 0
+
             try:
-                # 玩家自身属性类
-                if how == "breakthrough":
-                    met = getattr(player, "level_index", 0) >= cond
-                elif how == "karma":
-                    met = getattr(player, "karma", 0) >= cond
-                elif how == "karma_neg":
-                    met = getattr(player, "karma", 0) <= cond
-                elif how == "gold_reach":
-                    met = getattr(player, "gold", 0) >= cond
-                elif how == "reincarnation":
-                    met = getattr(player, "reincarnation_count", 0) >= cond
-                elif how == "pet_level":
-                    met = pet_level >= cond
-                elif how == "land_level":
-                    met = land_level >= cond
-                
-                # 外部事件累进类：读批量计数缓存
-                elif how not in ("manual", "furnace_max"):
-                    met = counters.get(how, 0) >= cond
-                    
-            except Exception:
-                met = False
-                
-            if met:
-                ok, _ = self.grant(player, t["name"])
-                if ok:
-                    newly_granted.append(t["name"])
+                async with self.db.conn.execute("SELECT level FROM player_pets WHERE user_id = ?", (fresh.user_id,)) as cur:
+                    row = await cur.fetchone()
+                    if row: pet_level = row[0]
+            except Exception: pass
 
-        # 3. 如果有补发，落库并返回提示
+            try:
+                async with self.db.conn.execute("SELECT level FROM blessed_lands WHERE user_id = ?", (fresh.user_id,)) as cur:
+                    row = await cur.fetchone()
+                    if row: land_level = row[0]
+            except Exception: pass
+
+            # v3.24.0：一次性批量读取该玩家全部行为计数（此前每个称号一条 SELECT，最多 30+ 次）
+            counters = {}
+            try:
+                async with self.db.conn.execute(
+                    "SELECT key, value FROM system_config WHERE key LIKE ?",
+                    (f"title_cnt_%_{fresh.user_id}",)
+                ) as cur:
+                    async for k, v in cur:
+                        # key 形如 title_cnt_<how>_<uid>；uid 不含下划线无法切分前缀，
+                        # 因此剥掉已知前缀与 uid 尾部
+                        if k.startswith("title_cnt_") and k.endswith(f"_{fresh.user_id}"):
+                            how = k[len("title_cnt_"):-len(f"_{fresh.user_id}")]
+                            counters[how] = int(v) if str(v).isdigit() else 0
+            except Exception:
+                pass
+
+            # 2. 遍历所有称号，判断是否遗漏
+            for t in TITLES:
+                if t["name"] in owned: continue
+                how = t["how"]
+                cond = t.get("condition")
+
+                # 无条件的（如手动授予、满级等）不参与自动补齐
+                if cond is None: continue
+
+                met = False
+                try:
+                    # 玩家自身属性类
+                    if how == "breakthrough":
+                        met = getattr(fresh, "level_index", 0) >= cond
+                    elif how == "karma":
+                        met = getattr(fresh, "karma", 0) >= cond
+                    elif how == "karma_neg":
+                        met = getattr(fresh, "karma", 0) <= cond
+                    elif how == "gold_reach":
+                        met = getattr(fresh, "gold", 0) >= cond
+                    elif how == "reincarnation":
+                        met = getattr(fresh, "reincarnation_count", 0) >= cond
+                    elif how == "pet_level":
+                        met = pet_level >= cond
+                    elif how == "land_level":
+                        met = land_level >= cond
+
+                    # 外部事件累进类：读批量计数缓存
+                    elif how not in ("manual", "furnace_max"):
+                        met = counters.get(how, 0) >= cond
+
+                except Exception:
+                    met = False
+
+                if met:
+                    ok, _ = self.grant(fresh, t["name"])
+                    if ok:
+                        newly_granted.append(t["name"])
+
+            # 3. 如果有补发，落库（仅 permanent_bonus，与判档同事务）
+            if newly_granted:
+                await db.update_player_fields(
+                    fresh.user_id, permanent_bonus=fresh.permanent_bonus, commit=False
+                )
+            if not in_tx:
+                await db.conn.commit()
+        except Exception:
+            if not in_tx:
+                await db.conn.rollback()
+            raise
+
         if newly_granted:
-            # v3.25.5：查询路径补发只落 permanent_bonus，不再整行覆写并发变更
-            await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
+            player.permanent_bonus = fresh.permanent_bonus
             msg = f"\n🔄 【天道纠察】检测到你历史满足条件但遗漏的称号，已自动为你补发 {len(newly_granted)} 个！"
             return msg
-            
+
         return ""
     # =========================================================
 

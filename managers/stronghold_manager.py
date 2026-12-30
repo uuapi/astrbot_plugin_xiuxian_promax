@@ -116,21 +116,29 @@ class StrongholdManager:
             if player.gold < amount:
                 return False, f"❌ 灵石不足（持有 {player.gold:,}，需 {amount:,}）。"
 
-            # v3.25.5 并发加固：据点数据改 CAS 抢占（原"读快照→改内存→整体覆写"在并发
-            # 进攻下会覆盖他人积分；扣款原子但积分丢失。改为 CAS 成功才动钱，失败退款重试）
-            for _ in range(3):
-                raw = await self.db.ext.get_system_config(self._data_key(current_week()))
+            # v3.56.0 修复：重读据点数据、资格校验、条件扣款、写入积分放进同一事务
+            # （原实现先扣款提交再 CAS 写回，CAS 失败再单独退款：退款失败/中途崩溃则灵石
+            #  已扣积分未加；且扣款与写回之间并发进攻会互相覆盖）
+            await self.db.ext.ensure_system_config_table()
+            data_key = self._data_key(current_week())
+            await self.db.begin_immediate()
+            try:
+                raw = await self.db.ext.get_system_config(data_key)
                 try:
                     data = json.loads(raw) if raw else None
                 except (json.JSONDecodeError, TypeError, ValueError):
                     data = None
-                if not data:
+                if not isinstance(data, dict) or not isinstance(data.get("spots"), dict):
                     data = self._fresh_data(current_week())
                 spot = data["spots"].get(str(spot_id))
                 if not isinstance(spot, dict):
+                    await self.db.conn.rollback()
                     return False, "❌ 据点数据异常，请稍后再试。"
 
                 scores: Dict[str, int] = spot.setdefault("scores", {})
+                if not isinstance(scores, dict):
+                    scores = {}
+                    spot["scores"] = scores
                 key = str(sect_id)
                 scores[key] = scores.get(key, 0) + amount
                 spot["score"] = scores[key]  # 展示用：本宗当前累计投入
@@ -140,6 +148,7 @@ class StrongholdManager:
                 if old_occupant != sect_id:
                     held = await self._sect_spot_count(data, sect_id)
                     if held >= MAX_SPOTS_PER_SECT:
+                        await self.db.conn.rollback()
                         return False, f"⚖️ 一周之内，一宗至多据守 {MAX_SPOTS_PER_SECT} 条灵脉。本宗已占 {held} 处。"
 
                 # 积分反超现任占领宗门即易主（无主之地直接占领）
@@ -153,35 +162,37 @@ class StrongholdManager:
                     spot["occupant"] = sect_id
                     changed = True
 
-                # 条件原子扣款（防透支），CAS 失败则退款重试
+                # 条件原子扣款（防透支）
                 cursor = await self.db.conn.execute(
                     "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                     (amount, player.user_id, amount)
                 )
-                await self.db.conn.commit()
                 if cursor.rowcount == 0:
+                    await self.db.conn.rollback()
                     return False, f"❌ 灵石不足（需 {amount:,}）。"
-                if await self.db.ext.syscfg_cas(
-                    self._data_key(current_week()),
-                    json.dumps(data, ensure_ascii=False),
-                    raw or None,
-                ):
-                    old_name = await self._sect_name(old_occupant)
-                    my_name = await self._sect_name(sect_id)
-                    lines = [
-                        f"⚔️ {player.user_name} 代表【{my_name}】进攻【{STRONGHOLD_SPOTS[spot_id]}】！",
-                        f"💰 投入 {amount:,} 灵石 → 本宗积分 {spot['score']:,}",
-                    ]
-                    if changed:
-                        if old_occupant:
-                            lines.append(f"🌀 灵脉易主！积分反超【{old_name}】，【{my_name}】夺下据点！")
-                        else:
-                            lines.append(f"🚩 【{my_name}】率先插旗，占领此灵脉！")
-                    else:
-                        lines.append(f"🛡️ 当前守方：【{await self._sect_name(spot.get('occupant', 0))}】")
-                    return True, "\n".join(lines)
-                await self.db.add_player_gold(player.user_id, amount)  # CAS 失败回滚扣款
-            return False, "⚠️ 灵脉争夺正酣，请稍后再试。"
+                await self.db.ext.set_system_config(
+                    data_key, json.dumps(data, ensure_ascii=False), commit=False
+                )
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
+            player.gold = max(0, getattr(player, "gold", 0) - amount)
+
+            old_name = await self._sect_name(old_occupant)
+            my_name = await self._sect_name(sect_id)
+            lines = [
+                f"⚔️ {player.user_name} 代表【{my_name}】进攻【{STRONGHOLD_SPOTS[spot_id]}】！",
+                f"💰 投入 {amount:,} 灵石 → 本宗积分 {spot['score']:,}",
+            ]
+            if changed:
+                if old_occupant:
+                    lines.append(f"🌀 灵脉易主！积分反超【{old_name}】，【{my_name}】夺下据点！")
+                else:
+                    lines.append(f"🚩 【{my_name}】率先插旗，占领此灵脉！")
+            else:
+                lines.append(f"🛡️ 当前守方：【{await self._sect_name(spot.get('occupant', 0))}】")
+            return True, "\n".join(lines)
         except Exception as e:
             logger.error(f"[灵脉据点战] 进攻失败: {e}")
             return False, "❌ 进攻失败，请稍后再试。"
@@ -191,65 +202,73 @@ class StrongholdManager:
         返回结算摘要文本供广播；无新周切换时返回空串"""
         try:
             week = current_week()
-            raw = await self.db.ext.get_system_config(self._data_key(week))
-            if raw:
-                return ""  # 本周已初始化，无需结算
+            data_key = self._data_key(week)
+            # v3.56.0 修复：新周初始化竞态、全宗奖励发放放进同一事务
+            # （原实现 CAS 初始化先提交、逐宗门发奖后提交：发奖中途失败则该周已标记
+            #  结算，后续再也不会补发；且初始化在事务外与并发进攻互相干扰）
+            await self.db.ext.ensure_system_config_table()
+            await self.db.begin_immediate()
+            try:
+                raw = await self.db.ext.get_system_config(data_key)
+                if raw:
+                    await self.db.conn.rollback()
+                    return ""  # 本周已初始化，无需结算
 
-            # 读取上一届数据（逐周回查最近 2 周，防漏结）
-            last_data = None
-            year, wk = int(week[:4]), int(week[4:])
-            for back in (1, 2):
-                prev_wk = wk - back
-                prev_year = year
-                if prev_wk < 0:
-                    prev_wk += 52
-                    prev_year -= 1
-                prev_raw = await self.db.ext.get_system_config(self._data_key(f"{prev_year}{prev_wk:02d}"))
-                if prev_raw:
-                    try:
-                        last_data = json.loads(prev_raw)
-                        break
-                    except (json.JSONDecodeError, TypeError, ValueError):
-                        continue
+                # 读取上一届数据（逐周回查最近 2 周，防漏结）
+                last_data = None
+                year, wk = int(week[:4]), int(week[4:])
+                for back in (1, 2):
+                    prev_wk = wk - back
+                    prev_year = year
+                    if prev_wk < 0:
+                        prev_wk += 52
+                        prev_year -= 1
+                    prev_raw = await self.db.ext.get_system_config(self._data_key(f"{prev_year}{prev_wk:02d}"))
+                    if prev_raw:
+                        try:
+                            last_data = json.loads(prev_raw)
+                            break
+                        except (json.JSONDecodeError, TypeError, ValueError):
+                            continue
 
-            lines = ["🏆 仙盟争霸·灵脉据点战 本届结算", "━━━━━━━━━━━━━━━"]
-            # v3.25.5 幂等：CAS 抢占新一届初始化权后才发奖（原"先落库再发奖"标记在并发
-            # 双 tick 下都看到 raw 为空，占领宗门全宗奖励会双发）
-            claimed = await self.db.ext.syscfg_cas(
-                self._data_key(week), json.dumps(self._fresh_data(week), ensure_ascii=False), None
-            )
-            if not claimed:
-                return ""
-            if not last_data:
-                lines.append("上一届风平浪静，无据点归属。")
-            else:
-                for sid_str, spot in last_data.get("spots", {}).items():
-                    occupant = spot.get("occupant", 0)
-                    spot_name = STRONGHOLD_SPOTS.get(int(sid_str), f"据点#{sid_str}")
-                    if not occupant:
-                        lines.append(f"⛰️ {spot_name}：无宗门占领")
-                        continue
-                    sect_name = await self._sect_name(occupant)
-                    try:
-                        member_count = len(await self.db.ext.get_sect_members(int(occupant)))
-                    except Exception as e:
-                        logger.error(f"[灵脉据点战] 获取宗门成员失败: {e}")
-                        member_count = 0
-                    # v3.24.0 批量 SQL 发放（不再逐成员 UPDATE）
-                    await self.db.conn.execute(
-                        "UPDATE players SET gold = gold + ?, experience = experience + ? WHERE sect_id = ?",
-                        (SETTLE_GOLD, SETTLE_EXP, int(occupant))
-                    )
-                    await self.db.conn.commit()
-                    shown_score = (spot.get("scores") or {}).get(str(occupant), spot.get("score", 0))
-                    lines.append(
-                        f"⛰️ {spot_name}：【{sect_name}】守土成功"
-                        f"（{shown_score:,} 分）→ 全宗 {member_count} 人各得 {SETTLE_GOLD:,} 灵石 + {SETTLE_EXP:,} 修为"
-                    )
-                occupied = sum(1 for s in last_data.get("spots", {}).values() if s.get("occupant"))
-                if not occupied:
-                    lines.append("上一届五脉皆无主。")
+                lines = ["🏆 仙盟争霸·灵脉据点战 本届结算", "━━━━━━━━━━━━━━━"]
+                # 抢占新一届初始化权（事务内写入，提交后即幂等）
+                await self.db.ext.set_system_config(
+                    data_key, json.dumps(self._fresh_data(week), ensure_ascii=False), commit=False
+                )
+                if not last_data:
+                    lines.append("上一届风平浪静，无据点归属。")
+                else:
+                    for sid_str, spot in last_data.get("spots", {}).items():
+                        occupant = spot.get("occupant", 0)
+                        spot_name = STRONGHOLD_SPOTS.get(int(sid_str), f"据点#{sid_str}")
+                        if not occupant:
+                            lines.append(f"⛰️ {spot_name}：无宗门占领")
+                            continue
+                        sect_name = await self._sect_name(occupant)
+                        try:
+                            member_count = len(await self.db.ext.get_sect_members(int(occupant)))
+                        except Exception as e:
+                            logger.error(f"[灵脉据点战] 获取宗门成员失败: {e}")
+                            member_count = 0
+                        # v3.24.0 批量 SQL 发放（不再逐成员 UPDATE），事务内挂账
+                        await self.db.conn.execute(
+                            "UPDATE players SET gold = gold + ?, experience = experience + ? WHERE sect_id = ?",
+                            (SETTLE_GOLD, SETTLE_EXP, int(occupant))
+                        )
+                        shown_score = (spot.get("scores") or {}).get(str(occupant), spot.get("score", 0))
+                        lines.append(
+                            f"⛰️ {spot_name}：【{sect_name}】守土成功"
+                            f"（{shown_score:,} 分）→ 全宗 {member_count} 人各得 {SETTLE_GOLD:,} 灵石 + {SETTLE_EXP:,} 修为"
+                        )
+                    occupied = sum(1 for s in last_data.get("spots", {}).values() if s.get("occupant"))
+                    if not occupied:
+                        lines.append("上一届五脉皆无主。")
 
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
             lines.append("━━━━━━━━━━━━━━━")
             lines.append("🌅 新一届灵脉战开启，发送 /灵脉战 查看战况，/进攻灵脉 <编号> <灵石> 投入灵石争夺！")
             return "\n".join(lines)

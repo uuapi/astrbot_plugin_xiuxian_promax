@@ -80,57 +80,120 @@ class TreasureMapManager:
     async def synth(self, player: Player) -> Tuple[bool, str]:
         """5 碎片 → 1 藏宝图（syscfg_spend 原子扣碎片防透支）"""
         uid = player.user_id
-        if not await self.db.ext.syscfg_spend(self._frag_key(uid), self.FRAG_PER_MAP):
-            frags = await self.get_frags(uid)
-            return False, f"❌ 碎片不足！合成需要 {self.FRAG_PER_MAP} 张（你只有 {frags}）。"
-        await self.db.ext.syscfg_adjust_number(self._map_key(uid), 1)
-        maps = await self.get_maps(uid)
+        # v3.56.0 修复：扣碎片与加藏宝图放进同一事务
+        # （原实现 syscfg_spend 提交扣碎片后再 adjust_number 加图：后者失败则碎片白扣）
+        await self.db.ext.ensure_system_config_table()
+        frag_key = self._frag_key(uid)
+        map_key = self._map_key(uid)
+        await self.db.begin_immediate()
+        try:
+            raw = await self.db.ext.get_system_config(frag_key)
+            frags = int(raw) if raw and str(raw).lstrip('-').isdigit() else 0
+            if frags < self.FRAG_PER_MAP:
+                await self.db.conn.rollback()
+                return False, f"❌ 碎片不足！合成需要 {self.FRAG_PER_MAP} 张（你只有 {frags}）。"
+            import time as _time
+            now = int(_time.time())
+            cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = CAST(CAST(value AS INTEGER) - ? AS TEXT), updated_at = ? "
+                "WHERE key = ? AND CAST(value AS INTEGER) >= ?",
+                (self.FRAG_PER_MAP, now, frag_key, self.FRAG_PER_MAP)
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 碎片不足！合成需要 {self.FRAG_PER_MAP} 张（你只有 {frags}）。"
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '1', ?) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value = CAST(CAST(system_config.value AS INTEGER) + 1 AS TEXT), updated_at = ?",
+                (map_key, now, now)
+            )
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (map_key,)
+            ) as _c:
+                _row = await _c.fetchone()
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        maps = int(_row[0]) if _row and str(_row[0]).lstrip('-').isdigit() else 0
         return True, f"🗺️ 合成成功！碎片拼合成一张完整的藏宝图（现有 {maps} 张）。\n💡 /探寻宝藏 开启寻宝！"
 
     async def explore(self, player: Player) -> Tuple[bool, str]:
         """探寻宝藏：消耗 1 张藏宝图，按权重随机秘藏"""
         uid = player.user_id
-        if not await self.db.ext.syscfg_spend(self._map_key(uid), 1):
-            maps = await self.get_maps(uid)
-            return False, f"❌ 没有藏宝图！先集齐 {self.FRAG_PER_MAP} 张碎片 /合成藏宝图（现有 {maps} 张）。"
-
-        roll = random.randint(1, self._TOTAL_WEIGHT)
-        acc = 0
-        kind, label, value, _ = self.TREASURE_POOL[-1]
-        for entry in self.TREASURE_POOL:
-            acc += entry[3]
-            if roll <= acc:
-                kind, label, value, _ = entry
-                break
-
-        lines = [
-            "🗺️【探寻宝藏】",
-            "━━━━━━━━━━━━━━━",
-        ]
+        # v3.56.0 修复：扣藏宝图与发放奖励放进同一事务，异常自动回滚退图
+        # （原实现先提交扣图再发奖，异常时靠事后 adjust_number 补回：补回失败/并发下
+        #  会白扣藏宝图；物品入库亦无事务保障）
+        await self.db.ext.ensure_system_config_table()
+        map_key = self._map_key(uid)
+        await self.db.begin_immediate()
         try:
+            raw = await self.db.ext.get_system_config(map_key)
+            maps_now = int(raw) if raw and str(raw).lstrip('-').isdigit() else 0
+            if maps_now < 1:
+                await self.db.conn.rollback()
+                return False, f"❌ 没有藏宝图！先集齐 {self.FRAG_PER_MAP} 张碎片 /合成藏宝图（现有 {maps_now} 张）。"
+            import time as _time
+            now = int(_time.time())
+            cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = CAST(CAST(value AS INTEGER) - 1 AS TEXT), updated_at = ? "
+                "WHERE key = ? AND CAST(value AS INTEGER) >= 1",
+                (now, map_key)
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 没有藏宝图！先集齐 {self.FRAG_PER_MAP} 张碎片 /合成藏宝图（现有 {maps_now} 张）。"
+
+            roll = random.randint(1, self._TOTAL_WEIGHT)
+            acc = 0
+            kind, label, value, _ = self.TREASURE_POOL[-1]
+            for entry in self.TREASURE_POOL:
+                acc += entry[3]
+                if roll <= acc:
+                    kind, label, value, _ = entry
+                    break
+
+            lines = [
+                "🗺️【探寻宝藏】",
+                "━━━━━━━━━━━━━━━",
+            ]
             if kind == "gold":
-                await self.db.add_player_gold(uid, value)
+                await self.db.add_player_gold(uid, value, commit=False)
                 lines.append(f"💰 挖出【{label}】：灵石 +{value:,}！")
             elif kind == "jackpot":
-                await self.db.add_player_gold(uid, value)
+                await self.db.add_player_gold(uid, value, commit=False)
                 lines.append(f"🌟 传闻成真！你掘开了【{label}】：灵石 +{value:,}！！")
                 lines.append("📣 天地异象，四方修士投来羡慕的目光……")
             else:
+                stored = False
                 if self.storage_ring_mgr:
-                    ok, msg = await self.storage_ring_mgr.store_item(player, label, value, silent=True)
-                    if ok:
-                        lines.append(f"🎁 挖出【{label}】x{value}（已存入储物戒）")
-                    else:
-                        await self.db.add_player_gold(uid, value * 3000)  # 储物戒满 → 折算灵石
+                    fresh = await self.db.get_player_by_id(uid)
+                    if fresh:
+                        ok, msg = await self.storage_ring_mgr.store_item(
+                            fresh, label, value, silent=True, external_transaction=True
+                        )
+                        if ok:
+                            await self.db.update_player_fields(
+                                uid, storage_ring_items=fresh.storage_ring_items, commit=False
+                            )
+                            try:
+                                player.set_storage_ring_items(fresh.storage_ring_items)
+                            except Exception:
+                                pass
+                            stored = True
+                if not stored:
+                    await self.db.add_player_gold(uid, value * 3000, commit=False)
+                    if self.storage_ring_mgr:
                         lines.append(f"📦 挖出【{label}】但储物戒已满，折算 {value * 3000:,} 灵石")
+                    else:
+                        lines.append(f"📦 挖出【{label}】，折算 {value * 3000:,} 灵石")
                 else:
-                    await self.db.add_player_gold(uid, value * 3000)
-                    lines.append(f"📦 挖出【{label}】，折算 {value * 3000:,} 灵石")
-        except Exception as e:
-            logger.error(f"[藏宝图] 结算异常: {e}")
-            # 补偿：退还藏宝图
-            await self.db.ext.syscfg_adjust_number(self._map_key(uid), 1)
-            return False, "❌ 寻宝异常，藏宝图已退还。"
+                    lines.append(f"🎁 挖出【{label}】x{value}（已存入储物戒）")
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         lines.append("━━━━━━━━━━━━━━━")
         left = await self.get_maps(uid)
         lines.append(f"🗺️ 剩余藏宝图：{left} 张 · 继续收集碎片再接再厉")
