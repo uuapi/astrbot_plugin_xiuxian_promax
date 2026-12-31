@@ -155,7 +155,9 @@ class XinmoManager:
 
         # 战败/平局：无奖励（胜才得修为），道心受挫损失修为（平局减半）
         ratio = self.LOSE_EXP_PENALTY_RATIO * (0.5 if draw else 1.0)
-        penalty = int(max(0, player.experience) * ratio)
+        fresh = await self.db.get_player_by_id(uid)
+        exp_now = int(getattr(fresh, "experience", 0) or 0) if fresh else int(player.experience or 0)
+        penalty = int(max(0, exp_now) * ratio)
         if penalty > 0:
             await self.db.add_player_exp(uid, -penalty)
         if draw:

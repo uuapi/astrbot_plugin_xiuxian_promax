@@ -138,6 +138,18 @@ class PillCodexManager:
             {"name": "功能丹", "names": sorted(cm.utility_pills_data.keys()),
              "taken": [n for n in sorted(cm.utility_pills_data.keys()) if n in taken]},
         ]
+        # v3.64.0：items.json 中 type=丹药 的灵丹妙药也纳入分类展示，避免目录/分类不一致
+        known = set(cm.pills_data) | set(cm.exp_pills_data) | set(cm.utility_pills_data)
+        other_pills = sorted(
+            n for n, cfg in (getattr(cm, "items_data", {}) or {}).items()
+            if n not in known and isinstance(cfg, dict) and cfg.get("type") == "丹药"
+        )
+        if other_pills:
+            categories.append({
+                "name": "其他丹药",
+                "names": other_pills,
+                "taken": [n for n in other_pills if n in taken],
+            })
 
         claimed = []
         for tier in self._tiers():

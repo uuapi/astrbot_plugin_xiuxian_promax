@@ -120,7 +120,7 @@ class BuyOrderManager:
             logger.error(f"[求购] 发布订单异常: {e}")
             return False, "❌ 发布求购订单失败，已取消（灵石未扣除），请稍后再试。"
 
-        player.gold = max(0, int(player.gold or 0) - total)
+        player.gold = max(0, int(buyer.gold or 0) - total)
         return True, (
             f"📜 求购订单 #{order_id} 发布成功！\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -316,7 +316,7 @@ class BuyOrderManager:
             logger.error(f"[求购] 接单异常: {e}")
             return False, "❌ 接单失败，已取消（物品与灵石未变化），请稍后再试。"
 
-        player.gold = max(0, int(player.gold or 0) + net)
+        player.gold = max(0, int(seller.gold or 0) + net)
         try:
             player.set_storage_ring_items(seller.get_storage_ring_items())
         except Exception:
@@ -342,6 +342,7 @@ class BuyOrderManager:
             return False, "❌ 订单编号必须大于 0。"
 
         uid = player.user_id
+        buyer = None
         await self.db.begin_immediate()
         try:
             async with self.db.conn.execute(
@@ -355,6 +356,10 @@ class BuyOrderManager:
             if order["buyer_id"] != uid:
                 await self.db.conn.rollback()
                 return False, "❌ 只能取消自己发布的求购订单。"
+            buyer = await self.db.get_player_by_id(uid)
+            if not buyer:
+                await self.db.conn.rollback()
+                return False, "❌ 买家角色不存在，无法退还托管灵石。"
             if order["status"] != "open":
                 await self.db.conn.rollback()
                 return False, f"❌ 该求购订单已{self._status_label(order['status'])}，无法取消。"
@@ -381,7 +386,7 @@ class BuyOrderManager:
             logger.error(f"[求购] 取消订单异常: {e}")
             return False, "❌ 取消求购订单失败，请稍后再试。"
 
-        player.gold = max(0, int(player.gold or 0) + refund)
+        player.gold = max(0, int(buyer.gold or 0) + refund)
         return True, (
             f"✅ 求购订单 #{order_id} 已取消。\n"
             f"退还托管灵石：{refund:,}\n"

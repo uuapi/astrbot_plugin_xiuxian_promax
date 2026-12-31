@@ -413,10 +413,16 @@ class PetManager:
             return "❌ 你还没有契约灵兽，无法觉醒血脉。\n💡 先 /孵化灵兽 <名> 契约一只。"
         level = int(pet.get("awaken", 0) or 0)
         bonus_pct = int(level * self.AWAKEN_BONUS_PER_LEVEL * 100)
+        try:
+            breed = max(0, min(self.MAX_BREED, int(pet.get("breed", 0) or 0)))
+        except (TypeError, ValueError):
+            breed = 0
+        breed_pct = int(breed * self.BREED_BONUS_PER_LEVEL * 100)
         lines = [
             f"🐾【灵兽血脉觉醒】{pet['pet_name']}",
             "━━━━━━━━━━━━━━━",
             f"当前觉醒：{level}/{self.MAX_AWAKEN} 阶（全属性 +{bonus_pct}%）",
+            f"繁育资质：{breed}/{self.MAX_BREED} 阶（全属性 +{breed_pct}%） · 觉醒+繁育合计 +{bonus_pct + breed_pct}%",
         ]
         if level >= self.MAX_AWAKEN:
             lines.append("✨ 已觉醒至最高阶，血脉之力圆满！")
@@ -522,8 +528,8 @@ class PetManager:
                 player.set_storage_ring_items(fresh.get_storage_ring_items())
             except Exception:
                 pass
-        if cost is not None:
-            player.gold = max(0, int(player.gold or 0) - int(cost["gold"]))
+        if cost is not None and fresh is not None:
+            player.gold = max(0, int(fresh.gold or 0) - int(cost["gold"]))
         item_text = "、".join(f"{k}x{v}" for k, v in (cost or {}).get("items", {}).items())
         return True, (
             f"✨【灵兽血脉觉醒】成功！\n"
