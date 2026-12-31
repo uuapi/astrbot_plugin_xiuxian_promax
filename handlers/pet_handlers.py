@@ -19,6 +19,7 @@ class PetHandlers:
             
         pet_info = self.pet_mgr.PET_TYPES.get(pet["pet_type"], {"desc": "未知"})
         awaken = int(pet.get("awaken", 0) or 0)
+        breed = int(pet.get("breed", 0) or 0)
         msg = (
             f"🐾 你的灵兽：{pet['pet_name']}\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -45,10 +46,11 @@ class PetHandlers:
                             ("经验", f"{pet['exp']}/{pet['level'] * 500}"),
                             ("协战概率", f"{int((0.2 + pet['level'] * 0.01) * 100)}%"),
                             ("血脉觉醒", f"{awaken}/{self.pet_mgr.MAX_AWAKEN} 阶"),
+                            ("繁育资质", f"{breed}/{self.pet_mgr.MAX_BREED} 阶"),
                             ("类型", pet.get("pet_type", "未知")),
                         ]},
                     ],
-                    footer="/喂养灵兽 提升等级 · /灵兽觉醒 觉醒血脉",
+                    footer="/喂养灵兽 提升等级 · /灵兽觉醒 觉醒血脉 · /灵兽繁育 提升资质",
                 )
             if card_path:
                 yield event.image_result(card_path)

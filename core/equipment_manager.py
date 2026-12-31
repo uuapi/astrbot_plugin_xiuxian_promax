@@ -81,6 +81,21 @@ class EquipmentManager:
                 effects["magic_damage_multiplier"] += forge_bonus
                 effects["physical_defense_multiplier"] += forge_bonus
                 effects["magic_defense_multiplier"] += forge_bonus
+            # v3.60.0 器灵：每级 +1.5% 攻防倍率与 +1% 暴击率（上限 Lv.10）
+            try:
+                spirit = bonus_data.get("artifact_spirit") or {}
+                if not isinstance(spirit, dict):
+                    spirit = {}
+                spirit_level = max(0, min(10, int(spirit.get("level", 0) or 0)))
+            except (TypeError, ValueError):
+                spirit_level = 0
+            if spirit_level > 0:
+                spirit_bonus = spirit_level * 0.015
+                effects["physical_damage_multiplier"] += spirit_bonus
+                effects["magic_damage_multiplier"] += spirit_bonus
+                effects["physical_defense_multiplier"] += spirit_bonus
+                effects["magic_defense_multiplier"] += spirit_bonus
+                effects["crit_rate"] += spirit_level * 1.0
         except Exception:
             pass
 

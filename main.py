@@ -21,7 +21,8 @@ from .handlers import (
     DailyTaskHandlers, WorldBossHandlers, RobberyHandlers, ReincarnationHandlers,
     GambleHandlers, ForgeHandlers, DemonInvasionHandlers, PetHandlers,
     AuctionHandlers, TeamRiftHandlers, BuyOrderHandlers,
-    SectIndustryHandlers, RoguelikeRiftHandlers
+    SectIndustryHandlers, RoguelikeRiftHandlers,
+    PetBreedHandlers, ArtifactSpiritHandlers
 )
 from .managers import (
     CombatManager, SectManager, RiftManager,
@@ -31,7 +32,8 @@ from .managers import (
     DailyTaskManager, WorldBossManager, RobberyManager, ReincarnationManager,
     TutorialManager, GambleManager, ForgeManager, DemonInvasionManager, PetManager,
     AuctionManager, EscortManager, EncounterManager, LifeSkillManager, CalamityManager,
-    TeamRiftManager, BuyOrderManager, SectIndustryManager, RoguelikeRiftManager
+    TeamRiftManager, BuyOrderManager, SectIndustryManager, RoguelikeRiftManager,
+    PetBreedManager, ArtifactSpiritManager
 )
 from .models_extended import UserStatus
 from .handlers.utils import extract_command_args
@@ -285,6 +287,14 @@ class XiuXianPlugin(Star):
         # v6.5 灵兽系统
         self.pet_mgr = PetManager(self.db, self.storage_ring_mgr)
         self.pet_handlers = PetHandlers(self.db, self.pet_mgr)
+        # v3.60.0 灵兽繁育（配对提升灵兽资质）
+        self.pet_breed_mgr = PetBreedManager(self.db, self.pet_mgr, self.storage_ring_mgr)
+        self.pet_breed_handlers = PetBreedHandlers(self.db, self.pet_breed_mgr)
+        # v3.60.0 器灵（本命武器器灵觉醒与蕴养）
+        self.artifact_spirit_mgr = ArtifactSpiritManager(
+            self.db, self.storage_ring_mgr, self.config_manager
+        )
+        self.artifact_spirit_handlers = ArtifactSpiritHandlers(self.db, self.artifact_spirit_mgr)
 
         # v3.26.0 镇妖塔 & 功德善堂
         from .managers.tower_manager import TowerManager
@@ -2203,6 +2213,18 @@ class XiuXianPlugin(Star):
     async def handle_pet_awaken(self, event: AstrMessageEvent, arg: str = ""):
         arg = extract_command_args(event, arg, "灵兽觉醒")
         async for r in self.pet_handlers.handle_awaken(event, arg): yield r
+
+    @filter.command("灵兽繁育", "灵兽繁育：/灵兽繁育 @道友 发起，对方 接受/拒绝（双方灵兽资质+1，0~5阶）")
+    @require_whitelist
+    async def handle_pet_breed(self, event: AstrMessageEvent, arg: str = ""):
+        arg = extract_command_args(event, arg, "灵兽繁育")
+        async for r in self.pet_breed_handlers.handle_breed(event, arg): yield r
+
+    @filter.command("器灵", "器灵：/器灵 查看 / 觉醒 / 蕴养（本命武器器灵，0~10级，每级+1.5%攻防/+1%暴击）")
+    @require_whitelist
+    async def handle_artifact_spirit(self, event: AstrMessageEvent, arg: str = ""):
+        arg = extract_command_args(event, arg, "器灵")
+        async for r in self.artifact_spirit_handlers.handle_spirit(event, arg): yield r
 
     # ===== v6.6 宗门大比 =====
     @filter.command("开启宗门大比", "管理员开启活动")

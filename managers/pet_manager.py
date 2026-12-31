@@ -31,6 +31,11 @@ class PetManager:
         {"gold": 300000, "items": {"空间石": 3, "护体符": 1}},
     ]
 
+    # ===== v3.60.0 灵兽繁育资质 =====
+    BREED_KEY = "pet_breed_{uid}"
+    MAX_BREED = 5
+    BREED_BONUS_PER_LEVEL = 0.05
+
     def __init__(self, db: DataBase, storage_ring_mgr=None):
         self.db = db
         # v3.40.2 修复：探险收取的掉落发放需要储物戒（此前未注入，命中掉落概率即 AttributeError，
@@ -38,12 +43,13 @@ class PetManager:
         self.storage_ring_mgr = storage_ring_mgr
 
     async def get_pet(self, user_id: str) -> Optional[Dict]:
-        """获取玩家灵兽信息（附带血脉觉醒阶数 awaken）"""
+        """获取玩家灵兽信息（附带血脉觉醒阶数 awaken 与繁育资质 breed）"""
         async with self.db.conn.execute("SELECT * FROM player_pets WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
             if row:
                 pet = dict(row)
                 pet["awaken"] = await self.get_awaken_level(user_id)
+                pet["breed"] = await self.get_breed_level(user_id)
                 return pet
             return None
 
@@ -82,6 +88,7 @@ class PetManager:
             return False, f"❌ 灵石不足！捕捉【{pet_name}】需要 {cost:,} 灵石。"
 
         await self._clear_awaken(player.user_id)
+        await self._clear_breed(player.user_id)
         pet_info = self.PET_TYPES[pet_name]
         return True, f"🎉 恭喜！你成功契约了【{pet_name}】！\n特性：{pet_info['desc']}"
 
@@ -101,6 +108,7 @@ class PetManager:
         except Exception:
             pass
         await self._clear_awaken(player.user_id)
+        await self._clear_breed(player.user_id)
         
         return True, f"🕊️ 你已解开契约，将【{pet_name}】放归山林。\n当前灵兽栏已空，可以契约新灵兽了。"
 
@@ -132,6 +140,7 @@ class PetManager:
         except Exception:
             pass
         await self._clear_awaken(player.user_id)
+        await self._clear_breed(player.user_id)
         await self.db.add_player_gold(player.user_id, refund_gold)
         await self.db.add_player_exp(player.user_id, refund_exp)
 
@@ -375,6 +384,29 @@ class PetManager:
         except Exception:
             pass
 
+    async def get_breed_level(self, user_id: str) -> int:
+        """读取灵兽繁育资质阶数（0~5；异常/无记录返回 0，不触发隐式提交）"""
+        try:
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?",
+                (self.BREED_KEY.format(uid=user_id),),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if not row or row[0] is None:
+                return 0
+            raw = str(row[0]).strip()
+            if not raw.isdigit():
+                return 0
+            return max(0, min(self.MAX_BREED, int(raw)))
+        except Exception:
+            return 0
+
+    async def _clear_breed(self, user_id: str):
+        try:
+            await self.db.ext.delete_system_config(self.BREED_KEY.format(uid=user_id))
+        except Exception:
+            pass
+
     async def get_awaken_text(self, player: Player) -> str:
         pet = await self.get_pet(player.user_id)
         if not pet:
@@ -515,9 +547,14 @@ class PetManager:
             awaken = max(0, min(self.MAX_AWAKEN, int(pet.get("awaken", 0) or 0)))
         except (TypeError, ValueError):
             awaken = 0
+        try:
+            breed = max(0, min(self.MAX_BREED, int(pet.get("breed", 0) or 0)))
+        except (TypeError, ValueError):
+            breed = 0
         awaken_mult = 1.0 + self.AWAKEN_BONUS_PER_LEVEL * awaken
+        breed_mult = 1.0 + self.BREED_BONUS_PER_LEVEL * breed
         level_mult = pet["level"] * 0.1
-        base_val = pet_info["val"] * level_mult * awaken_mult
+        base_val = pet_info["val"] * level_mult * awaken_mult * breed_mult
         
         effects = {}
         if pet_info["attr"] == "crit_rate":
@@ -555,9 +592,19 @@ class PetManager:
             awaken = max(0, min(self.MAX_AWAKEN, int(awaken or 0)))
         except (TypeError, ValueError):
             awaken = 0
+        breed = pet.get("breed")
+        if breed is None:
+            breed_uid = user_id or pet.get("user_id")
+            breed = await self.get_breed_level(breed_uid) if breed_uid else 0
+        try:
+            breed = max(0, min(self.MAX_BREED, int(breed or 0)))
+        except (TypeError, ValueError):
+            breed = 0
         awaken_mult = 1.0 + self.AWAKEN_BONUS_PER_LEVEL * awaken
+        breed_mult = 1.0 + self.BREED_BONUS_PER_LEVEL * breed
+        total_mult = awaken_mult * breed_mult
         level = int(pet.get("level", 1) or 1)
-        trigger_rate = (0.2 + level * 0.01) * awaken_mult
+        trigger_rate = (0.2 + level * 0.01) * total_mult
         if user_id:
             try:
                 from .social_manager import SocialManager
@@ -568,7 +615,7 @@ class PetManager:
                 pass
         trigger_rate = max(0.0, min(1.0, trigger_rate))
         # v3.57.2：原 level*0.5（Lv50 每次追加 25 倍攻击）严重失衡，改为每级 +2% 攻击、上限 1.5 倍
-        damage_mult = min(1.5, 0.02 * level) * awaken_mult
+        damage_mult = min(1.5, 0.02 * level) * total_mult
         return trigger_rate, damage_mult
 
     async def pet_coop_attack(self, pet: Optional[Dict], user_id: str = None) -> Tuple[bool, str, int]:

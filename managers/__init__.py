@@ -81,6 +81,9 @@ from .buy_order_manager import BuyOrderManager
 # v3.59.0 宗门产业 & 肉鸽秘境
 from .sect_industry_manager import SectIndustryManager
 from .roguelike_rift_manager import RoguelikeRiftManager
+# v3.60.0 灵兽繁育 & 器灵
+from .pet_breed_manager import PetBreedManager
+from .artifact_spirit_manager import ArtifactSpiritManager
 
 __all__ = [
     "CombatManager", "CombatStats", "SectManager", "RiftManager",
@@ -94,5 +97,6 @@ __all__ = [
     "SpiritTideManager", "SectRaidManager", "MemoirManager", "NestDefenseManager", "DaoBetManager",
     "MentorManager", "PillSynthManager", "RedPacketManager", "TreasureMapManager", "TitleAuctionManager", "RootGradeManager",
     "BrotherhoodManager", "TeamRiftManager", "BuyOrderManager",
-    "SectIndustryManager", "RoguelikeRiftManager"
+    "SectIndustryManager", "RoguelikeRiftManager",
+    "PetBreedManager", "ArtifactSpiritManager"
 ]

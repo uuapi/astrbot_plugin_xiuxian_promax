@@ -50,6 +50,9 @@ from .buy_order_handlers import BuyOrderHandlers
 # v3.59.0 宗门产业 & 肉鸽秘境
 from .sect_industry_handlers import SectIndustryHandlers
 from .roguelike_rift_handlers import RoguelikeRiftHandlers
+# v3.60.0 灵兽繁育 & 器灵
+from .pet_breed_handlers import PetBreedHandlers
+from .artifact_spirit_handlers import ArtifactSpiritHandlers
 
 __all__ = [
     "PlayerHandler", "MiscHandler", "EquipmentHandler", "BreakthroughHandler", 
@@ -61,5 +64,6 @@ __all__ = [
     "DailyTaskHandlers", "WorldBossHandlers", "RobberyHandlers", "ReincarnationHandlers", 
     "GambleHandlers", "ForgeHandlers", "DemonInvasionHandlers", "PetHandlers",
     "AuctionHandlers", "TeamRiftHandlers", "BuyOrderHandlers",
-    "SectIndustryHandlers", "RoguelikeRiftHandlers"
+    "SectIndustryHandlers", "RoguelikeRiftHandlers",
+    "PetBreedHandlers", "ArtifactSpiritHandlers"
 ]
