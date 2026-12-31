@@ -23,7 +23,7 @@ from .handlers import (
     AuctionHandlers, TeamRiftHandlers, BuyOrderHandlers,
     SectIndustryHandlers, RoguelikeRiftHandlers,
     PetBreedHandlers, ArtifactSpiritHandlers,
-    BrotherhoodRaidHandlers, TeaPartyHandlers
+    BrotherhoodRaidHandlers, TeaPartyHandlers, SectAllianceHandlers
 )
 from .managers import (
     CombatManager, SectManager, RiftManager,
@@ -35,7 +35,7 @@ from .managers import (
     AuctionManager, EscortManager, EncounterManager, LifeSkillManager, CalamityManager,
     TeamRiftManager, BuyOrderManager, SectIndustryManager, RoguelikeRiftManager,
     PetBreedManager, ArtifactSpiritManager,
-    BrotherhoodRaidManager, TeaPartyManager
+    BrotherhoodRaidManager, TeaPartyManager, SectAllianceManager
 )
 from .models_extended import UserStatus
 from .handlers.utils import extract_command_args
@@ -488,6 +488,9 @@ class XiuXianPlugin(Star):
         # v3.59.0 宗门产业（成员投资、每日分红）
         self.sect_industry_mgr = SectIndustryManager(self.db)
         self.sect_industry_handlers = SectIndustryHandlers(self.db, self.sect_industry_mgr)
+        # v3.62.0 宗门联盟（联盟创建/申请/审批/捐献/每日福利）
+        self.sect_alliance_mgr = SectAllianceManager(self.db)
+        self.sect_alliance_handlers = SectAllianceHandlers(self.db, self.sect_alliance_mgr)
         self.tournament_mgr = TournamentManager(self.db)
         self.loot_auction_mgr = LootAuctionManager(self.db)
         # v3.22.0 第四批新玩法
@@ -1361,6 +1364,13 @@ class XiuXianPlugin(Star):
     async def handle_sect_industry(self, event: AstrMessageEvent, arg: str = ""):
         arg = extract_command_args(event, arg, "宗门产业")
         async for r in self.sect_industry_handlers.handle_industry(event, arg):
+            yield r
+
+    @filter.command("宗门联盟", "宗门联盟：/宗门联盟 查看 / 创建 / 申请 / 同意 / 拒绝 / 捐献 / 领取 / 退出 / 解散")
+    @require_whitelist
+    async def handle_sect_alliance(self, event: AstrMessageEvent, arg: str = ""):
+        arg = extract_command_args(event, arg, "宗门联盟")
+        async for r in self.sect_alliance_handlers.handle_alliance(event, arg):
             yield r
 
     @filter.command(CMD_SECT_KICK, "踢出宗门成员")

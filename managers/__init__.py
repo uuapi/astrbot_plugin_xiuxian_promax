@@ -87,6 +87,8 @@ from .artifact_spirit_manager import ArtifactSpiritManager
 # v3.61.0 结义副本 & 灵茶会
 from .brotherhood_raid_manager import BrotherhoodRaidManager
 from .tea_party_manager import TeaPartyManager
+# v3.62.0 宗门联盟
+from .sect_alliance_manager import SectAllianceManager
 
 __all__ = [
     "CombatManager", "CombatStats", "SectManager", "RiftManager",
@@ -102,5 +104,5 @@ __all__ = [
     "BrotherhoodManager", "TeamRiftManager", "BuyOrderManager",
     "SectIndustryManager", "RoguelikeRiftManager",
     "PetBreedManager", "ArtifactSpiritManager",
-    "BrotherhoodRaidManager", "TeaPartyManager"
+    "BrotherhoodRaidManager", "TeaPartyManager", "SectAllianceManager"
 ]

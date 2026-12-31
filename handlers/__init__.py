@@ -56,6 +56,8 @@ from .artifact_spirit_handlers import ArtifactSpiritHandlers
 # v3.61.0 结义副本 & 灵茶会
 from .brotherhood_raid_handlers import BrotherhoodRaidHandlers
 from .tea_party_handlers import TeaPartyHandlers
+# v3.62.0 宗门联盟
+from .sect_alliance_handlers import SectAllianceHandlers
 
 __all__ = [
     "PlayerHandler", "MiscHandler", "EquipmentHandler", "BreakthroughHandler", 
@@ -69,5 +71,5 @@ __all__ = [
     "AuctionHandlers", "TeamRiftHandlers", "BuyOrderHandlers",
     "SectIndustryHandlers", "RoguelikeRiftHandlers",
     "PetBreedHandlers", "ArtifactSpiritHandlers",
-    "BrotherhoodRaidHandlers", "TeaPartyHandlers"
+    "BrotherhoodRaidHandlers", "TeaPartyHandlers", "SectAllianceHandlers"
 ]
