@@ -28,8 +28,24 @@ class RedPacketManager:
     EXPIRE_SECONDS = 300
     MIN_UNIT = 10  # 每份最低 10 灵石
 
-    def __init__(self, db: DataBase):
+    def __init__(self, db: DataBase, config=None):
         self.db = db
+        # v3.57.1：接入 WebUI RED_PACKET_CONFIG（此前配置项从未被读取）
+        cfg = config.get("RED_PACKET_CONFIG", {}) if isinstance(config, dict) else {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        try:
+            self.MAX_TOTAL = max(1, int(cfg.get("MAX_TOTAL", self.MAX_TOTAL)))
+        except (TypeError, ValueError):
+            pass
+        try:
+            self.MAX_COUNT = max(1, int(cfg.get("MAX_COUNT", self.MAX_COUNT)))
+        except (TypeError, ValueError):
+            pass
+        try:
+            self.EXPIRE_SECONDS = max(1, int(cfg.get("EXPIRE_SECONDS", self.EXPIRE_SECONDS)))
+        except (TypeError, ValueError):
+            pass
 
     @staticmethod
     def _key(packet_id: str) -> str:
@@ -110,7 +126,7 @@ class RedPacketManager:
             "━━━━━━━━━━━━━━━\n"
             f"💰 总额 {total:,} 灵石 · {count} 份\n"
             f"🪪 红包编号：{packet_id}\n"
-            f"⏳ 5 分钟内 /抢红包 {packet_id}，手慢无！"
+            f"⏳ {self.EXPIRE_SECONDS // 60} 分钟内 /抢红包 {packet_id}，手慢无！"
         )
 
     async def _refund_if_expired(self, packet_id: str, state: dict) -> Tuple[bool, str]:

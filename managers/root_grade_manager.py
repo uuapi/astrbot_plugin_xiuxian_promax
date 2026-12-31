@@ -26,8 +26,18 @@ class RootGradeManager:
     SUCCESS_RATES = [1.0, 0.80, 0.60, 0.40]  # 凡→黄 100%, 黄→玄 80%, 玄→地 60%, 地→天 40%
     COST_BASE = 50000  # 基础费用，每阶 ×2
 
-    def __init__(self, db: DataBase):
+    def __init__(self, db: DataBase, config=None):
         self.db = db
+        # v3.57.1：接入 WebUI ROOT_GRADE_CONFIG（此前配置项从未被读取）
+        cfg = config.get("ROOT_GRADE_CONFIG", {}) if isinstance(config, dict) else {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        try:
+            base = int(cfg.get("COST_BASE", self.COST_BASE))
+            if base > 0:
+                self.COST_BASE = base
+        except (TypeError, ValueError):
+            pass
 
     def _get_grade(self, player: Player) -> int:
         """读取当前灵根品阶 (0-4)"""

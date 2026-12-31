@@ -31,10 +31,30 @@ class HuntManager:
 
     DROP_POOL = [("引雷符", 0.09), ("洗练石", 0.07), ("强化石", 0.06), ("空间石", 0.02)]
 
-    def __init__(self, db: DataBase, config_manager=None, storage_ring_mgr=None):
+    def __init__(self, db: DataBase, config_manager=None, storage_ring_mgr=None, config=None):
         self.db = db
         self.config_manager = config_manager
         self.storage_ring_mgr = storage_ring_mgr
+        # v3.57.1：接入 WebUI HUNT_CONFIG / BESTIARY_CONFIG（此前配置项从未被读取）
+        hunt_cfg = config.get("HUNT_CONFIG", {}) if isinstance(config, dict) else {}
+        if not isinstance(hunt_cfg, dict):
+            hunt_cfg = {}
+        try:
+            self.DAILY_HUNTS = max(1, int(hunt_cfg.get("DAILY_HUNTS", self.DAILY_HUNTS)))
+        except (TypeError, ValueError):
+            pass
+        try:
+            drop = float(hunt_cfg.get("FRAG_DROP_HUNT", 0.15))
+            self.FRAG_DROP_HUNT = max(0.0, min(1.0, drop))
+        except (TypeError, ValueError):
+            self.FRAG_DROP_HUNT = 0.15
+        best_cfg = config.get("BESTIARY_CONFIG", {}) if isinstance(config, dict) else {}
+        if not isinstance(best_cfg, dict):
+            best_cfg = {}
+        try:
+            self.BESTIARY_REWARD = max(0, int(best_cfg.get("COMPLETION_REWARD", self.BESTIARY_REWARD)))
+        except (TypeError, ValueError):
+            pass
 
     @staticmethod
     def _cnt_key(uid: str) -> str:
@@ -51,9 +71,9 @@ class HuntManager:
         return await self.db.ext.syscfg_get_number(self._total_key(uid))
 
     async def _drop_map_fragment(self, uid: str) -> bool:
-        """v3.45.0：藏宝图碎片掉落（15%，原子累加）"""
+        """v3.45.0：藏宝图碎片掉落（默认 15%，可由 HUNT_CONFIG.FRAG_DROP_HUNT 配置）"""
         from .treasure_map_manager import TreasureMapManager
-        if random.random() >= TreasureMapManager.FRAG_DROP_HUNT:
+        if random.random() >= getattr(self, "FRAG_DROP_HUNT", TreasureMapManager.FRAG_DROP_HUNT):
             return False
         return await TreasureMapManager(self.db).drop_fragment(uid)
 
@@ -273,6 +293,9 @@ class HuntManager:
         await self.db.add_player_exp(uid, lose_exp)
         new_hp = max(1, player.hp // 3)
         await self.db.update_player_fields(uid, hp=new_hp)
+        # v3.57.1 修复：战败同样收录图鉴（与"无论胜负，遭遇即收录"一致）
+        new_species, body = await self.record_species(uid, name)
+        species_line = f"\n📚 图鉴收录新物种：【{body}】" if new_species else ""
         return True, (
             f"💀【除妖】你被{name}击退了！\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -280,6 +303,7 @@ class HuntManager:
             f"📈 败中悟道：修为 +{lose_exp:,}（保底）\n"
             f"💔 气血大损（剩余 {new_hp}）\n"
             f"💡 妖兽有强弱浮动，提升装备后再战"
+            f"{species_line}"
         ), False
 
     async def get_panel(self, player: Player) -> str:

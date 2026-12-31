@@ -96,8 +96,8 @@
       "MAJOR_REALM_BOUNDARIES": {
         "description": "触发天劫的境界节点",
         "type": "list",
-        "default": [12, 18, 24, 30, 36, 42, 48],
-        "hint": "突破到这些 level_index 时触发天劫（对应金丹→元婴等重大境界）。",
+        "default": [12, 18, 24, 30],
+        "hint": "突破到这些 level_index 时触发天劫（对应金丹→元婴等重大境界；当前 36 级境界下可达节点为 12/18/24/30）。",
         "implicit": false
       },
       "BASE_SURVIVE_RATE": { "description": "基础存活率", "type": "float", "default": 0.55, "hint": "每道天雷的基础存活概率。" },

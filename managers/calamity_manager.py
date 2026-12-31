@@ -141,36 +141,56 @@ class CalamityManager:
         )
 
     async def _settle_success(self) -> Tuple[bool, str]:
-        """抵御成功结算（v3.56.0：CAS 抢占结算权，防并发多次返还）"""
-        if not await self.db.ext.syscfg_cas(self.KEY_ACTIVE, "0", "1"):
-            return False, ""
+        """抵御成功结算（v3.57.1：抢占结算权、逐人返还、清理贡献键与写入庇佑同一事务，
+        原实现 CAS 提交后逐人独立提交，中途失败会留下已结算但奖励未发/键未清的半成品状态）"""
+        import time as _time
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = '0', updated_at = ? WHERE key = ? AND value = '1'",
+                (int(_time.time()), self.KEY_ACTIVE),
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, ""
 
-        # 参与者返还捐献的 15% + 固定奖励
-        async with self.db.conn.execute(
-            "SELECT key, value FROM system_config WHERE key LIKE 'tide_contrib_%'"
-        ) as cursor:
-            rows = await cursor.fetchall()
+            # 参与者返还捐献的 15% + 固定奖励
+            async with self.db.conn.execute(
+                "SELECT key, value FROM system_config WHERE key LIKE 'tide_contrib_%'"
+            ) as cursor:
+                rows = await cursor.fetchall()
+
+            now = int(_time.time())
+            for key, value in rows:
+                uid = key.replace("tide_contrib_", "")
+                # v3.25.5：防御性解析（历史残留空串/脏数据不再中断整个结算循环）
+                try:
+                    contrib = int(value)
+                except (TypeError, ValueError):
+                    contrib = 0
+                async with self.db.conn.execute(
+                    "SELECT 1 FROM players WHERE user_id = ?", (uid,)
+                ) as pc:
+                    exists = await pc.fetchone()
+                if exists:
+                    refund = int(contrib * 0.15)
+                    await self.db.add_player_gold(uid, refund + 3000, commit=False)
+                # v3.25.5：清理键改为 DELETE，不再残留空串行
+                await self.db.conn.execute(
+                    "DELETE FROM system_config WHERE key = ?", (key,)
+                )
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (f"tide_bless_{uid}", str(now + 86400), now),
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         bonus_note = ""
-        # 参与者返还捐献的 15% + 固定奖励 + 24小时「天道庇佑」（闭关收益+10%）
-        import time as _time
-        for key, value in rows:
-            uid = key.replace("tide_contrib_", "")
-            # v3.25.5：防御性解析（历史残留空串/脏数据不再中断整个结算循环）
-            try:
-                contrib = int(value)
-            except (TypeError, ValueError):
-                contrib = 0
-            contributor = await self.db.get_player_by_id(uid)
-            if contributor:
-                refund = int(contrib * 0.15)
-                await self.db.add_player_gold(uid, refund + 3000)
-            # v3.25.5：清理键改为 DELETE，不再残留空串行
-            await self.db.ext.delete_system_config(key)
-            await self.db.ext.set_system_config(
-                f"tide_bless_{uid}", str(int(_time.time()) + 86400)
-            )
-
         if rows:
             bonus_note = (f"\n🧧 {len(rows)} 位义士各获 3,000 灵石 + 捐献额15%返还"
                           f"\n🌟 义士获得 24 小时【天道庇佑】：闭关收益 +10%")
@@ -195,18 +215,42 @@ class CalamityManager:
         if progress >= target:
             return await self._settle_success()
 
-        # v3.56.0：失败结算同样 CAS 抢占，避免与刚刚达标的捐献并发互相覆盖
-        if not await self.db.ext.syscfg_cas(self.KEY_ACTIVE, "0", "1"):
-            return False, ""
-        await self.db.ext.set_system_config(self.KEY_AFTERMATH, str(int(time.time()) + 86400))
-
-        # 清理贡献记录（v3.25.5：DELETE 而非置空串，避免下轮 int("") 崩溃）
-        async with self.db.conn.execute(
-            "SELECT key FROM system_config WHERE key LIKE 'tide_contrib_%'"
-        ) as cursor:
-            rows = await cursor.fetchall()
-        for (key,) in rows:
-            await self.db.ext.delete_system_config(key)
+        # v3.57.1：失败结算的抢占、写入余波截止时间与清理贡献记录放进同一事务
+        # （原实现 CAS 后逐条独立提交，中途失败会残留已关闭魔潮但余波/清理未落库）
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (self.KEY_PROGRESS,)
+            ) as cur:
+                row = await cur.fetchone()
+            try:
+                progress_now = int(row[0]) if row and row[0] not in (None, "") else 0
+            except (TypeError, ValueError):
+                progress_now = 0
+            if progress_now >= target:
+                await self.db.conn.rollback()
+                return await self._settle_success()
+            now = int(time.time())
+            cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = '0', updated_at = ? WHERE key = ? AND value = '1'",
+                (now, self.KEY_ACTIVE),
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, ""
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (self.KEY_AFTERMATH, str(now + 86400), now),
+            )
+            await self.db.conn.execute(
+                "DELETE FROM system_config WHERE key LIKE 'tide_contrib_%'"
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         return True, (
             f"💀【魔潮得逞】修士们未能及时抵御！\n"

@@ -282,6 +282,12 @@ class BlessedLandManager:
         exp_income = int(player.experience * land["exp_bonus"] * hours * 0.01)
         exp_income = min(exp_income, max_exp_per_hour * hours)
 
+        # v3.57.1：护府大阵文案承诺"洞天福地与灵田产出降低 20%"，此前未实现
+        shield_active = int(getattr(player, "shield_expire_time", 0) or 0) > now
+        if shield_active:
+            gold_income = int(gold_income * 0.8)
+            exp_income = int(exp_income * 0.8)
+
         # v3.56.0 修复：占用收取权与发放奖励放进同一事务（原实现先提交收取权再发奖，
         # 发奖失败则产出永久丢失）
         await self.db.begin_immediate()
@@ -308,7 +314,8 @@ class BlessedLandManager:
             f"累计时长：{hours} 小时\n"
             f"获得灵石：+{gold_income:,}\n"
             f"获得修为：+{exp_income:,}\n"
-            f"━━━━━━━━━━━━━━━\n"
+            + ("🛡️ 护府大阵生效：洞天与灵田产出降低 20%\n" if shield_active else "")
+            + f"━━━━━━━━━━━━━━━\n"
             f"当前灵石：{player.gold:,}"
         )
     

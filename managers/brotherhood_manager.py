@@ -138,15 +138,6 @@ class BrotherhoodManager:
             uid = player.user_id
             await self.db.ext.ensure_system_config_table()
             now = int(time.time())
-            bh_id = f"{now}{random.randint(1000, 9999)}"
-            data = {
-                "id": bh_id,
-                "name": name,
-                "leader": uid,
-                "yixi": 0,
-                "members": {uid: {"name": player.user_name or uid[:8], "joined": now}},
-                "created": now,
-            }
 
             await self.db.begin_immediate()
             try:
@@ -156,6 +147,20 @@ class BrotherhoodManager:
                 if await self._get(f"{self.NAME_PREFIX}{name}"):
                     await self.db.conn.rollback()
                     return False, f"❌ 结义名【{name}】已被占用，请换一个名字。"
+                # v3.57.1 修复：同秒生成的结义 id 若与已有数据冲突则重试，避免覆盖旧结义
+                bh_id = f"{now}{random.randint(1000, 9999)}"
+                for _ in range(20):
+                    if not await self._get(f"{self.DATA_PREFIX}{bh_id}"):
+                        break
+                    bh_id = f"{now}{random.randint(1000, 9999)}"
+                data = {
+                    "id": bh_id,
+                    "name": name,
+                    "leader": uid,
+                    "yixi": 0,
+                    "members": {uid: {"name": player.user_name or uid[:8], "joined": now}},
+                    "created": now,
+                }
                 cur = await self.db.conn.execute(
                     "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                     (self.CREATE_COST, uid, self.CREATE_COST),
@@ -262,7 +267,17 @@ class BrotherhoodManager:
                     return False, "❌ 结义信息异常，请 /结义信息 查看或联系管理员。"
 
                 tx_key = f"{self.TX_PREFIX}{bh_id}_{date}_{uid}"
+                daily_key = f"brotherhood_daily_{uid}_{date}"
                 now = int(time.time())
+                # v3.57.1 修复：每人每日限次改为玩家维度日键（原键含结义 id，
+                # 退会再加入另一结义可同日重复领取奖励与义气）
+                cur_daily = await self.db.conn.execute(
+                    "INSERT OR IGNORE INTO system_config (key, value, updated_at) VALUES (?, '1', ?)",
+                    (daily_key, now),
+                )
+                if cur_daily.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, "✅ 今日同心已聚，明日再来（每人每日 1 次）。"
                 cur = await self.db.conn.execute(
                     "INSERT OR IGNORE INTO system_config (key, value, updated_at) VALUES (?, '1', ?)",
                     (tx_key, now),
@@ -302,13 +317,18 @@ class BrotherhoodManager:
 
             title_msg = ""
             if level_up:
+                # v3.57.1 修复：升级时给全体成员同步称号进度（原实现只给触发者判定，
+                # 其他成员永远拿不到【义结金兰】/【生死之交】）
                 try:
                     from .title_hooks import TitleHooks
-                    granted = await TitleHooks(self.db).bump_value(
-                        player, "brotherhood_level", level_after
-                    )
-                    if granted:
-                        title_msg = f"\n🏅 获得称号：{granted.strip()}"
+                    hooks = TitleHooks(self.db)
+                    for mid in list((data.get("members") or {}).keys()):
+                        member = player if mid == uid else await self.db.get_player_by_id(mid)
+                        if not member:
+                            continue
+                        granted = await hooks.bump_value(member, "brotherhood_level", level_after)
+                        if granted and mid == uid:
+                            title_msg = f"\n🏅 获得称号：{granted.strip()}"
                 except Exception as e:
                     logger.warning(f"[结义] 称号检查失败: {e}")
 
@@ -355,10 +375,12 @@ class BrotherhoodManager:
                     await self.db.conn.rollback()
                     return False, "❌ 你尚未结义，无义可断。"
                 data = self._parse(await self._get(f"{self.DATA_PREFIX}{bh_id}"))
-                await self._del(f"{self.OF_PREFIX}{uid}")
                 if not data:
-                    await self.db.conn.rollback()
+                    # v3.57.1 修复：异常分支必须提交解绑，原实现先删键再回滚导致绑定残留
+                    await self._del(f"{self.OF_PREFIX}{uid}")
+                    await self.db.conn.commit()
                     return False, "❌ 结义信息异常，已为你解除绑定，请查看 /结义信息。"
+                await self._del(f"{self.OF_PREFIX}{uid}")
 
                 bh_name = data.get("name", "")
                 members = dict(data.get("members") or {})

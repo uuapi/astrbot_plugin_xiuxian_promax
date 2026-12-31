@@ -8,16 +8,16 @@
 
 <br>
 
-<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/releases"><img src="https://img.shields.io/badge/Version-v3.57.0-D4AF37?style=flat-square&labelColor=1a1a2e" alt="Version"/></a>
+<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/releases"><img src="https://img.shields.io/badge/Version-v3.57.1-D4AF37?style=flat-square&labelColor=1a1a2e" alt="Version"/></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python"/></a>
 <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-3.4+-FF6B35?style=flat-square" alt="AstrBot"/></a>
-<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/actions"><img src="https://img.shields.io/badge/Tests-182%20Passing-2EA043?style=flat-square&logo=githubactions&logoColor=white" alt="Tests"/></a>
+<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/actions"><img src="https://img.shields.io/badge/Tests-257%20Passing-2EA043?style=flat-square&logo=githubactions&logoColor=white" alt="Tests"/></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-1F6FEB?style=flat-square" alt="License"/></a>
 <a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/stargazers"><img src="https://img.shields.io/github/stars/uuapi/astrbot_plugin_xiuxian_promax?style=flat-square&color=gold" alt="Stars"/></a>
 
 <br>
 
-**272 指令** · **43 管理器** · **25+ 玩法系统** · **226 项自动化测试** · **并发加固**
+**272 指令** · **43 管理器** · **25+ 玩法系统** · **257 项自动化测试** · **并发加固**
 
 [功能特色](#-功能特色) · [快速上手](#-快速上手) · [指令大全](#-指令大全) · [架构设计](#-架构设计) · [测试](#-测试) · [版本历程](#-版本历程) · [配置](#%EF%B8%8F-配置) · [贡献](#-贡献)
 
@@ -365,7 +365,7 @@ astrbot_plugin_xiuxian_promax/
 │
 ├── config/                        # 游戏数值配置（17 个 JSON）
 ├── resources/                     # 图片资源（字体+背景）
-├── tests/                         # 测试套件（182 项，含 268 指令 E2E）
+├── tests/                         # 测试套件（257 项，含 268 指令 E2E）
 └── scripts/                       # 开发脚本
 ```
 
@@ -543,6 +543,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 | **v3.54.0** | 📜 新玩法：仙界黄历 | 每日全服宜忌（`/仙界黄历`）：随机 2 宜 1 忌（闭关/历练/奇遇/突破/灵田），宜事收益×1.10、忌事×0.90（突破场景减半 ±5%）；与天象叠加结算，复用 4 处天象结算点（出关/历练/奇遇/突破）同一 try/except 模式接入；每日首次生成全服广播（与天象播报同聚合循环）；syscfg_cas 抢占生成权防并发首掷分歧；almanac_{YYYYMMDD} 日期键自动清理；值神/吉方/宜忌风味词随机；新增 6 项回归测试（累计 220 项） |
 | **v3.55.0** | 🧠 新玩法：心魔挑战 | PVE 影子对决（`/心魔挑战`，每日 1 次）：以自身战斗面板生成心魔复制体——HP/ATK 随境界线性强化（越强心魔越强）、道心每点削弱心魔 1%（上限 20%）、五行取克己之性、功法词条镜像（灵兽协战除外）；胜得修为（300×境界）+ 称号计数（初降心魔/心如明镜）+ 胜场累计，败按伤害比例结算修为并损 2% 修为；`/心魔榜` 全服降魔排行（xinmo_wins 计数键扫描，ladder 榜同款）；新增 7 项回归测试（累计 227 项） |
 | **v3.56.0** | 🛡️ 全面缺陷修复：事务原子性与并发安全 | **基础设施**：`syscfg_cas` 语义收紧（expect_old 非空时键缺失不再误判抢占成功、新旧值相同不算抢占）；赠予/红包/贷款逾期等过期清理改单事务；贷款逾期删号与赠予退回在事务内 `commit=False`；新增 `claim_user_busy_if_idle` 原子占位。**高危/资产**：宗门、灵脉据点战、宗门秘境防守、突破、奇遇、天灾、飞升工程、天道盘、藏宝图、天机阁拍卖、炼丹、押镖、出师、灵宠、秘境、灵田、飞升转生、道侣任务、答题、生活技能、洞天福地、灵根品阶、称号熔炼、图鉴收集、红包、天劫竞猜、战利品拍卖、黑市/切石、天魔入侵、世界Boss/常规Boss 等资金、物品与状态变更改为「事务内重读 + 条件扣款/条件写入/单事务发奖」，消除先扣款后写回失败、CAS 失败事后退款、半数结算与重复领取窗口。**中危整值写回**：称号授予/自动补齐/熔炼、称号图鉴加成、仙缘商店/突破卷/轮回天赋、传家宝解封等 `permanent_bonus` 读改写改为事务内重读最新值；锦标赛报名与结算、每日求签、签到里程碑、首周任务、灵眼、群灵田、成就领取、师门威望、信箱投递/标已读改事务或 CAS 重试；历练/秘境开始改原子占位；补录「宗门栋梁」「一代名师」两个称号并接入称号系统；修复回忆录境界名恒为「境界N」；修复 PVP 平局被记为败场、天道压制反伤未中断。无新增指令、无表结构变更（无需数据库迁移） |
+| **v3.57.1** | 🔧 缺陷修复：天劫/贡献商店/任务上限/配置接线 | 修复 18 项缺陷：**天劫**改在境界/属性落库前判定（失败不再保留新境界与属性增益、观礼池按真实结果封存、接入 TRIBULATION_CONFIG 全部参数、道韵必成不再白扣护体符、取符失败防死循环、破境丹分支保留功德/业力修正、境界节点默认改为 12/18/24/30）；**宗门贡献商店**注册 `/贡献商店` `/贡献兑换` 指令、丹药改为事务内写入丹药背包、商品「破境丹」换成真实「筑基丹」、接入 SECT_SHOP_CONFIG.ENABLED；**每日任务**按玩家+品阶+日期原子限次（堵住领奖后无限重接）、任务榜显示已完成待领取、天阶奖励改为空间石；**结义**升级称号同步全体成员、称号图鉴补齐 brotherhood_level 自愈、异常退出分支提交解绑、创建 ID 冲突重试、同心限次改玩家维度日键；**灵田**接入天象/黄历 farm 倍率与护府大阵 -20% 产出（洞天同步生效）；**WebUI 配置接线**：TOWER_CONFIG / HUNT_CONFIG（含碎片掉落率）/ BESTIARY_CONFIG / RED_PACKET_CONFIG / ROOT_GRADE_CONFIG / SECT_SHOP_CONFIG / TRIBULATION_CONFIG；新增「护体符」物品（百宝阁可得）；main.py 三处整行回写改字段级/事务（一键日常签到条件原子占位并补齐称号/里程碑/图鉴/道侣任务钩子、激活化身事务化、佩戴称号字段更新）；天道盘 CAS 重试复核反向押注并退款；节日幽灵物品（极品洗练石/天外陨铁）换为洗练石/强化石；魔潮成功/失败结算单事务；天气首掷 CAS；镇妖塔组件失败退还次数、扫荡次数键按日重置；除妖战败也收录图鉴；新增 15 项回归测试（累计 257 项） |
 | **v3.57.0** | 🤝 新玩法：结义系统 | 2~5 人义结金兰（`/结义创建` 耗 2000 灵石、`/结义加入`、`/结义信息`、`/结义列表`、`/结义榜`、`/结义退出`、`/结义解散 确认`）：每人每日 `/结义同心`（每日 1 次）为结义累积 20 点义气值并领取按结义等级结算的灵石+修为；每 100 义气升 1 级（上限 10 级），升级瞬间全体成员同得 2000 灵石+5000 修为升级礼；大哥退出自动传位给最早加入者、最后一人退出自动解散；新增称号【义结金兰】（Lv.3）与【生死之交】（Lv.8）接入 `title_hooks`（brotherhood_level 路径）；全部多键操作走 BEGIN IMMEDIATE 事务，状态仅存 system_config（数据键/玩家索引/名称唯一索引/日键），无表结构变更（无需数据库迁移） |
 
 </details>
@@ -560,7 +561,7 @@ cd astrbot_plugin_xiuxian_promax
 pip install ruff pyflakes
 
 # 提交前必须通过
-python -m unittest discover -s tests         # 182 项测试
+python -m unittest discover -s tests         # 257 项测试
 python scripts/check_syntax.py               # 语法检查
 ruff check . --select F821,F823,F401,F841,B007,E722  # Lint
 python scripts/_final_check.py               # 指令覆盖审计

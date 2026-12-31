@@ -91,13 +91,27 @@ class DailyTaskManager:
         else:
             msg.append("【进行中】暂无。")
 
+        # v3.57.1 修复：已完成待领取任务单独展示（get_user_active_tasks 只查 status=1）
+        async with self.db.conn.execute(
+            "SELECT * FROM daily_tasks WHERE user_id = ? AND status = 2 AND expire_time > ?",
+            (player.user_id, int(time.time())),
+        ) as cursor:
+            completed_tasks = [dict(r) for r in await cursor.fetchall()]
+        if completed_tasks:
+            msg.append("【已完成待领取】")
+            for t in completed_tasks:
+                msg.append(f"[{t['task_level']}阶] {t['title']} - ✅ 已完成待领取")
+
         # 今日可接（每品阶随机 3 个）
         msg.append("")
         msg.append("【今日可接】（每人每日随机，明早刷新）")
+        date = time.strftime("%Y%m%d")
         for level in self.LEVEL_LIMITS:
-            active_count = sum(1 for t in active_tasks if t["task_level"] == level)
             max_limit = self.LEVEL_LIMITS[level]["max"]
-            if active_count >= max_limit:
+            used_today = await self.db.ext.syscfg_get_number(
+                f"task_accept_{player.user_id}_{level}_{date}"
+            )
+            if used_today >= max_limit:
                 msg.append(f"  [{level}阶] 今日该品阶名额已满（{max_limit}）")
                 continue
             pool = self.get_daily_pool(player.user_id, level)
@@ -121,7 +135,7 @@ class DailyTaskManager:
         if level == "黄": materials = [{"name": "灵草", "count": 3}]
         elif level == "玄": materials = [{"name": "玄铁", "count": 2}]
         elif level == "地": materials = [{"name": "洗练石", "count": 1}]
-        elif level == "天": materials = [{"name": "极品洗练石", "count": 1}]
+        elif level == "天": materials = [{"name": "空间石", "count": 1}]
 
         return {"exp": exp, "gold": gold, "materials": materials}
 
@@ -142,7 +156,7 @@ class DailyTaskManager:
                 f"💡 低品阶任务同样有不错收益，且保证可以完成；先接 黄/玄 阶练手吧。"
             )
 
-        # 检查同类任务上限
+        # 检查同类任务上限（兼容修复前的存量进行中任务）
         active_tasks = await self.db.ext.get_user_active_tasks(player.user_id)
         current_level_count = sum(1 for t in active_tasks if t["task_level"] == level)
         max_limit = self.LEVEL_LIMITS[level]["max"]
@@ -150,11 +164,19 @@ class DailyTaskManager:
         if current_level_count >= max_limit:
             return False, f"❌ 你今日的【{level}阶】任务接取次数已用尽（上限 {max_limit} 次）。"
 
+        # v3.57.1 修复：每日接取次数用原子日计数限制——原实现只统计进行中任务，
+        # 领奖后（status=3）即可无限重复接取当日固定池任务刷奖励
+        date = time.strftime("%Y%m%d")
+        limit_key = f"task_accept_{player.user_id}_{level}_{date}"
+        if not await self.db.ext.syscfg_claim_slot(limit_key, max_limit):
+            return False, f"❌ 你今日的【{level}阶】任务接取次数已用尽（上限 {max_limit} 次）。"
+
         # 从今日随机池中抽取（去掉已在进行中的同名任务）
         daily_pool = self.get_daily_pool(player.user_id, level)
         doing_titles = {t["title"] for t in active_tasks}
         candidates = [(i, tpl) for i, tpl in daily_pool if tpl["title"] not in doing_titles]
         if not candidates:
+            await self.db.ext.syscfg_adjust_number(limit_key, -1)
             return False, f"❌ 今日【{level}阶】的随机任务你都已接取/在进行中，明日再来。"
 
         import random as _random
@@ -168,15 +190,19 @@ class DailyTaskManager:
         now = int(time.time())
         today_end = int(time.mktime(time.localtime(now)[:3] + (23, 59, 59, 0, 0, 0)))
         
-        await self.db.ext.create_daily_task(
-            user_id=player.user_id,
-            task_level=level,
-            title=template["title"],
-            target_type=template["type"],
-            target_count=template["count"],
-            rewards_json=rewards_json,
-            expire_time=today_end
-        )
+        try:
+            await self.db.ext.create_daily_task(
+                user_id=player.user_id,
+                task_level=level,
+                title=template["title"],
+                target_type=template["type"],
+                target_count=template["count"],
+                rewards_json=rewards_json,
+                expire_time=today_end
+            )
+        except Exception:
+            await self.db.ext.syscfg_adjust_number(limit_key, -1)
+            raise
         
         return True, f"✅ 已接取【{level}阶】任务：{template['title']}\n目标：{template['desc']}"
 

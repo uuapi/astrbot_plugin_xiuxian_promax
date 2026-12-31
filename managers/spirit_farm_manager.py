@@ -246,6 +246,21 @@ class SpiritFarmManager:
         """收获灵草
         v3.56.0 修复：整段收获放进同一事务——先读最新灵田→更新剩余作物/肥力（占位）
         →发奖与入库，任一步失败整体回滚。原实现先发奖最后才写回，并发 /收获 双发且可重复收。"""
+        # v3.57.1：事务外读取天象/黄历灵田倍率与护府大阵状态（get_multiplier 无副作用，
+        # 且避免事务内首次访问 system_config 触发建表隐式提交）
+        weather_mult = 1.0
+        try:
+            from .weather_manager import WeatherManager
+            weather_mult = await WeatherManager(self.db).get_multiplier("farm")
+        except Exception:
+            weather_mult = 1.0
+        almanac_mult = 1.0
+        try:
+            from .almanac_manager import AlmanacManager
+            almanac_mult = await AlmanacManager(self.db).get_multiplier("farm")
+        except Exception:
+            almanac_mult = 1.0
+        shield_active = int(getattr(player, "shield_expire_time", 0) or 0) > int(time.time())
         await self.db.begin_immediate()
         try:
             farm = await self.get_user_farm(player.user_id)
@@ -289,13 +304,19 @@ class SpiritFarmManager:
             harvest_details = []
             herb_counts = {}
 
+            yield_mult = fertility_mult * season_mult * weather_mult * almanac_mult
             for crop in mature_crops:
                 herb_name = crop["name"]
                 herb_config = SPIRIT_HERBS.get(herb_name, SPIRIT_HERBS["灵草"])
-                total_exp += int(herb_config["exp_yield"] * fertility_mult * season_mult)
-                total_gold += int(herb_config["gold_yield"] * fertility_mult * season_mult)
+                total_exp += int(herb_config["exp_yield"] * yield_mult)
+                total_gold += int(herb_config["gold_yield"] * yield_mult)
                 harvest_details.append(herb_name)
                 herb_counts[herb_name] = herb_counts.get(herb_name, 0) + 1
+
+            # v3.57.1：护府大阵文案承诺"洞天福地与灵田产出降低 20%"，此前未实现
+            if shield_active:
+                total_exp = int(total_exp * 0.8)
+                total_gold = int(total_gold * 0.8)
 
             # 先更新灵田（收获消耗肥力，每株-8，最低20）——事务内占位
             new_fertility = max(20, fertility - 8 * max(1, len(mature_crops)))
@@ -349,6 +370,14 @@ class SpiritFarmManager:
             if season_mult != 1.0:
                 pct = int((season_mult - 1) * 100)
                 msg_lines.append(f"{season['icon']} 季节【{season['name']}】生效：产量{pct:+d}%")
+            if weather_mult != 1.0:
+                pct = int(round((weather_mult - 1) * 100))
+                msg_lines.append(f"🌦️ 今日天象生效：灵田产出{pct:+d}%")
+            if almanac_mult != 1.0:
+                pct = int(round((almanac_mult - 1) * 100))
+                msg_lines.append(f"📜 今日黄历生效：灵田产出{pct:+d}%")
+            if shield_active:
+                msg_lines.append("🛡️ 护府大阵生效：洞天与灵田产出降低 20%")
             if stored_items:
                 msg_lines.append("📦 存入储物戒：")
                 for item in stored_items:

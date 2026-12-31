@@ -72,6 +72,7 @@ class BreakthroughManager:
 
         # 功德/业力修正：每点 ±1%，上限 ±10%
         karma = getattr(player, "karma", 0) or 0
+        karma_bonus = 0.0
         if karma != 0:
             karma_bonus = max(-0.10, min(0.10, karma * 0.01))
             final_rate += karma_bonus
@@ -85,7 +86,8 @@ class BreakthroughManager:
             if pill_data and pill_data.get("subtype") == "breakthrough":
                 breakthrough_bonus = pill_data.get("breakthrough_bonus", 0)
                 max_rate = pill_data.get("max_success_rate", 1.0)
-                final_rate = min(base_success_rate + temp_bonus + breakthrough_bonus, max_rate)
+                # v3.57.1 修复：破境丹分支此前重算 final_rate 时丢弃了功德/业力修正
+                final_rate = min(base_success_rate + temp_bonus + breakthrough_bonus + karma_bonus, max_rate)
                 info_lines.append(f"破境丹加成：+{breakthrough_bonus:.1%}")
                 info_lines.append(f"最大成功率限制：{max_rate:.1%}")
             else:
@@ -233,6 +235,47 @@ class BreakthroughManager:
             random_value = random.random()
             breakthrough_success = random_value < success_rate
 
+        current_level_name = level_data[player.level_index]["level_name"]
+        next_level_index = player.level_index + 1
+        next_level_data = level_data[next_level_index]
+        next_level_name = next_level_data["level_name"]
+
+        # v3.51.0 天劫系统（v3.57.1 修复：天劫改在境界/属性落库之前判定——原实现先突破写库
+        # 再渡劫，天劫失败只扣修为却保留了新境界与属性，与"境界突破中止"文案矛盾）
+        trib_msg = ""
+        if breakthrough_success:
+            boundaries = self._tribulation_boundaries()
+            if next_level_index in boundaries:
+                try:
+                    trib_result, trib_msg = await self._tribulation(
+                        player, next_level_index, auto_pass=daoyun_auto_pass
+                    )
+                except Exception as e:
+                    logger.warning(f"[天劫] 结算异常（本次按通过处理）: {e}")
+                    trib_result, trib_msg = True, ""
+                if not trib_result:
+                    loss_rate = self._tribulation_config_value("TRIB_FAIL_EXP_LOSS", 0.20)
+                    try:
+                        loss_rate = max(0.0, min(1.0, float(loss_rate)))
+                    except (TypeError, ValueError):
+                        loss_rate = 0.20
+                    exp_loss = int(player.experience * loss_rate)
+                    if exp_loss > 0:
+                        await self.db.add_player_exp(player.user_id, -exp_loss)
+                        player.experience = max(0, player.experience - exp_loss)
+                    player.hp = max(1, player.hp // 5)
+                    await self.db.update_player_fields(player.user_id, hp=player.hp)
+                    # 观礼池按真实结果（未突破）封存
+                    try:
+                        from ..managers.tribulation_bet import TribulationBetManager
+                        await TribulationBetManager(self.db).open_pool(player, success_rate, False)
+                    except Exception:
+                        pass
+                    await self._record_breakthrough(
+                        player, current_level_name, next_level_name, False, pill_name
+                    )
+                    return False, trib_msg + cost_note, False
+
         # v3.23.0 渡劫观礼（密封信封模型）：先掷点再开池，结果封存进奖池不下发，
         # 5 分钟下注窗口后由主控定时 tick() 揭晓开奖——保证下注时结果未公开
         try:
@@ -243,11 +286,6 @@ class BreakthroughManager:
                 cost_note += "\n🎆【观礼开启】渡劫天威引来全服瞩目：5 分钟内 /观礼 可下注押成败！"
         except Exception:
             pass
-
-        current_level_name = level_data[player.level_index]["level_name"]
-        next_level_index = player.level_index + 1
-        next_level_data = level_data[next_level_index]
-        next_level_name = next_level_data["level_name"]
 
         if breakthrough_success:
             # ===== 突破成功 =====
@@ -385,21 +423,8 @@ class BreakthroughManager:
 
             if tribbet_opened:
                 success_msg += "\n🎆 观礼奖池已封存，5 分钟后全服开奖，/观礼 查看下注情况！"
-            # v3.51.0 天劫系统：重大境界突破触发天劫
-            major_realm_boundaries = [12, 18, 24, 30, 36, 42, 48]
-            if next_level_index in major_realm_boundaries:
-                trib_result, trib_msg = await self._tribulation(player, next_level_index, auto_pass=daoyun_auto_pass)
-                if not trib_result:
-                    player.experience = max(0, player.experience - int(player.experience * 0.20))
-                    player.hp = max(1, player.hp // 5)
-                    await self.db.update_player_fields(
-                        player.user_id,
-                        experience=player.experience,
-                        hp=player.hp,
-                    )
-                    await self._record_breakthrough(player, current_level_name, next_level_name, False, pill_name)
-                    return False, trib_msg, False
-                success_msg += trib_msg
+            if trib_msg:
+                success_msg += "\n" + trib_msg
 
             # v3.47.0 突破心得录：记录成功
             await self._record_breakthrough(player, current_level_name, next_level_name, True, pill_name)
@@ -580,37 +605,91 @@ class BreakthroughManager:
         lines.append("💡 突破心得录自动记录最近 50 次突破尝试")
         return "\n".join(lines)
 
+    # ===== v3.57.1 天劫配置（WebUI TRIBULATION_CONFIG 接入）=====
+
+    def _tribulation_config_value(self, key: str, default):
+        cfg = self.config.get("TRIBULATION_CONFIG", {}) if isinstance(self.config, dict) else {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        val = cfg.get(key, default)
+        return default if val is None else val
+
+    def _tribulation_boundaries(self):
+        raw = self._tribulation_config_value("MAJOR_REALM_BOUNDARIES", [12, 18, 24, 30])
+        if isinstance(raw, str):
+            raw = [p.strip() for p in raw.replace("，", ",").split(",")]
+        if not isinstance(raw, (list, tuple, set)):
+            raw = [12, 18, 24, 30]
+        boundaries = set()
+        for v in raw:
+            try:
+                boundaries.add(int(v))
+            except (TypeError, ValueError):
+                continue
+        return boundaries
+
     async def _tribulation(self, player, next_level_index: int, auto_pass: bool = False):
         """v3.51.0 天劫系统：重大境界突破触发天劫，3 道天雷依次判定"""
         import random as _rnd
         waves = min(3, max(1, (next_level_index - 12) // 6 + 1))
-        base_survive = 0.55 + 0.10 * min(5, player.level_index // 12)
-        talisman_used = 0
         try:
-            from .storage_ring_manager import StorageRingManager
-            ring = StorageRingManager(self.db, self.config_manager)
-            while talisman_used < 2 and ring.has_item(player, "护体符", 1):
-                await ring.retrieve_item(player, "护体符", 1)
-                talisman_used += 1
-        except Exception:
-            pass
-        talisman_bonus = 0.15 * talisman_used
+            base_cfg = float(self._tribulation_config_value("BASE_SURVIVE_RATE", 0.55))
+        except (TypeError, ValueError):
+            base_cfg = 0.55
+        base_survive = base_cfg + 0.10 * min(5, player.level_index // 12)
+        try:
+            talisman_per = float(self._tribulation_config_value("TALISMAN_BONUS", 0.15))
+        except (TypeError, ValueError):
+            talisman_per = 0.15
+        try:
+            bonus_pct = float(self._tribulation_config_value("TRIBULATION_BONUS_PCT", 0.05))
+        except (TypeError, ValueError):
+            bonus_pct = 0.05
+        try:
+            loss_pct = int(round(float(self._tribulation_config_value("TRIB_FAIL_EXP_LOSS", 0.20)) * 100))
+        except (TypeError, ValueError):
+            loss_pct = 20
+        talisman_used = 0
+        talisman_bonus = 0.0
+
+        async def _grant_bonus():
+            atk = max(1, int((player.physical_damage or 0) * bonus_pct))
+            dfn = max(1, int((player.physical_defense or 0) * bonus_pct))
+            mag = max(1, int((player.magic_damage or 0) * bonus_pct))
+            hpx = max(1, int((player.max_blood_qi or 0) * bonus_pct))
+            await self.db.conn.execute(
+                "UPDATE players SET physical_damage=physical_damage+?,physical_defense=physical_defense+?,magic_damage=magic_damage+?,max_blood_qi=max_blood_qi+? WHERE user_id=?",
+                (atk, dfn, mag, hpx, player.user_id))
+            await self.db.conn.commit()
+            # 同步内存对象：随后突破成功分支的字段级写回不会覆盖淬体奖励
+            player.physical_damage = (player.physical_damage or 0) + atk
+            player.physical_defense = (player.physical_defense or 0) + dfn
+            player.magic_damage = (player.magic_damage or 0) + mag
+            player.max_blood_qi = (player.max_blood_qi or 0) + hpx
+            return atk, dfn, mag, hpx
+
         lines = ["⚡⚡⚡【天劫降临】⚡⚡⚡", "━━━━━━━━━━━━━━━",
                  "天空骤然阴沉，紫色雷云凝聚——重大境界突破引来天道试炼！"]
         if auto_pass:
             # v3.51.0 道韵护体：天韵爆发时天劫自动通过（防止道韵保底被天劫浪费）
             lines.append("🌠 道韵爆发形成的护体金光令天劫自行溃散——天道认可了你的积累！")
             lines.append("━━━━━━━━━━━━━━━")
-            atk = max(1, int((player.physical_damage or 0) * 0.05))
-            dfn = max(1, int((player.physical_defense or 0) * 0.05))
-            mag = max(1, int((player.magic_damage or 0) * 0.05))
-            hpx = max(1, int((player.max_blood_qi or 0) * 0.05))
-            await self.db.conn.execute(
-                "UPDATE players SET physical_damage=physical_damage+?,physical_defense=physical_defense+?,magic_damage=magic_damage+?,max_blood_qi=max_blood_qi+? WHERE user_id=?",
-                (atk, dfn, mag, hpx, player.user_id))
-            await self.db.conn.commit()
+            atk, dfn, mag, hpx = await _grant_bonus()
             lines.append(f"📈 淬体奖励：物伤+{atk} 物防+{dfn} 法伤+{mag} 气血+{hpx}")
             return True, "\n".join(lines)
+        # v3.57.1：非必成时才消耗护体符（原实现先扣符再判断 auto_pass，道韵必成白扣符）；
+        # 取符失败立即停止，防旧快照 has_item 为真导致死循环
+        try:
+            from .storage_ring_manager import StorageRingManager
+            ring = StorageRingManager(self.db, self.config_manager)
+            while talisman_used < 2 and ring.has_item(player, "护体符", 1):
+                ok_ret, _ret_msg = await ring.retrieve_item(player, "护体符", 1)
+                if not ok_ret:
+                    break
+                talisman_used += 1
+        except Exception:
+            pass
+        talisman_bonus = talisman_per * talisman_used
         if talisman_used:
             lines.append(f"🛡️ 你祭出 {talisman_used} 张【护体符】，灵光护罩笼罩全身！")
         all_ok = True
@@ -626,18 +705,11 @@ class BreakthroughManager:
         lines.append("━━━━━━━━━━━━━━━")
         if all_ok:
             lines.append("🌟 天劫淬体成功！雷光洗涤经脉，境界稳固，属性额外提升！")
-            atk = max(1, int((player.physical_damage or 0) * 0.05))
-            dfn = max(1, int((player.physical_defense or 0) * 0.05))
-            mag = max(1, int((player.magic_damage or 0) * 0.05))
-            hpx = max(1, int((player.max_blood_qi or 0) * 0.05))
-            await self.db.conn.execute(
-                "UPDATE players SET physical_damage=physical_damage+?,physical_defense=physical_defense+?,magic_damage=magic_damage+?,max_blood_qi=max_blood_qi+? WHERE user_id=?",
-                (atk, dfn, mag, hpx, player.user_id))
-            await self.db.conn.commit()
+            atk, dfn, mag, hpx = await _grant_bonus()
             lines.append(f"📈 淬体奖励：物伤+{atk} 物防+{dfn} 法伤+{mag} 气血+{hpx}")
             return True, "\n".join(lines)
         lines.append("💀 天劫失败……雷光重创道体，境界突破中止。")
-        lines.append("💔 修为 -20%，气血大损。养伤后再战！")
+        lines.append(f"💔 修为 -{loss_pct}%，气血大损。养伤后再战！")
         return False, "\n".join(lines)
 
     async def _handle_breakthrough_loan_repay(self, player: Player) -> str:

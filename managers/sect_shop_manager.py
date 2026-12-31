@@ -20,9 +20,10 @@ __all__ = ["SectShopManager"]
 class SectShopManager:
     """宗门贡献商店：贡献即是荣耀，亦是力量"""
 
-    def __init__(self, db: DataBase, storage_ring_mgr=None):
+    def __init__(self, db: DataBase, storage_ring_mgr=None, config=None):
         self.db = db
         self.storage_ring_mgr = storage_ring_mgr
+        self.config = config or {}
 
     # 商品定义：(名称, 类型, 所需贡献, 描述, 需要炼丹房等级)
     SHOP = [
@@ -33,15 +34,16 @@ class SectShopManager:
         ("空间石 x1",       "item", 800,  "扩充储物戒容量",             2),
         ("属性丹·攻",       "attr_atk", 1000, "永久物伤 +50",         2),
         ("属性丹·防",       "attr_def", 1000, "永久物防 +50",         2),
-        ("破境丹 x1",       "pill", 1500, "突破成功率 +15%",           3),
+        ("筑基丹 x1",       "pill", 1500, "突破至筑基期专用（成功率 +40%）", 3),
         ("宗门专属称号「宗门栋梁」", "title", 2000, "唯有栋梁方可佩戴",  3),
     ]
 
-    @staticmethod
-    def _spend_contribution(player: Player, cost: int) -> bool:
-        """条件原子扣贡献（不可透支）"""
-        player.sect_contribution = max(0, (player.sect_contribution or 0) - cost)
-        return True
+    def _enabled(self) -> bool:
+        """v3.57.1：接入 WebUI SECT_SHOP_CONFIG.ENABLED"""
+        cfg = self.config.get("SECT_SHOP_CONFIG", {}) if isinstance(self.config, dict) else {}
+        if not isinstance(cfg, dict):
+            return True
+        return bool(cfg.get("ENABLED", True))
 
     async def _deduct_contribution(self, uid: str, cost: int) -> bool:
         cursor = await self.db.conn.execute(
@@ -60,6 +62,8 @@ class SectShopManager:
 
     async def get_panel(self, player: Player, sect) -> str:
         """贡献商店面板"""
+        if not self._enabled():
+            return "🏪 宗门贡献商店暂未开放。"
         contrib = int(player.sect_contribution or 0)
         # 获取宗门炼丹房等级
         elixir_lv = 0
@@ -89,6 +93,8 @@ class SectShopManager:
 
     async def redeem(self, player: Player, sect, idx: int) -> Tuple[bool, str]:
         """贡献兑换"""
+        if not self._enabled():
+            return False, "❌ 宗门贡献商店暂未开放。"
         if idx < 1 or idx > len(self.SHOP):
             return False, f"❌ 无效编号。可选 1-{len(self.SHOP)}。"
         name, gtype, cost, desc, req_lv = self.SHOP[idx - 1]
@@ -129,14 +135,25 @@ class SectShopManager:
                 return True, f"🏪 兑换成功！【{name}】已存入储物戒（消耗 {cost:,} 贡献）"
 
             elif gtype == "pill":
-                if not self.storage_ring_mgr:
-                    raise RuntimeError("储物戒未加载")
-                ok, msg = await self.storage_ring_mgr.store_item(player, name.split(" x")[0], 1, silent=True)
-                if not ok:
-                    await self._refund_contribution(player.user_id, cost)
-                    player.sect_contribution += cost
-                    return False, "❌ 储物戒已满，贡献已退还。"
-                return True, f"🏪 兑换成功！【{name}】已存入储物戒（消耗 {cost:,} 贡献）"
+                # v3.57.1 修复：丹药不能进储物戒（can_store_item 必然拒绝），改为写入丹药背包；
+                # 背包读改写放进事务串行化，防并发兑换互相覆盖（扣双份贡献只到账一份）
+                pill_name = name.split(" x")[0]
+                pill_count = int(name.split(" x")[1]) if " x" in name else 1
+                await self.db.begin_immediate()
+                try:
+                    fresh = await self.db.get_player_by_id(player.user_id) or player
+                    inv = fresh.get_pills_inventory()
+                    inv[pill_name] = inv.get(pill_name, 0) + pill_count
+                    fresh.set_pills_inventory(inv)
+                    await self.db.update_player_fields(
+                        player.user_id, pills_inventory=fresh.pills_inventory, commit=False
+                    )
+                    await self.db.conn.commit()
+                except Exception:
+                    await self.db.conn.rollback()
+                    raise
+                player.set_pills_inventory(inv)
+                return True, f"🏪 兑换成功！【{name}】已存入丹药背包（消耗 {cost:,} 贡献）"
 
             elif gtype == "attr_atk":
                 await self.db.conn.execute(

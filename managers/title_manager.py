@@ -133,6 +133,29 @@ class TitleManager:
             except Exception:
                 pass
 
+            # v3.57.1：结义等级（brotherhood_level）称号路径——从 system_config 反推当前结义等级，
+            # 修复其他成员未在升级瞬间获得称号时无法自愈的问题
+            brotherhood_level = 0
+            try:
+                async with self.db.conn.execute(
+                    "SELECT value FROM system_config WHERE key = ?",
+                    (f"brotherhood_of_{fresh.user_id}",),
+                ) as cur:
+                    row = await cur.fetchone()
+                if row and row[0]:
+                    async with self.db.conn.execute(
+                        "SELECT value FROM system_config WHERE key = ?",
+                        (f"brotherhood_data_{row[0]}",),
+                    ) as cur:
+                        row2 = await cur.fetchone()
+                    if row2 and row2[0]:
+                        bdata = json.loads(row2[0])
+                        if isinstance(bdata, dict):
+                            yixi = max(0, int(bdata.get("yixi", 0) or 0))
+                            brotherhood_level = min(10, 1 + yixi // 100)
+            except Exception:
+                pass
+
             # 2. 遍历所有称号，判断是否遗漏
             for t in TITLES:
                 if t["name"] in owned: continue
@@ -147,6 +170,8 @@ class TitleManager:
                     # 玩家自身属性类
                     if how == "breakthrough":
                         met = getattr(fresh, "level_index", 0) >= cond
+                    elif how == "brotherhood_level":
+                        met = brotherhood_level >= cond
                     elif how == "karma":
                         met = getattr(fresh, "karma", 0) >= cond
                     elif how == "karma_neg":

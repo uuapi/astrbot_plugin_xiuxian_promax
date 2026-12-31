@@ -232,6 +232,10 @@ class DaoBetManager:
                 return False, "⏰ 本日天道盘已结算，押注资金已退还。明日请早！"
             new_bets = dict(cur.get("bets") or {})
             mine = new_bets.get(uid) or {}
+            # v3.57.1 修复：CAS 重试期间可能在旧快照之外被押了另一边，必须复核并退款
+            if mine.get("side") and mine.get("side") != side:
+                await self.db.add_player_gold(uid, amount)
+                return False, "❌ 本日你已押过另一边，天意不可三心二意（明日再来）。"
             new_bets[uid] = {
                 "side": side,
                 "amount": int(mine.get("amount", 0)) + amount,

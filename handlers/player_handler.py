@@ -60,11 +60,11 @@ class PlayerHandler:
             },
             "03-03": {
                 "name": "蟠桃盛会", "desc": "瑶池金母设宴，三千年一开花，三千年一结果。",
-                "gold": 8000, "exp": 12000, "item": "极品洗练石", "item_count": 2
+                "gold": 8000, "exp": 12000, "item": "洗练石", "item_count": 2
             },
             "05-04": {
                 "name": "百器争鸣", "desc": "天下炼器师齐聚，地火涌动，正是炼器好时节。",
-                "gold": 3500, "exp": 3500, "item": "天外陨铁", "item_count": 3
+                "gold": 3500, "exp": 3500, "item": "强化石", "item_count": 3
             },
             "06-06": {
                 "name": "镇魔日", "desc": "天狗食日，魔气肆虐，天道赐下护身法宝。",
@@ -84,7 +84,7 @@ class PlayerHandler:
             },
             "10-01": {
                 "name": "万仙来朝", "desc": "普天同庆，仙界大开宝库，降下海量修行资源。",
-                "gold": 6500, "exp": 6500, "item": "极品洗练石", "item_count": 1
+                "gold": 6500, "exp": 6500, "item": "洗练石", "item_count": 1
             },
             "11-11": {
                 "name": "清心寡欲日", "desc": "红尘滚滚，我自独行，极致的孤独带来极致的道心。",
@@ -96,7 +96,7 @@ class PlayerHandler:
             },
             "12-25": {
                 "name": "瑞雪丰年", "desc": "天降祥瑞，灵石矿脉爆发，万物生机盎然。",
-                "gold": 4200, "exp": 4200, "item": "极品洗练石", "item_count": 1
+                "gold": 4200, "exp": 4200, "item": "洗练石", "item_count": 1
             },
         }
 

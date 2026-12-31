@@ -96,6 +96,8 @@ CMD_LEAVE_SECT = "退出宗门"
 CMD_MY_SECT = "我的宗门"
 CMD_SECT_LIST = "宗门列表"
 CMD_SECT_DONATE = "宗门捐献"
+CMD_SECT_SHOP = "贡献商店"
+CMD_SECT_REDEEM = "贡献兑换"
 CMD_SECT_KICK = "踢出成员"
 CMD_SECT_TRANSFER = "宗主传位"
 CMD_SECT_TASK = "宗门任务"
@@ -278,12 +280,12 @@ class XiuXianPlugin(Star):
         # v3.26.0 镇妖塔 & 功德善堂
         from .managers.tower_manager import TowerManager
         from .managers.merit_manager import MeritManager
-        self.tower_mgr = TowerManager(self.db, self.config_manager, self.storage_ring_mgr)
+        self.tower_mgr = TowerManager(self.db, self.config_manager, self.storage_ring_mgr, self.config)
         self.merit_mgr = MeritManager(self.db, self.storage_ring_mgr)
 
         # v3.27.0 除妖
         from .managers.hunt_manager import HuntManager
-        self.hunt_mgr = HuntManager(self.db, self.config_manager, self.storage_ring_mgr)
+        self.hunt_mgr = HuntManager(self.db, self.config_manager, self.storage_ring_mgr, self.config)
 
         # v3.28.0 顿悟与道心
         from .managers.enlighten_manager import EnlightenManager
@@ -330,7 +332,7 @@ class XiuXianPlugin(Star):
 
         # v3.42.0 灵石红包
         from .managers.redpacket_manager import RedPacketManager
-        self.redpacket_mgr = RedPacketManager(self.db)
+        self.redpacket_mgr = RedPacketManager(self.db, self.config)
 
         # v3.49.0 修炼周报
         from .managers.weekly_report_manager import WeeklyReportManager
@@ -342,11 +344,11 @@ class XiuXianPlugin(Star):
 
         # v3.52.0 灵根品阶
         from .managers.root_grade_manager import RootGradeManager
-        self.root_grade_mgr = RootGradeManager(self.db)
+        self.root_grade_mgr = RootGradeManager(self.db, self.config)
 
         # v3.51.0 宗门贡献商店
         from .managers.sect_shop_manager import SectShopManager
-        self.sect_shop_mgr = SectShopManager(self.db, self.storage_ring_mgr)
+        self.sect_shop_mgr = SectShopManager(self.db, self.storage_ring_mgr, self.config)
 
         # v3.45.0 秘境藏宝图
         from .managers.treasure_map_manager import TreasureMapManager
@@ -1253,6 +1255,48 @@ class XiuXianPlugin(Star):
              return
         async for r in self.sect_handlers.handle_donate(event, amount_int): yield r
 
+    # ===== v3.51.0 宗门贡献商店（v3.57.1 接线：此前管理器已实例化但指令从未注册）=====
+    @filter.command(CMD_SECT_SHOP, "查看宗门贡献商店")
+    @require_whitelist
+    async def handle_sect_shop(self, event: AstrMessageEvent):
+        player = await self.db.get_player_by_id(event.get_sender_id())
+        if not player:
+            yield event.plain_result("❌ 道友尚未踏入仙途。")
+            return
+        if not player.sect_id:
+            yield event.plain_result("❌ 你尚未加入宗门，无法查看宗门贡献商店。")
+            return
+        sect = await self.db.ext.get_sect_by_id(player.sect_id)
+        if not sect:
+            yield event.plain_result("❌ 你的宗门信息异常，请重新加入宗门。")
+            return
+        yield event.plain_result(await self.sect_shop_mgr.get_panel(player, sect))
+
+    @filter.command(CMD_SECT_REDEEM, "用宗门贡献兑换物品")
+    @require_whitelist
+    async def handle_sect_redeem(self, event: AstrMessageEvent, idx: str = ""):
+        player = await self.db.get_player_by_id(event.get_sender_id())
+        if not player:
+            yield event.plain_result("❌ 道友尚未踏入仙途。")
+            return
+        if not player.sect_id:
+            yield event.plain_result("❌ 你尚未加入宗门，无法兑换宗门贡献商店物品。")
+            return
+        if not idx.strip():
+            yield event.plain_result(f"❌ 请指定商品编号，例如：/{CMD_SECT_REDEEM} 1")
+            return
+        try:
+            idx_int = int(idx.strip())
+        except ValueError:
+            yield event.plain_result("❌ 商品编号必须是数字。")
+            return
+        sect = await self.db.ext.get_sect_by_id(player.sect_id)
+        if not sect:
+            yield event.plain_result("❌ 你的宗门信息异常，请重新加入宗门。")
+            return
+        _ok, msg = await self.sect_shop_mgr.redeem(player, sect, idx_int)
+        yield event.plain_result(msg)
+
     @filter.command(CMD_SECT_KICK, "踢出宗门成员")
     @require_whitelist
     async def handle_sect_kick(self, event: AstrMessageEvent, target: str = ""):
@@ -1852,28 +1896,59 @@ class XiuXianPlugin(Star):
         if player.last_check_in_date != today:
             check_in_gold_min = self.config.get("VALUES", {}).get("CHECK_IN_GOLD_MIN", 50)
             check_in_gold_max = self.config.get("VALUES", {}).get("CHECK_IN_GOLD_MAX", 500)
+            if check_in_gold_min > check_in_gold_max:
+                check_in_gold_min, check_in_gold_max = check_in_gold_max, check_in_gold_min
             check_in_gold = random.randint(check_in_gold_min, check_in_gold_max)
-            player.gold += check_in_gold
-            player.last_check_in_date = today
-            details.append(f"✅ 签到成功，获得 {check_in_gold} 灵石")
-            
-            # ===== 节日判定 =====
-            festival = self.player_handler._get_today_festival()
-            if festival:
-                player.gold += festival["gold"]
-                player.experience += festival["exp"]
-                item_name = festival.get("item")
-                item_count = festival.get("item_count", 1)
-                if item_name:
-                    await self.storage_ring_mgr.store_item(player, item_name, item_count, silent=True)
-                
-                details.append(f"🎊 今天是【{festival['name']}】，额外获得 {festival['gold']} 灵石、{festival['exp']} 修为及恩赐物品！")
-            # ======================
-            
-            await self.db.ext.add_task_progress(user_id, "check_in", 1)
-            has_any_action = True
-            # 签到改动立即落库，防止后续子系统未触发 update_player 时被结尾覆盖丢失
-            await self.db.update_player(player)
+            # v3.57.1 修复：条件原子占位签到日期 + 字段级原子增量（原实现整行回写 player，
+            # 既可能与并发 /签到 双领，也会覆盖其他子系统刚写入的字段）
+            async with self.db.conn.execute(
+                "UPDATE players SET last_check_in_date = ? WHERE user_id = ? AND (last_check_in_date IS NULL OR last_check_in_date != ?)",
+                (today, user_id, today),
+            ) as cursor:
+                claimed = cursor.rowcount > 0
+            if claimed:
+                total_gold = check_in_gold
+                total_exp = 0
+                details.append(f"✅ 签到成功，获得 {check_in_gold} 灵石")
+                # ===== 节日判定 =====
+                festival = self.player_handler._get_today_festival()
+                if festival:
+                    total_gold += festival["gold"]
+                    total_exp += festival["exp"]
+                    item_name = festival.get("item")
+                    item_count = festival.get("item_count", 1)
+                    if item_name:
+                        await self.storage_ring_mgr.store_item(player, item_name, item_count, silent=True)
+                    details.append(f"🎊 今天是【{festival['name']}】，额外获得 {festival['gold']} 灵石、{festival['exp']} 修为及恩赐物品！")
+                # ======================
+                await self.db.add_player_gold(user_id, total_gold)
+                if total_exp > 0:
+                    await self.db.add_player_exp(user_id, total_exp)
+                await self.db.ext.add_task_progress(user_id, "check_in", 1)
+                has_any_action = True
+                player = await self.db.get_player_by_id(user_id) or player
+                # v3.57.1：补齐与 /签到 一致的称号/里程碑/图鉴/道侣周任务钩子
+                try:
+                    if getattr(self, "title_hooks", None):
+                        tmsg = await self.title_hooks.bump(player, "checkin_count")
+                        if tmsg:
+                            details.append(tmsg.strip())
+                    if getattr(self, "first_week", None):
+                        await self.first_week.record_action(player, "checkin")
+                except Exception as e:
+                    logger.warning(f"一键日常-签到称号钩子异常: {e}")
+                try:
+                    extra = ""
+                    if getattr(self, "ckms_mgr", None):
+                        extra += await self.ckms_mgr.on_checkin(player)
+                    if getattr(self, "collection_mgr", None):
+                        extra += await self.collection_mgr.check_and_grant(player)
+                    if getattr(self, "couple_quest_mgr", None):
+                        await self.couple_quest_mgr.record_action(player, "checkin")
+                    if extra.strip():
+                        details.append(extra.strip())
+                except Exception as e:
+                    logger.warning(f"一键日常-签到新玩法钩子异常: {e}")
 
         # 2. 银行利息
         try:
@@ -1899,6 +1974,9 @@ class XiuXianPlugin(Star):
             if success:
                 details.append("🌾 灵田已收获")
                 has_any_action = True
+                # v3.57.1：补齐与 /收获 一致的任务进度与称号计数钩子
+                await self.db.ext.add_task_progress(user_id, "harvest", 1)
+                await self._title_bump(user_id, "harvest_count")
         except Exception as e: logger.warning(f"一键日常-灵田异常: {e}")
 
         # 5. 灵眼
@@ -2404,41 +2482,60 @@ class XiuXianPlugin(Star):
     async def handle_activate_avatar(self, event: AstrMessageEvent):
         import json as _json
         import time as _time
-        player = await self.db.get_player_by_id(event.get_sender_id())
+        user_id = event.get_sender_id()
+        player = await self.db.get_player_by_id(user_id)
         if not player:
             yield event.plain_result("❌ 道友尚未踏入仙途。")
             return
 
+        # v3.57.1 修复：消耗化身傀儡与写入 avatar_until 放进同一事务并字段级落库
+        # （原实现 retrieve 后整行 update_player，会覆盖并发写入的其他字段）
+        await self.db.begin_immediate()
         try:
-            bonus = _json.loads(player.permanent_bonus) if player.permanent_bonus else {}
-        except Exception:
-            bonus = {}
-        avatar_until = int(bonus.get("avatar_until", 0))
-        if avatar_until > int(_time.time()):
-            days = (avatar_until - int(_time.time())) // 86400
-            yield event.plain_result(f"❌ 你的化身仍在行功中（剩余约 {days} 天），无需重复激活。")
-            return
-
-        if not self.storage_ring_mgr.has_item(player, "化身傀儡", 1):
-            yield event.plain_result(
-                "❌ 你的储物戒中没有【化身傀儡】。\n"
-                "💡 化身傀儡为天阶稀有物品，可留意百宝阁刷新。"
+            fresh = await self.db.get_player_by_id(user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                yield event.plain_result("❌ 道友尚未踏入仙途。")
+                return
+            try:
+                bonus = _json.loads(fresh.permanent_bonus) if fresh.permanent_bonus else {}
+                if not isinstance(bonus, dict):
+                    bonus = {}
+            except Exception:
+                bonus = {}
+            now = int(_time.time())
+            avatar_until = int(bonus.get("avatar_until", 0) or 0)
+            if avatar_until > now:
+                await self.db.conn.rollback()
+                days = (avatar_until - now) // 86400
+                yield event.plain_result(f"❌ 你的化身仍在行功中（剩余约 {days} 天），无需重复激活。")
+                return
+            if not self.storage_ring_mgr.has_item(fresh, "化身傀儡", 1):
+                await self.db.conn.rollback()
+                yield event.plain_result(
+                    "❌ 你的储物戒中没有【化身傀儡】。\n"
+                    "💡 化身傀儡为天阶稀有物品，可留意百宝阁刷新。"
+                )
+                return
+            success, msg = await self.storage_ring_mgr.retrieve_item(
+                fresh, "化身傀儡", 1, external_transaction=True
             )
-            return
-
-        success, msg = await self.storage_ring_mgr.retrieve_item(player, "化身傀儡", 1)
-        if not success:
-            yield event.plain_result(f"❌ 消耗化身傀儡失败：{msg}")
-            return
-
-        # retrieve 已同步物品数据到 player；保留其他加成，写入 avatar_until
-        try:
-            bonus = _json.loads(player.permanent_bonus) if player.permanent_bonus else {}
+            if not success:
+                await self.db.conn.rollback()
+                yield event.plain_result(f"❌ 消耗化身傀儡失败：{msg}")
+                return
+            bonus["avatar_until"] = now + 30 * 86400
+            fresh.permanent_bonus = _json.dumps(bonus, ensure_ascii=False)
+            await self.db.update_player_fields(
+                fresh.user_id,
+                storage_ring_items=fresh.storage_ring_items,
+                permanent_bonus=fresh.permanent_bonus,
+                commit=False,
+            )
+            await self.db.conn.commit()
         except Exception:
-            bonus = {}
-        bonus["avatar_until"] = int(_time.time()) + 30 * 86400
-        player.permanent_bonus = _json.dumps(bonus, ensure_ascii=False)
-        await self.db.update_player(player)
+            await self.db.conn.rollback()
+            raise
 
         yield event.plain_result(
             "🤖 化身激活成功！\n"
@@ -3448,7 +3545,8 @@ class XiuXianPlugin(Star):
         # equip_display 内部已经做了去空格、去@符号、自动推荐最高品阶等容错处理
         success, msg = self.title_mgr.equip_display(player, name)
         if success:
-            await self.db.update_player(player)
+            # v3.57.1 修复：只写 title 字段，避免整行回写覆盖并发变更
+            await self.db.update_player_fields(player.user_id, title=player.title)
         yield event.plain_result(msg)
 
     @filter.command("我的称号", "查看当前拥有的所有称号")

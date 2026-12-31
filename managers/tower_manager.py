@@ -34,10 +34,28 @@ class TowerManager:
         "炎狱魔君", "玄冥妖圣", "噬天凶兽", "上古塔灵",
     ]
 
-    def __init__(self, db: DataBase, config_manager=None, storage_ring_mgr=None):
+    def __init__(self, db: DataBase, config_manager=None, storage_ring_mgr=None, config=None):
         self.db = db
         self.config_manager = config_manager
         self.storage_ring_mgr = storage_ring_mgr
+        # v3.57.1：接入 WebUI TOWER_CONFIG（此前配置项从未被读取）
+        cfg = config.get("TOWER_CONFIG", {}) if isinstance(config, dict) else {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        try:
+            self.DAILY_CHALLENGES = max(1, int(cfg.get("DAILY_CHALLENGES", self.DAILY_CHALLENGES)))
+        except (TypeError, ValueError):
+            pass
+        try:
+            self.DAILY_SWEEPS = max(0, int(cfg.get("DAILY_SWEEPS", self.DAILY_SWEEPS)))
+        except (TypeError, ValueError):
+            pass
+        try:
+            rate = float(cfg.get("SWEEP_RATE", self.SWEEP_RATE))
+            if 0 < rate <= 1:
+                self.SWEEP_RATE = rate
+        except (TypeError, ValueError):
+            pass
 
     # ===== 内部工具 =====
 
@@ -51,7 +69,8 @@ class TowerManager:
 
     @staticmethod
     def _sweep_key(uid: str) -> str:
-        return f"tower_sweep_{uid}"
+        # v3.57.1 修复：扫荡次数键带日期（原实现无日期，每日 2 次变终身 2 次）
+        return f"tower_sweep_{uid}_{__import__('time').strftime('%Y%m%d')}"
 
     @staticmethod
     def _challenge_key(uid: str) -> str:
@@ -98,6 +117,8 @@ class TowerManager:
             cm = CombatManager()
         except Exception as e:
             logger.error(f"[镇妖塔] 加载战斗组件失败: {e}")
+            # v3.57.1 修复：组件加载失败时退还已扣的挑战次数
+            await self.db.ext.syscfg_adjust_number(self._challenge_key(uid), -1)
             return False, "❌ 镇妖塔暂时关闭，请稍后再试。", False
 
         impart_hp = impart_mp = impart_atk = impart_crit = 0.0
@@ -230,7 +251,7 @@ class TowerManager:
         return True, (
             f"⚡【镇妖塔·扫荡】第 {best} 层\n"
             f"━━━━━━━━━━━━━━━\n"
-            f"你以昔日战绩碾压重演，收获（60%收益，无物品掉落）：\n"
+            f"你以昔日战绩碾压重演，收获（{int(round(self.SWEEP_RATE * 100))}%收益，无物品掉落）：\n"
             f"📈 修为：+{exp_reward:,}\n"
             f"💰 灵石：+{gold_reward:,}\n"
             f"💡 今日剩余扫荡次数：{max(0, remain)}\n"
@@ -256,7 +277,7 @@ class TowerManager:
             f"   通关可得：修为 {exp_reward:,} + 灵石 {gold_reward:,}",
             "   每 3/5/10 层有里程碑物品掉落",
             "━━━━━━━━━━━━━━━",
-            f"💡 /镇妖塔 挑战（每日{self.DAILY_CHALLENGES}次）· /镇妖塔扫荡（每日{self.DAILY_SWEEPS}次，60%收益）",
+            f"💡 /镇妖塔 挑战（每日{self.DAILY_CHALLENGES}次）· /镇妖塔扫荡（每日{self.DAILY_SWEEPS}次，{int(round(self.SWEEP_RATE * 100))}%收益）",
             "💡 /镇妖塔榜 查看全服登塔英杰",
         ]
         return "\n".join(lines)
