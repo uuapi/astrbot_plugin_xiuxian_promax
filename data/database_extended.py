@@ -770,6 +770,7 @@ class DatabaseExtended:
                 "wheel_paid_", "hunt_cnt_", "wudao_", "brotherhood_daily_", "garden_tend_",
                 "loan_grace_mail_", "fortune_", "team_rift_daily_",
                 "sect_industry_daily_", "roguelike_daily_", "pet_breed_daily_",
+                "brotherhood_raid_daily_", "tea_party_host_", "tea_party_join_",
             )
             glob_clause = " OR ".join(
                 "key GLOB ?" for _ in suffix_prefixes

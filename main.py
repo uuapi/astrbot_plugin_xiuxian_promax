@@ -22,7 +22,8 @@ from .handlers import (
     GambleHandlers, ForgeHandlers, DemonInvasionHandlers, PetHandlers,
     AuctionHandlers, TeamRiftHandlers, BuyOrderHandlers,
     SectIndustryHandlers, RoguelikeRiftHandlers,
-    PetBreedHandlers, ArtifactSpiritHandlers
+    PetBreedHandlers, ArtifactSpiritHandlers,
+    BrotherhoodRaidHandlers, TeaPartyHandlers
 )
 from .managers import (
     CombatManager, SectManager, RiftManager,
@@ -33,7 +34,8 @@ from .managers import (
     TutorialManager, GambleManager, ForgeManager, DemonInvasionManager, PetManager,
     AuctionManager, EscortManager, EncounterManager, LifeSkillManager, CalamityManager,
     TeamRiftManager, BuyOrderManager, SectIndustryManager, RoguelikeRiftManager,
-    PetBreedManager, ArtifactSpiritManager
+    PetBreedManager, ArtifactSpiritManager,
+    BrotherhoodRaidManager, TeaPartyManager
 )
 from .models_extended import UserStatus
 from .handlers.utils import extract_command_args
@@ -457,6 +459,11 @@ class XiuXianPlugin(Star):
         # v3.57.0 结义系统：2~5 人义结金兰，每日同心积累义气值
         from .managers.brotherhood_manager import BrotherhoodManager
         self.brotherhood_mgr = BrotherhoodManager(self.db)
+        # v3.61.0 结义副本（周常妖王）& 灵茶会（群聊社交茶会）
+        self.brotherhood_raid_mgr = BrotherhoodRaidManager(self.db)
+        self.brotherhood_raid_handlers = BrotherhoodRaidHandlers(self.db, self.brotherhood_raid_mgr)
+        self.tea_party_mgr = TeaPartyManager(self.db)
+        self.tea_party_handlers = TeaPartyHandlers(self.db, self.tea_party_mgr)
         self.stronghold_mgr = StrongholdManager(self.db)
         self.rift_enhance_mgr = RiftEnhanceManager(self.db)
         self.pblty_mgr = PlayerBountyManager(self.db)
@@ -4087,6 +4094,20 @@ class XiuXianPlugin(Star):
             return
         ok, msg = await self.brotherhood_mgr.disband_brotherhood(player, "确认" in (arg or ""))
         yield event.plain_result(msg)
+
+    @filter.command("结义副本", "结义副本：/结义副本 查看 / 挑战（每日2次）/ 领取（妖王伏诛后）")
+    @require_whitelist
+    async def handle_bh_raid(self, event: AstrMessageEvent, arg: str = ""):
+        arg = extract_command_args(event, arg, "结义副本")
+        async for r in self.brotherhood_raid_handlers.handle_raid(event, arg):
+            yield r
+
+    @filter.command("灵茶会", "灵茶会：/灵茶会 举办 <茶名> / 加入 / 开始 / 离开（群聊社交茶会）")
+    @require_whitelist
+    async def handle_tea_party(self, event: AstrMessageEvent, arg: str = ""):
+        arg = extract_command_args(event, arg, "灵茶会")
+        async for r in self.tea_party_handlers.handle_tea(event, arg):
+            yield r
 
     @filter.command("灵脉战", "查看仙盟灵脉据点战况")
     @require_whitelist

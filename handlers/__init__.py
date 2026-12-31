@@ -53,6 +53,9 @@ from .roguelike_rift_handlers import RoguelikeRiftHandlers
 # v3.60.0 灵兽繁育 & 器灵
 from .pet_breed_handlers import PetBreedHandlers
 from .artifact_spirit_handlers import ArtifactSpiritHandlers
+# v3.61.0 结义副本 & 灵茶会
+from .brotherhood_raid_handlers import BrotherhoodRaidHandlers
+from .tea_party_handlers import TeaPartyHandlers
 
 __all__ = [
     "PlayerHandler", "MiscHandler", "EquipmentHandler", "BreakthroughHandler", 
@@ -65,5 +68,6 @@ __all__ = [
     "GambleHandlers", "ForgeHandlers", "DemonInvasionHandlers", "PetHandlers",
     "AuctionHandlers", "TeamRiftHandlers", "BuyOrderHandlers",
     "SectIndustryHandlers", "RoguelikeRiftHandlers",
-    "PetBreedHandlers", "ArtifactSpiritHandlers"
+    "PetBreedHandlers", "ArtifactSpiritHandlers",
+    "BrotherhoodRaidHandlers", "TeaPartyHandlers"
 ]

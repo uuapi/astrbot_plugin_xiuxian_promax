@@ -84,6 +84,9 @@ from .roguelike_rift_manager import RoguelikeRiftManager
 # v3.60.0 灵兽繁育 & 器灵
 from .pet_breed_manager import PetBreedManager
 from .artifact_spirit_manager import ArtifactSpiritManager
+# v3.61.0 结义副本 & 灵茶会
+from .brotherhood_raid_manager import BrotherhoodRaidManager
+from .tea_party_manager import TeaPartyManager
 
 __all__ = [
     "CombatManager", "CombatStats", "SectManager", "RiftManager",
@@ -98,5 +101,6 @@ __all__ = [
     "MentorManager", "PillSynthManager", "RedPacketManager", "TreasureMapManager", "TitleAuctionManager", "RootGradeManager",
     "BrotherhoodManager", "TeamRiftManager", "BuyOrderManager",
     "SectIndustryManager", "RoguelikeRiftManager",
-    "PetBreedManager", "ArtifactSpiritManager"
+    "PetBreedManager", "ArtifactSpiritManager",
+    "BrotherhoodRaidManager", "TeaPartyManager"
 ]
