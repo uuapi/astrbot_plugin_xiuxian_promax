@@ -783,7 +783,7 @@ class XiuXianPlugin(Star):
         while True:
             try:
                 await self.db.ensure_connection()
-                await asyncio.sleep(300)
+                # v3.57.2：启动后立即执行一次检查（原实现先睡 300 秒，首启赛季/灵脉结算延迟）
                 settled, msg = await self.calamity_mgr.auto_check()
                 if settled and msg:
                     logger.info(f"【修仙插件】魔潮事件：{msg.splitlines()[0]}")
@@ -896,6 +896,7 @@ class XiuXianPlugin(Star):
                             await self.db.ext.set_system_config(month_cfg_key, "1")
                 except Exception as e:
                     logger.error(f"月度称号颁发异常: {e}")
+                await asyncio.sleep(300)
             except asyncio.CancelledError:
                 break
             except Exception as e:
