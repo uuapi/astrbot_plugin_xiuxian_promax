@@ -90,26 +90,23 @@ class BankManager:
         """存入灵石"""
         if amount <= 0:
             return False, "存款金额必须大于0。"
-        
+
+        caller = player
         await self.db.begin_immediate()
         try:
-            player = await self.db.get_player_by_id(player.user_id)
-            if player.gold < amount:
+            fresh = await self.db.get_player_by_id(caller.user_id)
+            if not fresh:
                 await self.db.conn.rollback()
-                return False, f"灵石不足！你只有 {player.gold:,} 灵石。"
-            
-            bank_data = await self.db.ext.get_bank_account(player.user_id)
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            if fresh.gold < amount:
+                await self.db.conn.rollback()
+                return False, f"灵石不足！你只有 {fresh.gold:,} 灵石。"
+
+            bank_data = await self.db.ext.get_bank_account(fresh.user_id)
             current_balance = bank_data["balance"] if bank_data else 0
-            
-            if current_balance + amount > self.max_deposit:
-                await self.db.conn.rollback()
-                return False, f"存款上限为 {self.max_deposit:,} 灵石，当前余额 {current_balance:,}。"
-            
-            player.gold -= amount
-            await self.db.add_player_gold(player.user_id, -amount, commit=False)
 
             now = int(time.time())
-            # v3.57.2 修复：存款前先结转既有存款的待领利息，并把计息起点推进到已结算日，
+            # 存款前先结转既有存款的待领利息，并把计息起点推进到已结算日，
             # 避免"存款保留旧 last_interest_time"让新存入资金白嫖历史天数利息（反复存取套利）
             accrued = 0
             interest_time = now
@@ -126,26 +123,35 @@ class BankManager:
                     interest_time = old_last
 
             new_balance = current_balance + accrued + amount
-            
+            if new_balance > self.max_deposit:
+                await self.db.conn.rollback()
+                return False, (
+                    f"存款上限为 {self.max_deposit:,} 灵石，当前余额 {current_balance:,}"
+                    f"（含结转利息 {accrued:,}）。"
+                )
+
+            await self.db.add_player_gold(fresh.user_id, -amount, commit=False)
+
             # 直接底层 SQL 更新账户
             await self.db.conn.execute(
                 "INSERT INTO bank_accounts (user_id, balance, last_interest_time) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET balance = excluded.balance, last_interest_time = excluded.last_interest_time",
-                (player.user_id, new_balance, interest_time)
+                (fresh.user_id, new_balance, interest_time)
             )
-            
+
             # 直接底层 SQL 写流水
             desc = "存入灵石" if accrued <= 0 else f"存入灵石（结转利息 {accrued:,}）"
             await self.db.conn.execute(
                 "INSERT INTO bank_transactions (user_id, trans_type, amount, balance_after, description, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (player.user_id, "deposit", amount, new_balance, desc, now)
+                (fresh.user_id, "deposit", amount, new_balance, desc, now)
             )
             if accrued > 0:
                 await self.db.conn.execute(
                     "INSERT INTO bank_transactions (user_id, trans_type, amount, balance_after, description, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (player.user_id, "interest", accrued, new_balance, "存款时自动结转利息", now)
+                    (fresh.user_id, "interest", accrued, new_balance, "存款时自动结转利息", now)
                 )
-            
+
             await self.db.conn.commit()
+            caller.gold = fresh.gold - amount
             interest_note = f"\n📈 已结转原存款利息：{accrued:,} 灵石" if accrued > 0 else ""
             return True, f"成功存入 {amount:,} 灵石！\n当前余额：{new_balance:,} 灵石{interest_note}"
         except Exception:
@@ -153,37 +159,61 @@ class BankManager:
             raise
     
     async def withdraw(self, player: Player, amount: int) -> Tuple[bool, str]:
-        """取出灵石"""
+        """取出灵石（先结转待领利息，避免取款吞掉已产生的复利）"""
         if amount <= 0:
             return False, "取款金额必须大于0。"
-        
+
+        caller = player
         await self.db.begin_immediate()
         try:
-            player = await self.db.get_player_by_id(player.user_id)
-            bank_data = await self.db.ext.get_bank_account(player.user_id)
-            if not bank_data or bank_data["balance"] < amount:
+            fresh = await self.db.get_player_by_id(caller.user_id)
+            if not fresh:
                 await self.db.conn.rollback()
-                current = bank_data["balance"] if bank_data else 0
-                return False, f"余额不足！当前余额：{current:,} 灵石。"
-            
-            new_balance = bank_data["balance"] - amount
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            bank_data = await self.db.ext.get_bank_account(fresh.user_id)
+            current_balance = bank_data["balance"] if bank_data else 0
+            if not bank_data or current_balance < amount:
+                await self.db.conn.rollback()
+                return False, f"余额不足！当前余额：{current_balance:,} 灵石。"
+
             now = int(time.time())
-            
-            await self.db.conn.execute(
-                "INSERT INTO bank_accounts (user_id, balance, last_interest_time) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET balance = excluded.balance, last_interest_time = excluded.last_interest_time",
-                (player.user_id, new_balance, bank_data["last_interest_time"])
-            )
-            
-            player.gold += amount
-            await self.db.add_player_gold(player.user_id, amount, commit=False)
+            old_last = int(bank_data.get("last_interest_time", 0) or 0)
+            accrued = self._calculate_interest(current_balance, old_last)
+            interest_time = old_last
+            if accrued > 0 and old_last > 0:
+                days_passed = max(0, (now - old_last) // 86400)
+                if days_passed > 365:
+                    interest_time = now
+                else:
+                    interest_time = min(now, old_last + days_passed * 86400)
+
+            new_balance = current_balance + accrued - amount
 
             await self.db.conn.execute(
-                "INSERT INTO bank_transactions (user_id, trans_type, amount, balance_after, description, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (player.user_id, "withdraw", -amount, new_balance, "取出灵石", now)
+                "INSERT INTO bank_accounts (user_id, balance, last_interest_time) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET balance = excluded.balance, last_interest_time = excluded.last_interest_time",
+                (fresh.user_id, new_balance, interest_time)
             )
-            
+
+            await self.db.add_player_gold(fresh.user_id, amount, commit=False)
+
+            desc = "取出灵石" if accrued <= 0 else f"取出灵石（结转利息 {accrued:,}）"
+            await self.db.conn.execute(
+                "INSERT INTO bank_transactions (user_id, trans_type, amount, balance_after, description, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (fresh.user_id, "withdraw", -amount, new_balance, desc, now)
+            )
+            if accrued > 0:
+                await self.db.conn.execute(
+                    "INSERT INTO bank_transactions (user_id, trans_type, amount, balance_after, description, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (fresh.user_id, "interest", accrued, new_balance, "取款时自动结转利息", now)
+                )
+
             await self.db.conn.commit()
-            return True, f"成功取出 {amount:,} 灵石！\n当前余额：{new_balance:,} 灵石\n当前持有：{player.gold:,} 灵石"
+            caller.gold = fresh.gold + amount
+            interest_note = f"\n📈 已结转原存款利息：{accrued:,} 灵石" if accrued > 0 else ""
+            return True, (
+                f"成功取出 {amount:,} 灵石！\n当前余额：{new_balance:,} 灵石"
+                f"{interest_note}\n当前持有：{caller.gold:,} 灵石"
+            )
         except Exception:
             await self.db.conn.rollback()
             raise
@@ -243,7 +273,7 @@ class BankManager:
         
         now = int(time.time())
         days_borrowed = (now - loan["borrowed_at"]) // 86400
-        days_remaining = max(0, (loan["due_at"] - now) // 86400)
+        days_remaining = max(0, (loan["due_at"] - now + 86399) // 86400)
         
         interest = int(loan["principal"] * loan["interest_rate"] * max(1, days_borrowed))
         total_due = loan["principal"] + interest
@@ -266,15 +296,22 @@ class BankManager:
         
         if amount > self.max_loan_amount:
             return False, f"最大贷款金额为 {self.max_loan_amount:,} 灵石。"
-        
+
+        if loan_type not in ("normal", "breakthrough"):
+            return False, "❌ 无效的贷款类型，请选择普通贷款或突破贷款。"
+
+        caller = player
         await self.db.begin_immediate()
         try:
-            player = await self.db.get_player_by_id(player.user_id)
-            existing_loan = await self.db.ext.get_active_loan(player.user_id)
+            fresh = await self.db.get_player_by_id(caller.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            existing_loan = await self.db.ext.get_active_loan(fresh.user_id)
             if existing_loan:
                 await self.db.conn.rollback()
                 return False, "你已有未还清的贷款，请先还款后再申请新贷款。"
-            
+
             if loan_type == "breakthrough":
                 interest_rate = self.breakthrough_loan_rate
                 duration_days = self.breakthrough_loan_duration
@@ -283,32 +320,32 @@ class BankManager:
                 interest_rate = self.loan_interest_rate
                 duration_days = self.loan_duration_days
                 type_name = "普通贷款"
-            
+
             now = int(time.time())
             due_at = now + duration_days * 86400
-            
+
             # 直接底层 SQL 创建贷款
             await self.db.conn.execute(
                 """INSERT INTO bank_loans (user_id, principal, interest_rate, borrowed_at, due_at, status, loan_type)
                    VALUES (?, ?, ?, ?, ?, 'active', ?)""",
-                (player.user_id, amount, interest_rate, now, due_at, loan_type)
+                (fresh.user_id, amount, interest_rate, now, due_at, loan_type)
             )
-            
-            player.gold += amount
-            await self.db.add_player_gold(player.user_id, amount, commit=False)
 
-            bank_data = await self.db.ext.get_bank_account(player.user_id)
+            await self.db.add_player_gold(fresh.user_id, amount, commit=False)
+
+            bank_data = await self.db.ext.get_bank_account(fresh.user_id)
             balance = bank_data["balance"] if bank_data else 0
-            
+
             await self.db.conn.execute(
                 "INSERT INTO bank_transactions (user_id, trans_type, amount, balance_after, description, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (player.user_id, "loan", amount, balance, f"{type_name}：借入{amount:,}灵石", now)
+                (fresh.user_id, "loan", amount, balance, f"{type_name}：借入{amount:,}灵石", now)
             )
-            
+
             total_interest = int(amount * interest_rate * duration_days)
             total_due = amount + total_interest
-            
+
             await self.db.conn.commit()
+            caller.gold = fresh.gold + amount
             return True, (
                 f"💰 {type_name}成功！\n"
                 f"━━━━━━━━━━━━━━━\n"
@@ -317,7 +354,7 @@ class BankManager:
                 f"还款期限：{duration_days} 天\n"
                 f"到期应还：约 {total_due:,} 灵石\n"
                 f"━━━━━━━━━━━━━━━\n"
-                f"当前持有：{player.gold:,} 灵石\n"
+                f"当前持有：{caller.gold:,} 灵石\n"
                 f"💀 逾期将被银行追杀致死！"
             )
         except Exception:
@@ -326,49 +363,52 @@ class BankManager:
     
     async def repay(self, player: Player) -> Tuple[bool, str]:
         """还款"""
+        caller = player
         await self.db.begin_immediate()
         try:
-            player = await self.db.get_player_by_id(player.user_id)
-            loan_info = await self.get_loan_info(player)
+            fresh = await self.db.get_player_by_id(caller.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            loan_info = await self.get_loan_info(fresh)
             if not loan_info:
                 await self.db.conn.rollback()
                 return False, "你当前没有需要偿还的贷款。"
-            
+
             total_due = loan_info["total_due"]
-            
-            if player.gold < total_due:
+
+            if fresh.gold < total_due:
                 await self.db.conn.rollback()
                 return False, (
                     f"灵石不足！\n"
                     f"应还金额：{total_due:,} 灵石\n"
                     f"（本金 {loan_info['principal']:,} + 利息 {loan_info['current_interest']:,}）\n"
-                    f"当前持有：{player.gold:,} 灵石\n"
-                    f"还差：{total_due - player.gold:,} 灵石"
+                    f"当前持有：{fresh.gold:,} 灵石\n"
+                    f"还差：{total_due - fresh.gold:,} 灵石"
                 )
-            
+
             # 条件原子扣款：余额被并发变动导致不足时安全失败
-            deduct_ok = await self.db.deduct_player_gold_if(player.user_id, total_due, commit=False)
+            deduct_ok = await self.db.deduct_player_gold_if(fresh.user_id, total_due, commit=False)
             if not deduct_ok:
                 await self.db.conn.rollback()
                 return False, f"灵石不足！偿还需要 {total_due:,} 灵石。"
 
-            player.gold -= total_due
-
             # 直接底层 SQL 关闭贷款
             await self.db.conn.execute("UPDATE bank_loans SET status = 'closed' WHERE id = ?", (loan_info["id"],))
-            
-            bank_data = await self.db.ext.get_bank_account(player.user_id)
+
+            bank_data = await self.db.ext.get_bank_account(fresh.user_id)
             balance = bank_data["balance"] if bank_data else 0
             now = int(time.time())
-            
+
             await self.db.conn.execute(
                 "INSERT INTO bank_transactions (user_id, trans_type, amount, balance_after, description, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (player.user_id, "repay", -total_due, balance, f"还款：本金{loan_info['principal']:,}+利息{loan_info['current_interest']:,}", now)
+                (fresh.user_id, "repay", -total_due, balance, f"还款：本金{loan_info['principal']:,}+利息{loan_info['current_interest']:,}", now)
             )
-            
+
             loan_type_name = "突破贷款" if loan_info["loan_type"] == "breakthrough" else "普通贷款"
-            
+
             await self.db.conn.commit()
+            caller.gold = fresh.gold - total_due
             return True, (
                 f"✅ 还款成功！\n"
                 f"━━━━━━━━━━━━━━━\n"
@@ -377,7 +417,7 @@ class BankManager:
                 f"已还利息：{loan_info['current_interest']:,} 灵石\n"
                 f"合计支付：{total_due:,} 灵石\n"
                 f"━━━━━━━━━━━━━━━\n"
-                f"当前持有：{player.gold:,} 灵石"
+                f"当前持有：{caller.gold:,} 灵石"
             )
         except Exception:
             await self.db.conn.rollback()

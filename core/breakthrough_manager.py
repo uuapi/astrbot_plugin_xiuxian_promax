@@ -739,55 +739,78 @@ class BreakthroughManager:
         return False, "\n".join(lines)
 
     async def _handle_breakthrough_loan_repay(self, player: Player) -> str:
-        """处理突破贷款自动还款"""
+        """处理突破贷款自动还款（事务内重读余额/气血，防过期快照与半结算）"""
         try:
-            loan = await self.db.ext.get_active_loan(player.user_id)
-            if not loan or loan["loan_type"] != "breakthrough":
-                return ""
-            
             import time
-            now = int(time.time())
-            days_borrowed = max(1, (now - loan["borrowed_at"]) // 86400)
-            interest = int(loan["principal"] * loan["interest_rate"] * days_borrowed)
-            total_due = loan["principal"] + interest
-            
-            paid = False
-            if player.gold >= total_due:
-                # v3.57.2 修复：校验条件扣款结果，扣款失败不得关闭贷款（原实现忽略返回值直接销账）
-                paid = await self.db.deduct_player_gold_if(player.user_id, total_due)
-            if paid:
-                player.gold -= total_due
-                await self.db.ext.close_loan(loan["id"])
-                
+            await self.db.ext.ensure_system_config_table()
+            await self.db.begin_immediate()
+            try:
+                loan = await self.db.ext.get_active_loan(player.user_id)
+                if not loan or loan["loan_type"] != "breakthrough":
+                    await self.db.conn.rollback()
+                    return ""
+                fresh = await self.db.get_player_by_id(player.user_id)
+                if not fresh:
+                    await self.db.conn.rollback()
+                    return ""
+
+                now = int(time.time())
+                days_borrowed = max(1, (now - loan["borrowed_at"]) // 86400)
+                interest = int(loan["principal"] * loan["interest_rate"] * days_borrowed)
+                total_due = loan["principal"] + interest
+                fresh_gold = max(0, int(fresh.gold or 0))
+
+                if fresh_gold >= total_due:
+                    paid = await self.db.deduct_player_gold_if(
+                        player.user_id, total_due, commit=False
+                    )
+                    if not paid:
+                        await self.db.conn.rollback()
+                        return ""
+                    await self.db.conn.execute(
+                        "UPDATE bank_loans SET status = 'closed' WHERE id = ? AND status IN ('active', 'overdue')",
+                        (loan["id"],),
+                    )
+                    bank_data = await self.db.ext.get_bank_account(player.user_id)
+                    balance = bank_data["balance"] if bank_data else 0
+                    await self.db.ext.add_bank_transaction(
+                        player.user_id, "auto_repay", -total_due, balance,
+                        f"突破成功自动还款：本金{loan['principal']:,}+利息{interest:,}", now,
+                        commit=False,
+                    )
+                    await self.db.conn.commit()
+                    player.gold = fresh_gold - total_due
+                    return (
+                        f"💰 突破贷款自动还款成功！\n"
+                        f"━━━━━━━━━━━━━━━\n"
+                        f"已还本金：{loan['principal']:,} 灵石\n"
+                        f"已还利息：{interest:,} 灵石\n"
+                        f"当前持有：{player.gold:,} 灵石"
+                    )
+
+                # 余额不足：按事务内最新余额清空灵石并减半气血，贷款标记逾期
+                penalty_gold = fresh_gold
+                fresh_hp = max(1, int(fresh.hp or 1))
+                new_hp = max(1, fresh_hp // 2)
+                cur = await self.db.conn.execute(
+                    "UPDATE players SET gold = MAX(0, gold - ?), hp = ? WHERE user_id = ? AND gold >= ?",
+                    (penalty_gold, new_hp, player.user_id, penalty_gold),
+                )
+                if cur.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return ""
+                await self.db.ext.mark_loan_overdue(loan["id"], commit=False)
                 bank_data = await self.db.ext.get_bank_account(player.user_id)
                 balance = bank_data["balance"] if bank_data else 0
-                await self.db.ext.add_bank_transaction(
-                    player.user_id, "auto_repay", -total_due, balance,
-                    f"突破成功自动还款：本金{loan['principal']:,}+利息{interest:,}", now
-                )
-                
-                return (
-                    f"💰 突破贷款自动还款成功！\n"
-                    f"━━━━━━━━━━━━━━━\n"
-                    f"已还本金：{loan['principal']:,} 灵石\n"
-                    f"已还利息：{interest:,} 灵石\n"
-                    f"当前持有：{player.gold:,} 灵石"
-                )
-            else:
-                # ===== 修复点：如果钱不够，强制抽血抵扣或直接逾期 =====
-                # 设定惩罚：如果钱不够，直接扣除所有灵石，并且血量减半（走火入魔）
-                penalty_gold = player.gold
-                player.gold = 0
-                player.hp = max(1, player.hp // 2)
-                await self.db.update_player_fields(
-                    player.user_id,
-                    gold=0,
-                    hp=player.hp,
-                )
-                
-                # 将贷款标记为逾期
-                await self.db.ext.mark_loan_overdue(loan["id"])
-                
+                if penalty_gold > 0:
+                    await self.db.ext.add_bank_transaction(
+                        player.user_id, "overdue_penalty", -penalty_gold, balance,
+                        f"突破贷款自动还款失败，清空灵石 {penalty_gold:,}", now,
+                        commit=False,
+                    )
+                await self.db.conn.commit()
+                player.gold = max(0, fresh_gold - penalty_gold)
+                player.hp = new_hp
                 return (
                     f"⚠️ 危险！突破贷款自动还款失败！\n"
                     f"━━━━━━━━━━━━━━━\n"
@@ -796,6 +819,9 @@ class BreakthroughManager:
                     f"【天道降罚】你的灵石被全部清空，气血减半！\n"
                     f"贷款已被标记为逾期，请立刻前往银行还款，否则将被追杀致死！"
                 )
+            except Exception:
+                await self.db.conn.rollback()
+                raise
         except Exception as e:
             logger.warning(f"处理突破贷款自动还款异常: {e}")
             return ""

@@ -16,34 +16,63 @@ class RobberyManager:
         self.storage_ring_mgr = storage_ring_mgr
 
     async def use_shield(self, player: Player) -> Tuple[bool, str]:
-        """使用护府令"""
+        """使用护府令（单事务校验/扣令/写护盾，防过期快照与扣令失败）"""
         now = int(time.time())
-        if player.shield_expire_time > now:
-            remain_h = (player.shield_expire_time - now) // 3600
-            return False, f"❌ 你的护府大阵已经开启，剩余 {remain_h} 小时。"
+        caller = player
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(caller.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            if fresh.shield_expire_time > now:
+                remain_h = (fresh.shield_expire_time - now) // 3600
+                await self.db.conn.rollback()
+                return False, f"❌ 你的护府大阵已经开启，剩余 {remain_h} 小时。"
 
-        if not self.storage_ring_mgr.has_item(player, "护府令", 1):
-            return False, "❌ 你的储物戒里没有【护府令】，请前往百宝阁购买。"
+            if not self.storage_ring_mgr.has_item(fresh, "护府令", 1):
+                await self.db.conn.rollback()
+                return False, "❌ 你的储物戒里没有【护府令】，请前往百宝阁购买。"
 
-        success, _ = await self.storage_ring_mgr.retrieve_item(player, "护府令", 1)
-        if not success:
-            return False, "❌ 消耗护府令失败。"
+            try:
+                success, _ = await self.storage_ring_mgr.retrieve_item(
+                    fresh, "护府令", 1, external_transaction=True
+                )
+            except TypeError:
+                success, _ = await self.storage_ring_mgr.retrieve_item(fresh, "护府令", 1)
+            if not success:
+                await self.db.conn.rollback()
+                return False, "❌ 消耗护府令失败。"
 
-        # 阵法师专精：护府大阵持续时间延长至36小时
-        duration = 86400
-        duration_note = ""
-        if getattr(player, "life_skill", "") == "阵法师":
-            duration = 86400 + 43200
-            duration_note = "\n⚒️ 阵法师专精生效：大阵持续36小时"
+            # 阵法师专精：护府大阵持续时间延长至36小时
+            duration = 86400
+            duration_note = ""
+            if getattr(fresh, "life_skill", "") == "阵法师":
+                duration = 86400 + 43200
+                duration_note = "\n⚒️ 阵法师专精生效：大阵持续36小时"
 
-        player.shield_expire_time = now + duration
-        # v3.25.5：定向落库，不再整行覆写
-        await self.db.update_player_fields(player.user_id, shield_expire_time=player.shield_expire_time)
+            new_expire = now + duration
+            await self.db.update_player_fields(
+                fresh.user_id,
+                shield_expire_time=new_expire,
+                storage_ring_items=fresh.storage_ring_items,
+                commit=False,
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        caller.shield_expire_time = new_expire
+        try:
+            caller.set_storage_ring_items(fresh.get_storage_ring_items())
+        except Exception:
+            pass
 
         title_msg = ""
         try:
             from .title_hooks import TitleHooks
-            title_msg = await TitleHooks(self.db).bump(player, "shield_count")
+            title_msg = await TitleHooks(self.db).bump(caller, "shield_count")
         except Exception:
             pass
         return True, (
@@ -154,8 +183,10 @@ class RobberyManager:
                     (rob_amount, attacker.user_id),
                 )
                 await self.db.conn.commit()
-                attacker.gold = getattr(attacker, "gold", 0) + rob_amount
-                attacker.karma = getattr(attacker, "karma", 0) - 1
+                fresh_attacker = await self.db.get_player_by_id(attacker.user_id)
+                if fresh_attacker:
+                    attacker.gold = fresh_attacker.gold
+                    attacker.karma = fresh_attacker.karma
                 try:
                     from .weekly_report_manager import WeeklyReportManager
                     await WeeklyReportManager(self.db).record_rob(attacker.user_id)
