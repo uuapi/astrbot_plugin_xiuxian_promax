@@ -78,6 +78,9 @@ from .brotherhood_manager import BrotherhoodManager
 # v3.58.0 组队秘境 & 玩家求购订单簿
 from .team_rift_manager import TeamRiftManager
 from .buy_order_manager import BuyOrderManager
+# v3.59.0 宗门产业 & 肉鸽秘境
+from .sect_industry_manager import SectIndustryManager
+from .roguelike_rift_manager import RoguelikeRiftManager
 
 __all__ = [
     "CombatManager", "CombatStats", "SectManager", "RiftManager",
@@ -90,5 +93,6 @@ __all__ = [
     "TowerManager", "MeritManager", "HuntManager", "WanderMerchantManager", "LadderManager",
     "SpiritTideManager", "SectRaidManager", "MemoirManager", "NestDefenseManager", "DaoBetManager",
     "MentorManager", "PillSynthManager", "RedPacketManager", "TreasureMapManager", "TitleAuctionManager", "RootGradeManager",
-    "BrotherhoodManager", "TeamRiftManager", "BuyOrderManager"
+    "BrotherhoodManager", "TeamRiftManager", "BuyOrderManager",
+    "SectIndustryManager", "RoguelikeRiftManager"
 ]

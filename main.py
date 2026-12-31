@@ -20,7 +20,8 @@ from .handlers import (
     BlessedLandHandlers, SpiritFarmHandlers, DualCultivationHandlers, SpiritEyeHandlers,
     DailyTaskHandlers, WorldBossHandlers, RobberyHandlers, ReincarnationHandlers,
     GambleHandlers, ForgeHandlers, DemonInvasionHandlers, PetHandlers,
-    AuctionHandlers, TeamRiftHandlers, BuyOrderHandlers
+    AuctionHandlers, TeamRiftHandlers, BuyOrderHandlers,
+    SectIndustryHandlers, RoguelikeRiftHandlers
 )
 from .managers import (
     CombatManager, SectManager, RiftManager,
@@ -30,7 +31,7 @@ from .managers import (
     DailyTaskManager, WorldBossManager, RobberyManager, ReincarnationManager,
     TutorialManager, GambleManager, ForgeManager, DemonInvasionManager, PetManager,
     AuctionManager, EscortManager, EncounterManager, LifeSkillManager, CalamityManager,
-    TeamRiftManager, BuyOrderManager
+    TeamRiftManager, BuyOrderManager, SectIndustryManager, RoguelikeRiftManager
 )
 from .models_extended import UserStatus
 from .handlers.utils import extract_command_args
@@ -234,6 +235,9 @@ class XiuXianPlugin(Star):
         # v3.58.0 组队秘境（2~3 人组队挑战，每日 1 次）
         self.team_rift_mgr = TeamRiftManager(self.db, self.config_manager, self.storage_ring_mgr)
         self.team_rift_handlers = TeamRiftHandlers(self.db, self.team_rift_mgr)
+        # v3.59.0 肉鸽秘境（5 层随机抉择，每日 1 次）
+        self.roguelike_mgr = RoguelikeRiftManager(self.db)
+        self.roguelike_handlers = RoguelikeRiftHandlers(self.db, self.roguelike_mgr)
         self.adventure_handlers = AdventureHandlers(self.db, self.adventure_mgr)
         self.alchemy_handlers = AlchemyHandlers(self.db, self.alchemy_mgr)
         self.impart_handlers = ImpartHandlers(self.db, self.impart_mgr)
@@ -464,6 +468,9 @@ class XiuXianPlugin(Star):
         from .managers.tournament_manager import TournamentManager
         from .managers.loot_auction_manager import LootAuctionManager
         self.sect_tech_mgr = SectTechManager(self.db)
+        # v3.59.0 宗门产业（成员投资、每日分红）
+        self.sect_industry_mgr = SectIndustryManager(self.db)
+        self.sect_industry_handlers = SectIndustryHandlers(self.db, self.sect_industry_mgr)
         self.tournament_mgr = TournamentManager(self.db)
         self.loot_auction_mgr = LootAuctionManager(self.db)
         # v3.22.0 第四批新玩法
@@ -1332,6 +1339,13 @@ class XiuXianPlugin(Star):
         _ok, msg = await self.sect_shop_mgr.redeem(player, sect, idx_int)
         yield event.plain_result(msg)
 
+    @filter.command("宗门产业", "宗门产业：/宗门产业 查看 / 投资 <产业名> <灵石> / 领取")
+    @require_whitelist
+    async def handle_sect_industry(self, event: AstrMessageEvent, arg: str = ""):
+        arg = extract_command_args(event, arg, "宗门产业")
+        async for r in self.sect_industry_handlers.handle_industry(event, arg):
+            yield r
+
     @filter.command(CMD_SECT_KICK, "踢出宗门成员")
     @require_whitelist
     async def handle_sect_kick(self, event: AstrMessageEvent, target: str = ""):
@@ -1514,6 +1528,13 @@ class XiuXianPlugin(Star):
     async def handle_team_rift(self, event: AstrMessageEvent, arg: str = ""):
         arg = extract_command_args(event, arg, "组队秘境")
         async for r in self.team_rift_handlers.handle_team_rift(event, arg):
+            yield r
+
+    @filter.command("肉鸽秘境", "肉鸽秘境：/肉鸽秘境 开始 / 选择 <1-3> / 放弃（5层随机抉择，每日1次）")
+    @require_whitelist
+    async def handle_roguelike_rift(self, event: AstrMessageEvent, arg: str = ""):
+        arg = extract_command_args(event, arg, "肉鸽秘境")
+        async for r in self.roguelike_handlers.handle_roguelike(event, arg):
             yield r
 
     # ===== 历练 =====

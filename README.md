@@ -8,16 +8,16 @@
 
 <br>
 
-<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/releases"><img src="https://img.shields.io/badge/Version-v3.58.0-D4AF37?style=flat-square&labelColor=1a1a2e" alt="Version"/></a>
+<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/releases"><img src="https://img.shields.io/badge/Version-v3.59.0-D4AF37?style=flat-square&labelColor=1a1a2e" alt="Version"/></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python"/></a>
 <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-3.4+-FF6B35?style=flat-square" alt="AstrBot"/></a>
-<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/actions"><img src="https://img.shields.io/badge/Tests-292%20Passing-2EA043?style=flat-square&logo=githubactions&logoColor=white" alt="Tests"/></a>
+<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/actions"><img src="https://img.shields.io/badge/Tests-303%20Passing-2EA043?style=flat-square&logo=githubactions&logoColor=white" alt="Tests"/></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-1F6FEB?style=flat-square" alt="License"/></a>
 <a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/stargazers"><img src="https://img.shields.io/github/stars/uuapi/astrbot_plugin_xiuxian_promax?style=flat-square&color=gold" alt="Stars"/></a>
 
 <br>
 
-**285 指令** · **45 管理器** · **28+ 玩法系统** · **292 项自动化测试** · **并发加固**
+**287 指令** · **47 管理器** · **30+ 玩法系统** · **303 项自动化测试** · **并发加固**
 
 [功能特色](#-功能特色) · [快速上手](#-快速上手) · [指令大全](#-指令大全) · [架构设计](#-架构设计) · [测试](#-测试) · [版本历程](#-版本历程) · [配置](#%EF%B8%8F-配置) · [贡献](#-贡献)
 
@@ -77,6 +77,7 @@
 | **NPC 道侣** | 仙灵结缘/共修/代收 |
 | **功德善堂** | 功德兑换 · 善行终有回响 |
 | **师门传功** | 老带新双向增益 |
+| **宗门产业** | 成员投资 · 每日分红 · 灵矿/灵药/百宝坊 |
 
 </td><td width="50%" valign="top">
 
@@ -91,6 +92,7 @@
 | **藏宝图** | 碎片合成 · 5 万灵石秘藏 |
 | **天材地宝** | 全服限时抢夺 |
 | **悬赏系统** | 系统 + 玩家双轨 |
+| **肉鸽秘境** | 5 层随机抉择 · 气血/灵蕴 · 真实掉落 |
 
 </td></tr>
 </table>
@@ -249,6 +251,7 @@ git clone https://github.com/uuapi/astrbot_plugin_xiuxian_promax.git
 | `/宗门秘境` / `/召唤宗门Boss` / `/讨伐宗门Boss` | 协力 Boss |
 | `/灵脉战` / `/进攻灵脉 <号> <灵石>` | 据点争夺 |
 | `/宗门建筑` / `/升级建筑 <名>` | 宗门建筑 |
+| `/宗门产业 [投资 <产业> <灵石>/领取]` | 宗门产业（灵矿场/灵药园/百宝坊，成员投资每日分红） |
 | `/宗门协作榜` / `/悬赏助力 @人` | 宗门社交 |
 
 </details>
@@ -308,6 +311,7 @@ git clone https://github.com/uuapi/astrbot_plugin_xiuxian_promax.git
 | `/悬赏令` / `/接取悬赏 <ID>` / `/悬赏状态` / `/完成悬赏` / `/放弃悬赏` | 系统悬赏 |
 | `/历练信息` / `/历练状态` | 历练 |
 | `/秘境列表` / `/秘境词缀` | 秘境 |
+| `/肉鸽秘境 [开始/选择 <1-3>/放弃]` | 5 层随机事件 · 气血/灵蕴 · 每日 1 次 |
 | `/组队秘境 [创建/加入/开始/查看/离开/解散]` | 2~3 人组队秘境 · 每日 1 次 · 真实材料掉落 |
 | `/灵兽觉醒 [突破]` | 灵兽血脉觉醒 0~5 阶 · 全属性 +10%/阶 |
 | `/提前退出` | 中途退出挂机 |
@@ -337,7 +341,7 @@ git clone https://github.com/uuapi/astrbot_plugin_xiuxian_promax.git
 ```
 astrbot_plugin_xiuxian_promax/
 │
-├── main.py                        # 指令注册入口（285 条指令）
+├── main.py                        # 指令注册入口（287 条指令）
 ├── config_manager.py              # 配置管理器
 ├── models.py / models_extended.py # 数据模型
 │
@@ -360,18 +364,18 @@ astrbot_plugin_xiuxian_promax/
 │   ├── sect_handlers.py           #   宗门/大比/建筑
 │   └── …                          #   共 34 个
 │
-├── managers/                      # 玩法管理器（45+ 模块）
+├── managers/                      # 玩法管理器（47+ 模块）
 │   ├── tower_manager.py           #   镇妖塔
 │   ├── merit_manager.py           #   功德善堂
 │   ├── hunt_manager.py            #   除妖
 │   ├── redpacket_manager.py       #   灵石红包
 │   ├── title_auction_manager.py   #   封号台
 │   ├── root_grade_manager.py      #   灵根品阶
-│   └── …                          #   共 45 个
+│   └── …                          #   共 47 个
 │
 ├── config/                        # 游戏数值配置（17 个 JSON）
 ├── resources/                     # 图片资源（字体+背景）
-├── tests/                         # 测试套件（292 项，含指令 E2E）
+├── tests/                         # 测试套件（303 项，含指令 E2E）
 └── scripts/                       # 开发脚本
 ```
 
@@ -409,11 +413,11 @@ astrbot_plugin_xiuxian_promax/
 
 | 指标 | 状态 |
 |:---|:---|
-| 编译（150 个 .py） | ✅ 0 错误 |
+| 编译（154 个 .py） | ✅ 0 错误 |
 | AST 语法检查 | ✅ ALL SYNTAX OK |
 | 静态 12 类规则 | ✅ 0 残留 |
-| 单元 + 集成 + 并发回归 + 指令 E2E | ✅ **292/292 OK** |
-| 指令覆盖 | ✅ 285 条 · 缺失 0 |
+| 单元 + 集成 + 并发回归 + 指令 E2E | ✅ **303/303 OK** |
+| 指令覆盖 | ✅ 287 条 · 缺失 0 |
 | 导入烟测（30 模块） | ✅ 30/30 |
 
 </div>
@@ -444,6 +448,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 | `test_core_logic.py` | 16 | 战斗公式 · 五行克制 · 银行利息 · 配置推断 · 称号池 |
 | `test_gameplay_managers.py` | 81 | 25 个玩法管理器的单元/集成/边界/并发测试 |
 | `test_new_gameplay_v3_58_0.py` | 16 | 组队秘境 · 求购订单簿 · 灵兽血脉觉醒（迁移/事务/并发/边界） |
+| `test_new_gameplay_v3_59_0.py` | 11 | 宗门产业 · 肉鸽秘境（投资/分红/事件/结算/清理） |
 
 测试环境：**真实临时 SQLite 数据库**（migration v30 全量建表），
 验证完整业务闭环而非 mock。覆盖单元/集成/边界/并发四种测试类型。
@@ -505,7 +510,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 ## 📋 版本历程
 
 <details open>
-<summary><b>📖 29 个版本迭代 · 29+ 玩法系统</b></summary>
+<summary><b>📖 30 个版本迭代 · 31+ 玩法系统</b></summary>
 
 | 版本 | 主题 | 新增系统 |
 |:---|:---|:---|
@@ -552,6 +557,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 | **v3.56.0** | 🛡️ 全面缺陷修复：事务原子性与并发安全 | **基础设施**：`syscfg_cas` 语义收紧（expect_old 非空时键缺失不再误判抢占成功、新旧值相同不算抢占）；赠予/红包/贷款逾期等过期清理改单事务；贷款逾期删号与赠予退回在事务内 `commit=False`；新增 `claim_user_busy_if_idle` 原子占位。**高危/资产**：宗门、灵脉据点战、宗门秘境防守、突破、奇遇、天灾、飞升工程、天道盘、藏宝图、天机阁拍卖、炼丹、押镖、出师、灵宠、秘境、灵田、飞升转生、道侣任务、答题、生活技能、洞天福地、灵根品阶、称号熔炼、图鉴收集、红包、天劫竞猜、战利品拍卖、黑市/切石、天魔入侵、世界Boss/常规Boss 等资金、物品与状态变更改为「事务内重读 + 条件扣款/条件写入/单事务发奖」，消除先扣款后写回失败、CAS 失败事后退款、半数结算与重复领取窗口。**中危整值写回**：称号授予/自动补齐/熔炼、称号图鉴加成、仙缘商店/突破卷/轮回天赋、传家宝解封等 `permanent_bonus` 读改写改为事务内重读最新值；锦标赛报名与结算、每日求签、签到里程碑、首周任务、灵眼、群灵田、成就领取、师门威望、信箱投递/标已读改事务或 CAS 重试；历练/秘境开始改原子占位；补录「宗门栋梁」「一代名师」两个称号并接入称号系统；修复回忆录境界名恒为「境界N」；修复 PVP 平局被记为败场、天道压制反伤未中断。无新增指令、无表结构变更（无需数据库迁移） |
 | **v3.57.2** | 🔧 第二轮缺陷修复：并发/迁移/指令参数/称号闭环 | 修复审查报告第二轮问题：**数据与清理**：修复 v1→v2 老玩家拷贝（按实际列交集+旧属性映射）与 v10 重建丢失 user_name/hp，全新安装预置 3 个初始灵眼；`purge_dated_config_keys` 改前缀白名单并清理 `sweep_*`/`brotherhood_tx_*` 中间日期键与云游旧限购键，杜绝误删封禁/冷却/七日/赛季状态键；`ensure_bounty_tables` 不再提前提交外层事务。**并发与事务**：劫镖/押镖冷却原子占位、洞天修为公式修正、灵脉周结保留当周并回查上届、登仙台首次进阶 CAS、宗门秘境过期清理与 0 伤害不记榜、押镖接入宗门生财阵与灵兽加成、结缘事务化+仙灵共修计入道侣任务、行善/宗门丹会/封号台/生活职业/丹炉升级/储物戒附魔/宗门贡献商店单事务或条件扣款、罗盘付费改条件原子扣款并释放次数、赌石过滤丹药与储物戒并校验入库。**指令与解析**：统一从原始消息提取多 token 参数（进攻灵脉/发布悬赏/答题/称号熔炼/宗门研科技/罗盘/观礼下注/轮回兑换/坊市上架/取出丢弃赠予/职位变更/灵植园种下），@ 解析跳过机器人与发送者，仙界管理补偿/发称号/设境界/清冷却修正目标与参数。**玩法与称号**：补全称号计数接线（决斗/购买/赌石/黑市/坊市/护府/强化洗练/Boss/重修）与值型称号自愈，新增【当代天骄】称号，封号台封号可佩戴展示，装备套装攻防/会心/吸血纳入属性与战斗，a10 成就同时计切磋与决斗，节日幽灵物品改为真实配置（空间石/护体符），丹药信息补齐突破/修为/legacy 效果说明，商店 `#` 前缀兼容；玩家悬赏 72h/24h 过期校验与退款、系统悬赏读取配置 min_level、天道盘提示文案修正；新增 19 项回归测试（累计 276 项） |
 | **v3.57.1** | 🔧 缺陷修复：天劫/贡献商店/任务上限/配置接线 | 修复 18 项缺陷：**天劫**改在境界/属性落库前判定（失败不再保留新境界与属性增益、观礼池按真实结果封存、接入 TRIBULATION_CONFIG 全部参数、道韵必成不再白扣护体符、取符失败防死循环、破境丹分支保留功德/业力修正、境界节点默认改为 12/18/24/30）；**宗门贡献商店**注册 `/贡献商店` `/贡献兑换` 指令、丹药改为事务内写入丹药背包、商品「破境丹」换成真实「筑基丹」、接入 SECT_SHOP_CONFIG.ENABLED；**每日任务**按玩家+品阶+日期原子限次（堵住领奖后无限重接）、任务榜显示已完成待领取、天阶奖励改为空间石；**结义**升级称号同步全体成员、称号图鉴补齐 brotherhood_level 自愈、异常退出分支提交解绑、创建 ID 冲突重试、同心限次改玩家维度日键；**灵田**接入天象/黄历 farm 倍率与护府大阵 -20% 产出（洞天同步生效）；**WebUI 配置接线**：TOWER_CONFIG / HUNT_CONFIG（含碎片掉落率）/ BESTIARY_CONFIG / RED_PACKET_CONFIG / ROOT_GRADE_CONFIG / SECT_SHOP_CONFIG / TRIBULATION_CONFIG；新增「护体符」物品（百宝阁可得）；main.py 三处整行回写改字段级/事务（一键日常签到条件原子占位并补齐称号/里程碑/图鉴/道侣任务钩子、激活化身事务化、佩戴称号字段更新）；天道盘 CAS 重试复核反向押注并退款；节日幽灵物品（极品洗练石/天外陨铁）换为洗练石/强化石；魔潮成功/失败结算单事务；天气首掷 CAS；镇妖塔组件失败退还次数、扫荡次数键按日重置；除妖战败也收录图鉴；新增 15 项回归测试（累计 257 项） |
+| **v3.59.0** | 🎴 新玩法：宗门产业 / 肉鸽秘境 | **宗门产业**（`/宗门产业`）：灵矿场（每日灵石）、灵药园（每日修为）、百宝坊（每日强化石/洗练石/空间石），任一宗门成员可捐灵石升级（0~5 级，费用递增），每日每成员可领 1 次分红并获宗门贡献；投资与领取均在 BEGIN IMMEDIATE 事务内重读状态/条件扣款/日键占位；**肉鸽秘境**（`/肉鸽秘境`）：每日 1 次 5 层随机抉择（灵泉/古碑/秘匣/妖兽/杀阵/赌坊），初始 100 气血、随机 3 选 1，气血归零提前结算，通关第 5 层额外 +2000 修为 +1000 灵石 +空间石 x1，放弃可带走已积攒奖励；奖励全部真实物品，状态存 system_config（无表结构变更）；新增 11 项回归测试（累计 303 项） |
 | **v3.58.0** | 🎴 新玩法：组队秘境 / 求购订单簿 / 灵兽觉醒 | **组队秘境**（`/组队秘境` 创建/加入/开始/查看/离开/解散）：2~3 人组队、队长开启、全队空闲且每日 1 次，BEGIN IMMEDIATE 事务内发奖/扣次数/解散，掉落全部使用真实配置物品与丹药（洗练石/强化石/空间石/引雷符/护府令/迷神香/护体符 + 真实丹药），队长离开自动传位；**玩家求购订单簿**（`/求购`）：新增 `market_buy_orders` 表（迁移 v30），发布预扣灵石托管、接单可部分成交并扣 5% 税、取消退还剩余托管，全程事务 + 条件更新防并发双花；**灵兽血脉觉醒**（`/灵兽觉醒`）：0~5 阶，消耗真实材料（洗练石/强化石/空间石/护府令/护体符）与灵石，全属性 +10%/阶，作用于战斗特效/协战伤害与触发率/噬金鼠灵石加成，放生/吞噬/重契约自动清零；新增 16 项回归测试（累计 292 项） |
 | **v3.57.0** | 🤝 新玩法：结义系统 | 2~5 人义结金兰（`/结义创建` 耗 2000 灵石、`/结义加入`、`/结义信息`、`/结义列表`、`/结义榜`、`/结义退出`、`/结义解散 确认`）：每人每日 `/结义同心`（每日 1 次）为结义累积 20 点义气值并领取按结义等级结算的灵石+修为；每 100 义气升 1 级（上限 10 级），升级瞬间全体成员同得 2000 灵石+5000 修为升级礼；大哥退出自动传位给最早加入者、最后一人退出自动解散；新增称号【义结金兰】（Lv.3）与【生死之交】（Lv.8）接入 `title_hooks`（brotherhood_level 路径）；全部多键操作走 BEGIN IMMEDIATE 事务，状态仅存 system_config（数据键/玩家索引/名称唯一索引/日键），无表结构变更（无需数据库迁移） |
 
@@ -570,7 +576,7 @@ cd astrbot_plugin_xiuxian_promax
 pip install ruff pyflakes
 
 # 提交前必须通过
-python -m unittest discover -s tests         # 292 项测试
+python -m unittest discover -s tests         # 303 项测试
 python scripts/check_syntax.py               # 语法检查
 ruff check . --select F821,F823,F401,F841,B007,E722  # Lint
 python scripts/_final_check.py               # 指令覆盖审计
