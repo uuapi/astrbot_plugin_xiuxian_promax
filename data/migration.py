@@ -12,7 +12,7 @@ try:
 except ImportError:  # pragma: no cover - 仅循环导入顺序下触发
     ConfigManager = None  # type: ignore[assignment,misc]
 
-LATEST_DB_VERSION = 29  # v29: NPC道侣（仙灵结缘）
+LATEST_DB_VERSION = 30  # v30: 玩家求购订单簿
 
 MIGRATION_TASKS: Dict[int, Callable[[aiosqlite.Connection, ConfigManager], Awaitable[None]]] = {}
 
@@ -32,8 +32,28 @@ async def _add_column_if_missing(conn: aiosqlite.Connection, table: str, column:
     await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
 
 
+async def _create_market_buy_orders_table(conn: aiosqlite.Connection):
+    """创建玩家求购订单表（幂等；v30 迁移与全新安装兜底共用）"""
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS market_buy_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            buyer_id TEXT NOT NULL,
+            item_name TEXT NOT NULL,
+            unit_price INTEGER NOT NULL,
+            quantity INTEGER NOT NULL,
+            filled INTEGER NOT NULL DEFAULT 0,
+            escrow INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open',
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_buy_orders_status ON market_buy_orders(status, item_name)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_buy_orders_buyer ON market_buy_orders(buyer_id)")
+
+
 async def _ensure_latest_columns(conn: aiosqlite.Connection):
-    """终极兜底：无论哪条建库路径（全新建表/旧库升级/已是最新），确保 v27-v29 新增列/表全部存在。"""
+    """终极兜底：无论哪条建库路径（全新建表/旧库升级/已是最新），确保 v27-v30 新增列/表全部存在。"""
     await _add_column_if_missing(conn, "players", "karma", "INTEGER NOT NULL DEFAULT 0")
     await _add_column_if_missing(conn, "players", "life_skill", "TEXT NOT NULL DEFAULT ''")
     await _add_column_if_missing(conn, "spirit_farms", "fertility", "INTEGER NOT NULL DEFAULT 100")
@@ -60,6 +80,8 @@ async def _ensure_latest_columns(conn: aiosqlite.Connection):
         )
     """)
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_master_relations_master ON master_relations(master_id)")
+    # v30 表
+    await _create_market_buy_orders_table(conn)
     await conn.commit()
 
 
@@ -1040,3 +1062,11 @@ async def _migrate_to_v29(conn: aiosqlite.Connection, config_manager: ConfigMana
     await _add_column_if_missing(conn, "players", "virtue_points", "INTEGER NOT NULL DEFAULT 0")
     await conn.commit()
     logger.info("v29迁移完成")
+
+@migration(30)
+async def _migrate_to_v30(conn: aiosqlite.Connection, config_manager: ConfigManager):
+    """迁移到v30 - 玩家求购订单簿"""
+    logger.info("开始迁移到v30：玩家求购订单簿")
+    await _create_market_buy_orders_table(conn)
+    await conn.commit()
+    logger.info("v30迁移完成：求购订单表已建立")

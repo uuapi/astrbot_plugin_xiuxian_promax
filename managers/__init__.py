@@ -75,6 +75,9 @@ from .root_grade_manager import RootGradeManager
 from .treasure_map_manager import TreasureMapManager
 # v3.57.0 结义系统
 from .brotherhood_manager import BrotherhoodManager
+# v3.58.0 组队秘境 & 玩家求购订单簿
+from .team_rift_manager import TeamRiftManager
+from .buy_order_manager import BuyOrderManager
 
 __all__ = [
     "CombatManager", "CombatStats", "SectManager", "RiftManager",
@@ -87,5 +90,5 @@ __all__ = [
     "TowerManager", "MeritManager", "HuntManager", "WanderMerchantManager", "LadderManager",
     "SpiritTideManager", "SectRaidManager", "MemoirManager", "NestDefenseManager", "DaoBetManager",
     "MentorManager", "PillSynthManager", "RedPacketManager", "TreasureMapManager", "TitleAuctionManager", "RootGradeManager",
-    "BrotherhoodManager"
+    "BrotherhoodManager", "TeamRiftManager", "BuyOrderManager"
 ]

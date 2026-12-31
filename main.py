@@ -20,7 +20,7 @@ from .handlers import (
     BlessedLandHandlers, SpiritFarmHandlers, DualCultivationHandlers, SpiritEyeHandlers,
     DailyTaskHandlers, WorldBossHandlers, RobberyHandlers, ReincarnationHandlers,
     GambleHandlers, ForgeHandlers, DemonInvasionHandlers, PetHandlers,
-    AuctionHandlers
+    AuctionHandlers, TeamRiftHandlers, BuyOrderHandlers
 )
 from .managers import (
     CombatManager, SectManager, RiftManager,
@@ -29,7 +29,8 @@ from .managers import (
     BlessedLandManager, SpiritFarmManager, DualCultivationManager, SpiritEyeManager,
     DailyTaskManager, WorldBossManager, RobberyManager, ReincarnationManager,
     TutorialManager, GambleManager, ForgeManager, DemonInvasionManager, PetManager,
-    AuctionManager, EscortManager, EncounterManager, LifeSkillManager, CalamityManager
+    AuctionManager, EscortManager, EncounterManager, LifeSkillManager, CalamityManager,
+    TeamRiftManager, BuyOrderManager
 )
 from .models_extended import UserStatus
 from .handlers.utils import extract_command_args
@@ -230,6 +231,9 @@ class XiuXianPlugin(Star):
         self.combat_handlers.xinmo_mgr = self.xinmo_mgr
         self.ranking_handlers = RankingHandlers(self.db, self.rank_mgr)
         self.rift_handlers = RiftHandlers(self.db, self.rift_mgr)
+        # v3.58.0 组队秘境（2~3 人组队挑战，每日 1 次）
+        self.team_rift_mgr = TeamRiftManager(self.db, self.config_manager, self.storage_ring_mgr)
+        self.team_rift_handlers = TeamRiftHandlers(self.db, self.team_rift_mgr)
         self.adventure_handlers = AdventureHandlers(self.db, self.adventure_mgr)
         self.alchemy_handlers = AlchemyHandlers(self.db, self.alchemy_mgr)
         self.impart_handlers = ImpartHandlers(self.db, self.impart_mgr)
@@ -358,6 +362,9 @@ class XiuXianPlugin(Star):
         # v6.6 交易坊市
         self.auction_mgr = AuctionManager(self.db, self.storage_ring_mgr, self.config_manager)
         self.auction_handlers = AuctionHandlers(self.db, self.auction_mgr)
+        # v3.58.0 玩家求购订单簿（预扣灵石托管 + 接单结算）
+        self.buy_order_mgr = BuyOrderManager(self.db, self.storage_ring_mgr, self.config_manager)
+        self.buy_order_handlers = BuyOrderHandlers(self.db, self.buy_order_mgr)
 
         # v6.8 押镖劫道 & 奇遇
         self.escort_mgr = EscortManager(self.db, self.combat_mgr, self.storage_ring_mgr)
@@ -1502,6 +1509,13 @@ class XiuXianPlugin(Star):
     async def handle_rift_exit(self, event: AstrMessageEvent):
         async for r in self.rift_handlers.handle_rift_exit(event): yield r
 
+    @filter.command("组队秘境", "组队秘境：/组队秘境 创建/加入/开始/查看/离开（2~3人，每日1次）")
+    @require_whitelist
+    async def handle_team_rift(self, event: AstrMessageEvent, arg: str = ""):
+        arg = extract_command_args(event, arg, "组队秘境")
+        async for r in self.team_rift_handlers.handle_team_rift(event, arg):
+            yield r
+
     # ===== 历练 =====
     @filter.command(CMD_ADVENTURE_START, "开始历练")
     @require_whitelist
@@ -2163,6 +2177,12 @@ class XiuXianPlugin(Star):
     async def handle_devour_pet(self, event: AstrMessageEvent):
         async for r in self.pet_handlers.handle_devour(event): yield r
 
+    @filter.command("灵兽觉醒", "灵兽血脉觉醒：/灵兽觉醒 查看 /灵兽觉醒 突破（消耗材料，0~5阶，全属性+10%/阶）")
+    @require_whitelist
+    async def handle_pet_awaken(self, event: AstrMessageEvent, arg: str = ""):
+        arg = extract_command_args(event, arg, "灵兽觉醒")
+        async for r in self.pet_handlers.handle_awaken(event, arg): yield r
+
     # ===== v6.6 宗门大比 =====
     @filter.command("开启宗门大比", "管理员开启活动")
     @require_whitelist
@@ -2208,6 +2228,13 @@ class XiuXianPlugin(Star):
     @require_whitelist
     async def handle_market_cancel(self, event: AstrMessageEvent, auction_id: str = "0"):
         async for r in self.auction_handlers.handle_cancel(event, auction_id): yield r
+
+    @filter.command("求购", "玩家求购订单簿：/求购 [物] /求购 发布 <物> <数> <价> /求购 接单 <编号> [数] /求购 取消 <编号>")
+    @require_whitelist
+    async def handle_buy_order(self, event: AstrMessageEvent, arg: str = ""):
+        arg = extract_command_args(event, arg, "求购")
+        async for r in self.buy_order_handlers.handle_order(event, arg):
+            yield r
 
     # ===== v6.8 灵田扩展：施肥与杂交 =====
     @filter.command("施肥", "消耗灵石恢复灵田肥力")

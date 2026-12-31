@@ -768,7 +768,7 @@ class DatabaseExtended:
                 "tower_sweep_", "tower_cnt_", "xinmo_cnt_", "chukao_cnt_", "sectboss_cnt_",
                 "quiz_cnt_", "mentor_cnt_", "mentored_", "marrigift_", "wheel_free_",
                 "wheel_paid_", "hunt_cnt_", "wudao_", "brotherhood_daily_", "garden_tend_",
-                "loan_grace_mail_", "fortune_",
+                "loan_grace_mail_", "fortune_", "team_rift_daily_",
             )
             glob_clause = " OR ".join(
                 "key GLOB ?" for _ in suffix_prefixes

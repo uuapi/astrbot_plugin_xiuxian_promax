@@ -2,6 +2,7 @@
 import random
 import time
 from typing import Tuple, Dict, Optional
+from astrbot.api import logger
 from ..data import DataBase
 from ..models import Player
 
@@ -18,6 +19,18 @@ class PetManager:
         "青龙幼崽": {"desc": "神兽血脉，全面增加主人属性", "attr": "all", "val": 20}
     }
 
+    # ===== v3.58.0 灵兽血脉觉醒 =====
+    AWAKEN_KEY = "pet_awaken_{uid}"
+    MAX_AWAKEN = 5
+    AWAKEN_BONUS_PER_LEVEL = 0.1
+    AWAKEN_COSTS = [
+        {"gold": 20000, "items": {"洗练石": 2}},
+        {"gold": 40000, "items": {"洗练石": 4, "强化石": 3}},
+        {"gold": 80000, "items": {"洗练石": 6, "空间石": 1}},
+        {"gold": 150000, "items": {"空间石": 2, "护府令": 1}},
+        {"gold": 300000, "items": {"空间石": 3, "护体符": 1}},
+    ]
+
     def __init__(self, db: DataBase, storage_ring_mgr=None):
         self.db = db
         # v3.40.2 修复：探险收取的掉落发放需要储物戒（此前未注入，命中掉落概率即 AttributeError，
@@ -25,11 +38,13 @@ class PetManager:
         self.storage_ring_mgr = storage_ring_mgr
 
     async def get_pet(self, user_id: str) -> Optional[Dict]:
-        """获取玩家灵兽信息"""
+        """获取玩家灵兽信息（附带血脉觉醒阶数 awaken）"""
         async with self.db.conn.execute("SELECT * FROM player_pets WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
             if row:
-                return dict(row)
+                pet = dict(row)
+                pet["awaken"] = await self.get_awaken_level(user_id)
+                return pet
             return None
 
     async def adopt_pet(self, player: Player, pet_name: str) -> Tuple[bool, str]:
@@ -66,6 +81,7 @@ class PetManager:
             await self.db.conn.commit()
             return False, f"❌ 灵石不足！捕捉【{pet_name}】需要 {cost:,} 灵石。"
 
+        await self._clear_awaken(player.user_id)
         pet_info = self.PET_TYPES[pet_name]
         return True, f"🎉 恭喜！你成功契约了【{pet_name}】！\n特性：{pet_info['desc']}"
 
@@ -84,6 +100,7 @@ class PetManager:
                 await self.db.ext.delete_system_config(f"battle_pet_{player.user_id}")
         except Exception:
             pass
+        await self._clear_awaken(player.user_id)
         
         return True, f"🕊️ 你已解开契约，将【{pet_name}】放归山林。\n当前灵兽栏已空，可以契约新灵兽了。"
 
@@ -114,6 +131,7 @@ class PetManager:
                 await self.db.ext.delete_system_config(f"battle_pet_{player.user_id}")
         except Exception:
             pass
+        await self._clear_awaken(player.user_id)
         await self.db.add_player_gold(player.user_id, refund_gold)
         await self.db.add_player_exp(player.user_id, refund_exp)
 
@@ -322,8 +340,170 @@ class PetManager:
         lines.append("💡 /灵兽派遣 可再次出发")
         return True, "\n".join(lines)
 
+    # ===== v3.58.0 灵兽血脉觉醒 =====
+
+    async def get_awaken_level(self, user_id: str) -> int:
+        """读取灵兽血脉觉醒阶数（0~5；异常/无记录返回 0，不触发隐式提交）"""
+        try:
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?",
+                (self.AWAKEN_KEY.format(uid=user_id),),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if not row or row[0] is None:
+                return 0
+            raw = str(row[0]).strip()
+            if not raw.isdigit():
+                return 0
+            return max(0, min(self.MAX_AWAKEN, int(raw)))
+        except Exception:
+            return 0
+
+    def get_awaken_cost(self, level: int) -> Optional[Dict]:
+        """获取当前觉醒阶数突破到下一阶的消耗"""
+        try:
+            lv = int(level)
+        except (TypeError, ValueError):
+            return None
+        if lv < 0 or lv >= self.MAX_AWAKEN:
+            return None
+        return self.AWAKEN_COSTS[lv]
+
+    async def _clear_awaken(self, user_id: str):
+        try:
+            await self.db.ext.delete_system_config(self.AWAKEN_KEY.format(uid=user_id))
+        except Exception:
+            pass
+
+    async def get_awaken_text(self, player: Player) -> str:
+        pet = await self.get_pet(player.user_id)
+        if not pet:
+            return "❌ 你还没有契约灵兽，无法觉醒血脉。\n💡 先 /孵化灵兽 <名> 契约一只。"
+        level = int(pet.get("awaken", 0) or 0)
+        bonus_pct = int(level * self.AWAKEN_BONUS_PER_LEVEL * 100)
+        lines = [
+            f"🐾【灵兽血脉觉醒】{pet['pet_name']}",
+            "━━━━━━━━━━━━━━━",
+            f"当前觉醒：{level}/{self.MAX_AWAKEN} 阶（全属性 +{bonus_pct}%）",
+        ]
+        if level >= self.MAX_AWAKEN:
+            lines.append("✨ 已觉醒至最高阶，血脉之力圆满！")
+        else:
+            cost = self.get_awaken_cost(level) or {"gold": 0, "items": {}}
+            item_text = "、".join(f"{k}x{v}" for k, v in cost["items"].items())
+            lines.append(f"下一阶消耗：{cost['gold']:,} 灵石 + {item_text}")
+            lines.append(f"下一阶加成：全属性 +{int((level + 1) * self.AWAKEN_BONUS_PER_LEVEL * 100)}%")
+            lines.append("💡 /灵兽觉醒 突破 消耗材料觉醒（材料存于储物戒）")
+        return "\n".join(lines)
+
+    async def awaken_pet(self, player: Player) -> Tuple[bool, str]:
+        """灵兽血脉觉醒：事务内校验灵兽/材料/灵石，扣除材料与灵石并提升 1 阶"""
+        uid = player.user_id
+        if not await self.get_pet(uid):
+            return False, "❌ 你还没有灵兽，请先 /孵化灵兽 <名> 契约一只。"
+        fresh = None
+        pet = None
+        cost = None
+        new_level = 0
+        try:
+            await self.db.ext.ensure_system_config_table()
+            await self.db.begin_immediate()
+            try:
+                async with self.db.conn.execute(
+                    "SELECT * FROM player_pets WHERE user_id = ?", (uid,)
+                ) as cur:
+                    pet_row = await cur.fetchone()
+                if not pet_row:
+                    await self.db.conn.rollback()
+                    return False, "❌ 你还没有灵兽，请先 /孵化灵兽 <名> 契约一只。"
+                pet = dict(pet_row)
+                async with self.db.conn.execute(
+                    "SELECT value FROM system_config WHERE key = ?",
+                    (self.AWAKEN_KEY.format(uid=uid),),
+                ) as cur:
+                    aw_row = await cur.fetchone()
+                level = 0
+                if aw_row and aw_row[0] is not None:
+                    raw_aw = str(aw_row[0]).strip()
+                    level = int(raw_aw) if raw_aw.isdigit() else 0
+                level = max(0, min(self.MAX_AWAKEN, level))
+                if level >= self.MAX_AWAKEN:
+                    await self.db.conn.rollback()
+                    return False, f"✨ 【{pet['pet_name']}】血脉已觉醒至最高 {self.MAX_AWAKEN} 阶，无需继续突破。"
+                cost = self.AWAKEN_COSTS[level]
+
+                fresh = await self.db.get_player_by_id(uid)
+                if not fresh:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+                if int(fresh.gold or 0) < int(cost["gold"]):
+                    await self.db.conn.rollback()
+                    return False, (
+                        f"❌ 灵石不足！觉醒至 {level + 1} 阶需要 {cost['gold']:,} 灵石，"
+                        f"你当前有 {int(fresh.gold or 0):,} 灵石。"
+                    )
+                items = fresh.get_storage_ring_items()
+                if not isinstance(items, dict):
+                    items = {}
+                missing = []
+                for item_name, need in cost["items"].items():
+                    have = int(items.get(item_name, 0) or 0)
+                    if have < need:
+                        missing.append(f"{item_name} 需{need}/有{have}")
+                if missing:
+                    await self.db.conn.rollback()
+                    return False, f"❌ 觉醒材料不足：{'、'.join(missing)}。"
+                if not self.storage_ring_mgr:
+                    await self.db.conn.rollback()
+                    return False, "❌ 储物戒系统不可用，无法扣除觉醒材料。"
+                for item_name, need in cost["items"].items():
+                    ok, msg = await self.storage_ring_mgr.retrieve_item(
+                        fresh, item_name, need, external_transaction=True
+                    )
+                    if not ok:
+                        await self.db.conn.rollback()
+                        return False, f"❌ 扣除【{item_name}】失败：{msg}"
+                cursor = await self.db.conn.execute(
+                    "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                    (int(cost["gold"]), uid, int(cost["gold"])),
+                )
+                if cursor.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, "❌ 灵石不足，觉醒失败。"
+                new_level = level + 1
+                now = int(time.time())
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (self.AWAKEN_KEY.format(uid=uid), str(new_level), now),
+                )
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
+        except Exception as e:
+            logger.error(f"[灵兽觉醒] 失败: {e}")
+            return False, "❌ 灵兽觉醒失败，已取消（材料与灵石未扣除），请稍后再试。"
+
+        if fresh is not None:
+            try:
+                player.set_storage_ring_items(fresh.get_storage_ring_items())
+            except Exception:
+                pass
+        if cost is not None:
+            player.gold = max(0, int(player.gold or 0) - int(cost["gold"]))
+        item_text = "、".join(f"{k}x{v}" for k, v in (cost or {}).get("items", {}).items())
+        return True, (
+            f"✨【灵兽血脉觉醒】成功！\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"灵兽：【{(pet or {}).get('pet_name', '灵兽')}】觉醒至 {new_level}/{self.MAX_AWAKEN} 阶\n"
+            f"全属性加成：+{int(new_level * self.AWAKEN_BONUS_PER_LEVEL * 100)}%\n"
+            f"消耗：{int((cost or {}).get('gold', 0)):,} 灵石 + {item_text}\n"
+            f"💡 觉醒提升灵兽特性、协战伤害与灵石加成；/灵兽觉醒 查看下一阶。"
+        )
+
     def get_pet_combat_effects(self, pet: Optional[Dict]) -> dict:
-        """获取灵兽提供的战斗特效"""
+        """获取灵兽提供的战斗特效（含血脉觉醒全属性加成）"""
         if not pet:
             return {}
             
@@ -331,8 +511,13 @@ class PetManager:
         if not pet_info:
             return {}
             
+        try:
+            awaken = max(0, min(self.MAX_AWAKEN, int(pet.get("awaken", 0) or 0)))
+        except (TypeError, ValueError):
+            awaken = 0
+        awaken_mult = 1.0 + self.AWAKEN_BONUS_PER_LEVEL * awaken
         level_mult = pet["level"] * 0.1
-        base_val = pet_info["val"] * level_mult
+        base_val = pet_info["val"] * level_mult * awaken_mult
         
         effects = {}
         if pet_info["attr"] == "crit_rate":
@@ -359,10 +544,20 @@ class PetManager:
             return 0.0
 
     async def get_coop_profile(self, pet: Optional[Dict], user_id: str = None) -> Tuple[float, float]:
-        """返回 (每回合协战触发概率, 伤害倍率)；灵汐仙灵直接加算触发概率"""
+        """返回 (每回合协战触发概率, 伤害倍率)；灵汐仙灵直接加算触发概率；血脉觉醒全属性加成"""
         if not pet:
             return 0.0, 0.0
-        trigger_rate = 0.2 + (int(pet.get("level", 1) or 1) * 0.01)
+        awaken = pet.get("awaken")
+        if awaken is None:
+            awaken_uid = user_id or pet.get("user_id")
+            awaken = await self.get_awaken_level(awaken_uid) if awaken_uid else 0
+        try:
+            awaken = max(0, min(self.MAX_AWAKEN, int(awaken or 0)))
+        except (TypeError, ValueError):
+            awaken = 0
+        awaken_mult = 1.0 + self.AWAKEN_BONUS_PER_LEVEL * awaken
+        level = int(pet.get("level", 1) or 1)
+        trigger_rate = (0.2 + level * 0.01) * awaken_mult
         if user_id:
             try:
                 from .social_manager import SocialManager
@@ -373,7 +568,7 @@ class PetManager:
                 pass
         trigger_rate = max(0.0, min(1.0, trigger_rate))
         # v3.57.2：原 level*0.5（Lv50 每次追加 25 倍攻击）严重失衡，改为每级 +2% 攻击、上限 1.5 倍
-        damage_mult = min(1.5, 0.02 * int(pet.get("level", 1) or 1))
+        damage_mult = min(1.5, 0.02 * level) * awaken_mult
         return trigger_rate, damage_mult
 
     async def pet_coop_attack(self, pet: Optional[Dict], user_id: str = None) -> Tuple[bool, str, int]:

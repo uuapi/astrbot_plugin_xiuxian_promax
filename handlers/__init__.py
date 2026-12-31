@@ -44,6 +44,9 @@ from .pet_handlers import PetHandlers
 
 # v6.6 交易坊市
 from .auction_handlers import AuctionHandlers
+# v3.58.0 组队秘境 & 玩家求购订单簿
+from .team_rift_handlers import TeamRiftHandlers
+from .buy_order_handlers import BuyOrderHandlers
 
 __all__ = [
     "PlayerHandler", "MiscHandler", "EquipmentHandler", "BreakthroughHandler", 
@@ -54,5 +57,5 @@ __all__ = [
     "SpiritFarmHandlers", "DualCultivationHandlers", "SpiritEyeHandlers", 
     "DailyTaskHandlers", "WorldBossHandlers", "RobberyHandlers", "ReincarnationHandlers", 
     "GambleHandlers", "ForgeHandlers", "DemonInvasionHandlers", "PetHandlers",
-    "AuctionHandlers"
+    "AuctionHandlers", "TeamRiftHandlers", "BuyOrderHandlers"
 ]

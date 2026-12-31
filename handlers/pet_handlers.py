@@ -18,14 +18,16 @@ class PetHandlers:
             return
             
         pet_info = self.pet_mgr.PET_TYPES.get(pet["pet_type"], {"desc": "未知"})
+        awaken = int(pet.get("awaken", 0) or 0)
         msg = (
             f"🐾 你的灵兽：{pet['pet_name']}\n"
             f"━━━━━━━━━━━━━━━\n"
             f"等级：Lv.{pet['level']} ({pet['exp']}/{pet['level']*500})\n"
             f"特性：{pet_info['desc']}\n"
             f"协战概率：{int((0.2 + pet['level'] * 0.01) * 100)}%\n"
+            f"血脉觉醒：{awaken}/{self.pet_mgr.MAX_AWAKEN} 阶（全属性 +{int(awaken * self.pet_mgr.AWAKEN_BONUS_PER_LEVEL * 100)}%）\n"
             f"━━━━━━━━━━━━━━━\n"
-            f"💡 发送 `/喂养灵兽` 提升等级"
+            f"💡 发送 `/喂养灵兽` 提升等级 · `/灵兽觉醒` 觉醒血脉"
         )
 
         # ===== 图片卡片：成功只发图，失败/关闭降级为纯文本 =====
@@ -42,10 +44,11 @@ class PetHandlers:
                             ("等级", f"Lv.{pet['level']}"),
                             ("经验", f"{pet['exp']}/{pet['level'] * 500}"),
                             ("协战概率", f"{int((0.2 + pet['level'] * 0.01) * 100)}%"),
+                            ("血脉觉醒", f"{awaken}/{self.pet_mgr.MAX_AWAKEN} 阶"),
                             ("类型", pet.get("pet_type", "未知")),
                         ]},
                     ],
-                    footer="/喂养灵兽 提升等级 · 协战等级越高触发越频繁",
+                    footer="/喂养灵兽 提升等级 · /灵兽觉醒 觉醒血脉",
                 )
             if card_path:
                 yield event.image_result(card_path)
@@ -91,3 +94,13 @@ class PetHandlers:
     async def handle_devour(self, player: Player, event: AstrMessageEvent):
         success, msg = await self.pet_mgr.devour_pet(player)
         yield event.plain_result(msg)
+
+    @player_required
+    async def handle_awaken(self, player: Player, event: AstrMessageEvent, arg: str = ""):
+        """灵兽血脉觉醒：无参数查看，带「突破/觉醒/升级」消耗材料觉醒"""
+        action = (arg or "").strip()
+        if action in ("突破", "觉醒", "升级", "觉醒血脉"):
+            _ok, msg = await self.pet_mgr.awaken_pet(player)
+            yield event.plain_result(msg)
+            return
+        yield event.plain_result(await self.pet_mgr.get_awaken_text(player))
