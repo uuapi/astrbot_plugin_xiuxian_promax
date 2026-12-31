@@ -282,6 +282,7 @@ class MarriageManager:
             #  且对方若已另结新缘会被误清；中途失败导致扣了钱婚契还在）
             await self.db.ext.ensure_system_config_table()
             now = int(time.time())
+            fresh_player = None
             await self.db.begin_immediate()
             try:
                 raw_me = await self.db.ext.get_system_config(self._marriage_key(me))
@@ -293,6 +294,10 @@ class MarriageManager:
                     await self.db.conn.rollback()
                     return False, "❌ 你尚未与任何道侣结契。"
                 partner_id = m.get("partner_id", "")
+                fresh_player = await self.db.get_player_by_id(me)
+                if not fresh_player:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据异常，无法解除结契。"
                 cursor = await self.db.conn.execute(
                     "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                     (DIVORCE_COST, me, DIVORCE_COST)
@@ -301,7 +306,7 @@ class MarriageManager:
                     await self.db.conn.rollback()
                     return False, (
                         f"❌ 解除结契需 {DIVORCE_COST:,} 灵石分手费，"
-                        f"你当前持有 {player.gold:,}，灵石不足。"
+                        f"你当前持有 {int(fresh_player.gold or 0):,}，灵石不足。"
                     )
                 await self.db.conn.execute(
                     "DELETE FROM system_config WHERE key = ?", (self._marriage_key(me),)
@@ -325,7 +330,7 @@ class MarriageManager:
             except Exception:
                 await self.db.conn.rollback()
                 raise
-            player.gold = max(0, player.gold - DIVORCE_COST)
+            player.gold = max(0, int(fresh_player.gold or 0) - DIVORCE_COST) if fresh_player else max(0, int(player.gold or 0) - DIVORCE_COST)
 
             return True, (
                 f"💔 缘尽情断，结契已解除。\n"

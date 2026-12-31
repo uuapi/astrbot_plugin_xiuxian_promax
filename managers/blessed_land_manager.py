@@ -77,6 +77,7 @@ class BlessedLandManager:
 
         # v3.56.0 修复：扣款与写家具放进同一事务并在事务内重读最新家具列表
         # （原实现先扣款、后整段覆写家具列表，并发可重复购买同一家具或丢失对方的购买）
+        fresh = None
         await self.db.begin_immediate()
         try:
             land = await self.get_user_blessed_land(player.user_id)
@@ -86,6 +87,10 @@ class BlessedLandManager:
             if self.has_furniture(land, name):
                 await self.db.conn.rollback()
                 return False, f"❌ 你的洞天已经放置了【{name}】。"
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             cursor = await self.db.conn.execute(
                 "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                 (price, player.user_id, price)
@@ -100,7 +105,7 @@ class BlessedLandManager:
                 (json.dumps(furniture, ensure_ascii=False), player.user_id)
             )
             await self.db.conn.commit()
-            player.gold = max(0, player.gold - price)
+            player.gold = max(0, int(fresh.gold or 0) - price)
         except Exception:
             await self.db.conn.rollback()
             raise
@@ -135,11 +140,16 @@ class BlessedLandManager:
 
         # v3.56.0 修复：扣款与 INSERT 放进同一事务（原实现先占坑提交再扣款，且失败回滚依赖
         # 后续 DELETE；并发购买/中途异常都可能留下无主洞天或白扣灵石）
+        fresh = None
         await self.db.begin_immediate()
         try:
             if await self.get_user_blessed_land(player.user_id):
                 await self.db.conn.rollback()
                 return False, "❌ 你已拥有洞天，请先升级而非重新购买。"
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             cursor = await self.db.conn.execute(
                 "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                 (price, player.user_id, price)
@@ -163,7 +173,7 @@ class BlessedLandManager:
                     return False, "❌ 你已拥有洞天，请先升级而非重新购买。"
                 raise
             await self.db.conn.commit()
-            player.gold = max(0, player.gold - price)
+            player.gold = max(0, int(fresh.gold or 0) - price)
         except Exception:
             await self.db.conn.rollback()
             raise
@@ -357,6 +367,7 @@ class BlessedLandManager:
 
         # v3.56.0 修复：扣款 + 删除旧洞天 + 插入新洞天放进同一事务并复核旧类型/等级
         # （原实现扣款先提交，后续写库失败则灵石白扣；并发进阶还可能重复扣款）
+        fresh = None
         await self.db.begin_immediate()
         try:
             existing = await self.get_user_blessed_land(player.user_id)
@@ -366,6 +377,10 @@ class BlessedLandManager:
             if existing["land_type"] != current_type or existing["level"] < current_config["max_level"]:
                 await self.db.conn.rollback()
                 return False, "❌ 洞天状态已变化，请重试。"
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             cursor = await self.db.conn.execute(
                 "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                 (advance_cost, player.user_id, advance_cost)
@@ -389,7 +404,7 @@ class BlessedLandManager:
                 await self.db.conn.rollback()
                 return False, "❌ 洞天状态已变化，请重试。"
             await self.db.conn.commit()
-            player.gold = max(0, player.gold - advance_cost)
+            player.gold = max(0, int(fresh.gold or 0) - advance_cost)
         except Exception:
             await self.db.conn.rollback()
             raise

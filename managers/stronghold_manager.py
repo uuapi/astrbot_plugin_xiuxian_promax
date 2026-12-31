@@ -141,6 +141,7 @@ class StrongholdManager:
             #  已扣积分未加；且扣款与写回之间并发进攻会互相覆盖）
             await self.db.ext.ensure_system_config_table()
             data_key = self._data_key(current_week())
+            fresh_player = None
             await self.db.begin_immediate()
             try:
                 raw = await self.db.ext.get_system_config(data_key)
@@ -183,6 +184,10 @@ class StrongholdManager:
                     changed = True
 
                 # 条件原子扣款（防透支）
+                fresh_player = await self.db.get_player_by_id(player.user_id)
+                if not fresh_player:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 cursor = await self.db.conn.execute(
                     "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                     (amount, player.user_id, amount)
@@ -197,7 +202,7 @@ class StrongholdManager:
             except Exception:
                 await self.db.conn.rollback()
                 raise
-            player.gold = max(0, getattr(player, "gold", 0) - amount)
+            player.gold = max(0, int(fresh_player.gold or 0) - amount) if fresh_player else max(0, int(getattr(player, "gold", 0) or 0) - amount)
 
             old_name = await self._sect_name(old_occupant)
             my_name = await self._sect_name(sect_id)

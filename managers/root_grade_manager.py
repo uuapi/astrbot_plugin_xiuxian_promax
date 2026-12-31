@@ -139,7 +139,7 @@ class RootGradeManager:
             await self.db.conn.rollback()
             raise
 
-        player.gold = max(0, player.gold - cost)
+        player.gold = max(0, int(fresh.gold or 0) - cost)
         if success:
             player.permanent_bonus = new_bonus
             return True, (

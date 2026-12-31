@@ -139,6 +139,7 @@ class SpiritEyeManager:
         # v3.56.0 修复：占用收取权与发放修为放进同一事务
         # （原实现先提交收取权再发修为，发奖失败则灵眼收益永久丢失）
         now = int(time.time())
+        fresh = None
         await self.db.begin_immediate()
         try:
             cursor = await self.db.conn.execute(
@@ -148,12 +149,16 @@ class SpiritEyeManager:
             if cursor.rowcount == 0:
                 await self.db.conn.rollback()
                 return False, "❌ 收取失败：收益可能刚被领取过，请稍后再试。"
+            fresh = await self.db.get_player_by_id(player.user_id)
             await self.db.add_player_exp(player.user_id, exp_income, commit=False)
             await self.db.conn.commit()
         except Exception:
             await self.db.conn.rollback()
             raise
-        player.experience += exp_income
+        if fresh is not None:
+            player.experience = int(fresh.experience or 0) + exp_income
+        else:
+            player.experience = int(player.experience or 0) + exp_income
 
         return True, (
             f"✅ 灵眼收取成功！\n"

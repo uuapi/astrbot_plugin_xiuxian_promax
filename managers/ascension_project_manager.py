@@ -81,8 +81,11 @@ class AscensionProjectManager:
 
         # v3.56.0 修复：条件原子扣款，扣款失败（余额被并发消费）则不入账
         if not await self.db.deduct_player_gold_if(player.user_id, amount):
-            return False, f"❌ 灵石不足（当前持有 {player.gold:,}）。"
-        player.gold = max(0, player.gold - amount)
+            fresh = await self.db.get_player_by_id(player.user_id)
+            cur_gold = int(fresh.gold or 0) if fresh else int(player.gold or 0)
+            return False, f"❌ 灵石不足（当前持有 {cur_gold:,}）。"
+        fresh = await self.db.get_player_by_id(player.user_id)
+        player.gold = max(0, int(fresh.gold or 0)) if fresh else max(0, int(player.gold or 0) - amount)
         funds = await self.db.ext.syscfg_adjust_number("ascension_funds", amount)
         lines = [f"⛩️ 你为登仙台捐献了 {amount:,} 灵石！（累计 {funds:,}）"]
 

@@ -355,9 +355,9 @@ class SectManager:
         except Exception:
             pass
 
-        # 同步内存对象，供后续消息展示
-        player.gold = max(0, player.gold - stone_amount)
-        player.sect_contribution += stone_amount
+        # 同步内存对象，供后续消息展示（使用事务内最新快照，避免过期余额）
+        player.gold = max(0, int(fresh.gold or 0) - stone_amount)
+        player.sect_contribution = int(fresh.sect_contribution or 0) + stone_amount
         
         return True, f"✨ 捐献成功！消耗 {stone_amount} 灵石，宗门获得 {stone_amount * 10} 建设度！\n你的宗门贡献度：{player.sect_contribution}"
 

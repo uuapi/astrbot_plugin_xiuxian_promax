@@ -33,8 +33,8 @@ class WanderMerchantManager:
         ("聚灵丹", 8000, "pill"),
         ("凝神丹", 12000, "pill"),
         ("回气散", 2000, "pill"),
-        ("灵草", 1500, "item"),
-        ("血灵草", 4000, "item"),
+        ("护体符", 8000, "item"),
+        ("迷神香", 6000, "item"),
     ]
     GREETINGS = [
         "一位斗笠行者踏风而来，褡裢里透出灵光……",
@@ -137,6 +137,9 @@ class WanderMerchantManager:
             await self.db.ext.syscfg_adjust_number(self._limit_key(player.user_id, idx), -1)
             return False, "❌ 交付异常，灵石已退还。"
 
+        fresh = await self.db.get_player_by_id(player.user_id)
+        if fresh:
+            player.gold = max(0, int(fresh.gold or 0))
         return True, (
             f"🧳 成交！【{target['name']}】x1 {where}\n"
             f"💰 支付 {target['price']:,} 灵石（原价 {target['base']:,}，省下 {target['base'] - target['price']:,}）"

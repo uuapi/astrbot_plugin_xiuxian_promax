@@ -164,6 +164,7 @@ class PetManager:
         if player.experience < pre_exp:
             return False, f"❌ 修为不足，喂养需要 {pre_exp:,} 修为（灵兽会吞噬你的修为）。"
 
+        fresh_player = None
         await self.db.begin_immediate()
         try:
             cur_pet = await self.get_pet(player.user_id)
@@ -173,6 +174,10 @@ class PetManager:
             if cur_pet["level"] >= 50:
                 await self.db.conn.rollback()
                 return False, "❌ 你的灵兽已经满级（Lv.50）。"
+            fresh_player = await self.db.get_player_by_id(player.user_id)
+            if not fresh_player:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             cost_gold = int(cur_pet["level"] * 1000 * cost_mult)
             cost_exp = int(cur_pet["level"] * 500 * cost_mult)
             # 条件原子扣款：灵石与修为同时足额才扣
@@ -201,8 +206,12 @@ class PetManager:
             await self.db.conn.rollback()
             raise
 
-        player.gold = max(0, player.gold - cost_gold)
-        player.experience = max(0, player.experience - cost_exp)
+        if fresh_player is not None:
+            player.gold = max(0, int(fresh_player.gold or 0) - cost_gold)
+            player.experience = max(0, int(fresh_player.experience or 0) - cost_exp)
+        else:
+            player.gold = max(0, int(player.gold or 0) - cost_gold)
+            player.experience = max(0, int(player.experience or 0) - cost_exp)
         return True, f"✨ 喂养成功！灵兽当前等级：Lv.{new_level} (经验：{new_exp}/{new_level*500})"
 
     # ===== v3.26.0 灵兽探险 =====

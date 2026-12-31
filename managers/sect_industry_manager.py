@@ -234,7 +234,7 @@ class SectIndustryManager:
             logger.error(f"[宗门产业] 投资异常: {e}")
             return False, "❌ 投资失败，已取消（灵石未扣除），请稍后再试。"
 
-        player.gold = max(0, int(player.gold or 0) - cost)
+        player.gold = max(0, int(fresh.gold or 0) - cost)
         per_text = ""
         if industry == "灵矿场":
             per_text = f"\n每日灵石：{self._mine_gold(cur_lv + 1):,}"
