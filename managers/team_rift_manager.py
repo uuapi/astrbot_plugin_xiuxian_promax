@@ -306,8 +306,11 @@ class TeamRiftManager:
         try:
             existing_id = await self._get_raw(self._of_key(uid))
             if existing_id:
-                await self.db.conn.rollback()
-                return False, f"❌ 你已在队伍 #{existing_id} 中，不可重复加入。"
+                existing_team = self._parse_team(await self._get_raw(self._team_key(existing_id)))
+                if existing_team and uid in (existing_team.get("members") or {}):
+                    await self.db.conn.rollback()
+                    return False, f"❌ 你已在队伍 #{existing_id} 中，不可重复加入。"
+                await self._del_raw(self._of_key(uid))
 
             team = self._parse_team(await self._get_raw(self._team_key(tid)))
             if not team:

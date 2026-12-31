@@ -111,6 +111,24 @@ class SectIndustryManager:
         raw = await self.db.ext.get_system_config(self._data_key(sect_id))
         return self._parse_levels(raw)
 
+    async def _alliance_building_in_tx(self, sect_id: int) -> int:
+        """读取所属联盟的聚灵阵等级（无联盟返回 0）；事务内裸读不提交"""
+        try:
+            aid = await self._get_raw(f"sect_alliance_of_{int(sect_id)}")
+            if not aid:
+                return 0
+            raw = await self._get_raw(f"sect_alliance_{aid}")
+            if not raw:
+                return 0
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return 0
+            if str(sect_id) not in (data.get("sects") or {}):
+                return 0
+            return max(0, min(5, int(data.get("building", 0) or 0)))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return 0
+
     # ===== 面板 =====
 
     async def get_panel(self, player: Player) -> str:
@@ -269,6 +287,11 @@ class SectIndustryManager:
             exp_gain = self._herb_exp(int(levels.get("灵药园", 0)))
             item_gains = self._shop_items(int(levels.get("百宝坊", 0)))
             contrib_gain = 5 + sum(levels.values())
+            alliance_building = await self._alliance_building_in_tx(sect_id)
+            if alliance_building > 0:
+                bonus = 1 + 0.05 * alliance_building
+                gold_gain = int(gold_gain * bonus)
+                exp_gain = int(exp_gain * bonus)
 
             await self._put_raw(daily_key, "1", now)
             if gold_gain or exp_gain or contrib_gain:
@@ -294,9 +317,9 @@ class SectIndustryManager:
             logger.error(f"[宗门产业] 领取分红异常: {e}")
             return False, "❌ 领取产业分红失败，请稍后再试。"
 
-        player.gold = max(0, int(player.gold or 0) + gold_gain)
-        player.experience = max(0, int(player.experience or 0) + exp_gain)
-        player.sect_contribution = int(player.sect_contribution or 0) + contrib_gain
+        player.gold = int(fresh.gold or 0) + gold_gain
+        player.experience = int(fresh.experience or 0) + exp_gain
+        player.sect_contribution = int(fresh.sect_contribution or 0) + contrib_gain
         if item_gains:
             try:
                 player.set_storage_ring_items(fresh.get_storage_ring_items())
@@ -311,6 +334,10 @@ class SectIndustryManager:
         if item_gains:
             lines.append("📦 材料：" + "、".join(f"{k}x{v}" for k, v in item_gains.items()) + "（已存入储物戒）")
         lines.append(f"🏛️ 宗门贡献：+{contrib_gain}")
+        if alliance_building > 0:
+            lines.append(
+                f"🏯 联盟聚灵阵 Lv.{alliance_building} 加持：产业灵石/修为 +{alliance_building * 5}%"
+            )
         lines.append("━━━━━━━━━━━━━━━")
         lines.append("💡 每日可领取 1 次，投资产业可提升明日分红")
         return True, "\n".join(lines)

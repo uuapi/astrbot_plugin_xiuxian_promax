@@ -78,6 +78,18 @@ class RoguelikeRiftManager:
             "desc": "50% 得 35 灵蕴；50% -20 气血",
             "risk": "高",
         },
+        {
+            "key": "relic",
+            "name": "古修洞府",
+            "desc": "60% 得 25 灵蕴 + 空间石；40% -15 气血",
+            "risk": "中",
+        },
+        {
+            "key": "pills",
+            "name": "药圃遗珍",
+            "desc": "70% 得 15 灵蕴 + 500 灵石 + 强化石；30% -10 气血",
+            "risk": "中",
+        },
     ]
 
     def __init__(self, db: DataBase):
@@ -183,7 +195,7 @@ class RoguelikeRiftManager:
             raw_run = await self._get_raw(self._run_key(uid))
             if raw_run:
                 existing = self._parse_run(raw_run)
-                if existing:
+                if existing and str(existing.get("day", "")) == day:
                     await self.db.conn.rollback()
                     return False, "❌ 你已有进行中的肉鸽秘境，请先 /肉鸽秘境 选择 <1-3> 或 /肉鸽秘境 放弃。"
                 await self._del_raw(self._run_key(uid))
@@ -274,6 +286,25 @@ class RoguelikeRiftManager:
                 hp -= 20
                 score += 5
                 msg = f"🎲【{name}】赌运不佳：气血 -20，灵蕴 +5。"
+        elif key == "relic":
+            if roll < 0.60:
+                score += 25
+                self._add_item(run, "空间石", 1)
+                msg = f"🏛️【{name}】洞府遗泽！灵蕴 +25，空间石 x1。"
+            else:
+                hp -= 15
+                score += 5
+                msg = f"🏛️【{name}】守护禁制触发：气血 -15，灵蕴 +5。"
+        elif key == "pills":
+            if roll < 0.70:
+                score += 15
+                loot_gold += 500
+                self._add_item(run, "强化石", 1)
+                msg = f"🌿【{name}】药圃残藏！灵蕴 +15，灵石 +500，强化石 x1。"
+            else:
+                hp -= 10
+                score += 5
+                msg = f"🌿【{name}】毒瘴弥漫：气血 -10，灵蕴 +5。"
         else:
             score += 5
             msg = f"🌫️【{name}】你在迷雾中摸索前行，灵蕴 +5。"

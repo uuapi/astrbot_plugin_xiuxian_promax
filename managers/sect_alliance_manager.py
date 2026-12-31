@@ -8,7 +8,9 @@
 - /宗门联盟 申请 <联盟名>：宗主向目标联盟提交入盟申请
 - /宗门联盟 同意 <宗门名> / 拒绝 <宗门名>：联盟盟主审批入盟申请
 - /宗门联盟 捐献 <灵石>：盟内成员宗门弟子捐献灵石，1/10 转化为联盟经验（至少 100）
-- /宗门联盟 领取：每人每日 1 次联盟福利（按联盟等级结算灵石/修为/真实材料）
+- /宗门联盟 建设：盟主消耗联盟资金升级「聚灵阵」（0~5 级），每级使联盟福利与
+  成员宗门产业分红灵石/修为 +5%
+- /宗门联盟 领取：每人每日 1 次联盟福利（按联盟等级与聚灵阵结算灵石/修为/真实材料）
 - /宗门联盟 退出：宗主退出联盟；盟主退出自动传位给最早加入的成员宗门，无人则解散
 - /宗门联盟 解散 确认：盟主解散联盟
 
@@ -18,6 +20,7 @@
   sect_alliance_of_<sect_id>（宗门 → 联盟 id）
   sect_alliance_name_<name>（联盟名称唯一索引 → 联盟 id）
   sect_alliance_daily_<uid>_<YYYYMMDD>（每人每日 1 次福利，随日键清理）
+  联盟数据内 building 字段为聚灵阵等级（0~5）
 - 创建/申请/审批/捐献/领取/退出/解散均在 BEGIN IMMEDIATE 事务内重读状态，
   资金与宗门资金扣减使用条件 UPDATE，事务内只用裸 SQL / commit=False 辅助
 - 联盟等级按经验：每 1,000 经验升 1 级，最高 10 级；福利与等级挂钩
@@ -59,6 +62,11 @@ class SectAllianceManager:
     CLAIM_BONUS_ITEM = "洗练石"
     CLAIM_BONUS_LEVEL = 5
 
+    BUILDING_NAME = "聚灵阵"
+    MAX_BUILDING = 5
+    BUILDING_BASE_COST = 1000
+    BUILDING_BONUS_PER_LEVEL = 0.05
+
     DATA_PREFIX = "sect_alliance_"
     OF_PREFIX = "sect_alliance_of_"
     NAME_PREFIX = "sect_alliance_name_"
@@ -85,13 +93,37 @@ class SectAllianceManager:
         return lv * cls.LEVEL_STEP
 
     @classmethod
-    def claim_reward(cls, level) -> Tuple[int, int, Dict[str, int]]:
+    def get_building_level(cls, data) -> int:
+        try:
+            lv = int((data or {}).get("building", 0) or 0)
+        except (TypeError, ValueError, AttributeError):
+            lv = 0
+        return max(0, min(cls.MAX_BUILDING, lv))
+
+    @classmethod
+    def building_next_cost(cls, building: int) -> int:
+        try:
+            lv = max(0, min(cls.MAX_BUILDING - 1, int(building)))
+        except (TypeError, ValueError):
+            lv = 0
+        return cls.BUILDING_BASE_COST * (lv + 1)
+
+    @classmethod
+    def get_building_bonus(cls, building) -> float:
+        return cls.BUILDING_BONUS_PER_LEVEL * cls.get_building_level({"building": building})
+
+    @classmethod
+    def claim_reward(cls, level, building=0) -> Tuple[int, int, Dict[str, int]]:
         try:
             lv = max(1, min(cls.MAX_LEVEL, int(level or 1)))
         except (TypeError, ValueError):
             lv = 1
         gold = cls.CLAIM_GOLD_BASE + cls.CLAIM_GOLD_PER_LEVEL * lv
         exp = cls.CLAIM_EXP_BASE + cls.CLAIM_EXP_PER_LEVEL * lv
+        bonus = cls.get_building_bonus(building)
+        if bonus > 0:
+            gold = max(1, int(gold * (1 + bonus)))
+            exp = max(1, int(exp * (1 + bonus)))
         items = {cls.CLAIM_ITEM: 1}
         if lv >= cls.CLAIM_BONUS_LEVEL:
             items[cls.CLAIM_BONUS_ITEM] = 1
@@ -301,7 +333,8 @@ class SectAllianceManager:
             apps = data.get("applications") or {}
             today = time.strftime("%Y%m%d")
             claimed = bool(await self.db.ext.get_system_config(self._daily_key(fresh.user_id, today)))
-            gold_preview, exp_preview, items_preview = self.claim_reward(level)
+            building = self.get_building_level(data)
+            gold_preview, exp_preview, items_preview = self.claim_reward(level, building)
             item_text = "、".join(f"{k}x{v}" for k, v in items_preview.items())
 
             lines = [
@@ -310,6 +343,7 @@ class SectAllianceManager:
                 f"⭐ 联盟等级：Lv.{level}/{self.MAX_LEVEL}",
                 f"📈 联盟经验：{progress}",
                 f"💰 联盟资金：{int(data.get('funds', 0) or 0):,} 灵石",
+                f"🏯 联盟聚灵阵：Lv.{building}/{self.MAX_BUILDING}（联盟福利与成员宗门产业分红 +{building * self.BUILDING_BONUS_PER_LEVEL * 100:.0f}%）",
                 f"👑 盟主宗门：【{leader_info.get('name', '—')}】",
                 f"👥 成员宗门（{len(sects)}/{self.MAX_SECTS}）：",
             ]
@@ -337,6 +371,13 @@ class SectAllianceManager:
             )
             lines.append("💡 /宗门联盟 捐献 <灵石> · /宗门联盟 列表 · /宗门联盟 帮助")
             if is_alliance_leader:
+                if building < self.MAX_BUILDING:
+                    next_cost = self.building_next_cost(building)
+                    lines.append(
+                        f"💡 盟主可 /宗门联盟 建设 升级聚灵阵（需联盟资金 {next_cost:,} 灵石）"
+                    )
+                else:
+                    lines.append("🏯 聚灵阵已满级，成员宗门尽享 +25% 产业与福利加成。")
                 lines.append("💡 盟主可 /宗门联盟 解散 确认（退出自动传位请用 /宗门联盟 退出）")
             return "\n".join(lines)
         except Exception as e:
@@ -731,7 +772,8 @@ class SectAllianceManager:
                 await self.db.conn.rollback()
                 return False, "✅ 今日宗门联盟福利已领取，明日再来（每人每日 1 次）。"
             level = self.level_of(data.get("exp", 0))
-            gold, exp, items = self.claim_reward(level)
+            building = self.get_building_level(data)
+            gold, exp, items = self.claim_reward(level, building)
             await self.db.conn.execute(
                 "UPDATE players SET gold = gold + ?, experience = experience + ? WHERE user_id = ?",
                 (gold, exp, uid),
@@ -759,13 +801,69 @@ class SectAllianceManager:
         except Exception:
             pass
         item_text = "、".join(f"{k}x{v}" for k, v in items.items())
+        bonus_line = (
+            f"🏯 聚灵阵 Lv.{building} 加持：灵石/修为 +{building * self.BUILDING_BONUS_PER_LEVEL * 100:.0f}%\n"
+            if building > 0 else ""
+        )
         return True, (
             f"🎁【宗门联盟】福利领取成功！（联盟 Lv.{level}）\n"
             f"━━━━━━━━━━━━━━━\n"
+            f"{bonus_line}"
             f"💰 灵石：+{gold:,}\n"
             f"📈 修为：+{exp:,}\n"
             f"📦 物品：{item_text}（已存入储物戒）\n"
             f"💡 今日已领取，明日再来；联盟等级越高福利越丰厚。"
+        )
+
+    # ===== 联盟建设（聚灵阵） =====
+
+    async def upgrade_building(self, player: Player) -> Tuple[bool, str]:
+        uid = player.user_id
+        await self.db.ext.ensure_system_config_table()
+        now = int(time.time())
+        await self.db.begin_immediate()
+        try:
+            fresh, _sect, ctx, err = await self._load_leader_context_in_tx(uid, now)
+            if err:
+                await self.db.conn.rollback()
+                return False, err
+            aid, data = ctx
+            if int(data.get("leader_sect", 0) or 0) != int(fresh.sect_id):
+                await self.db.conn.rollback()
+                return False, "❌ 只有联盟盟主宗门可以建设联盟聚灵阵。"
+            building = self.get_building_level(data)
+            if building >= self.MAX_BUILDING:
+                await self.db.conn.rollback()
+                return False, f"✨ 联盟聚灵阵已满级（Lv.{self.MAX_BUILDING}），无需继续建设。"
+            cost = self.building_next_cost(building)
+            funds = int(data.get("funds", 0) or 0)
+            if funds < cost:
+                await self.db.conn.rollback()
+                return False, (
+                    f"❌ 联盟资金不足！升级聚灵阵至 Lv.{building + 1} 需 {cost:,} 灵石，"
+                    f"当前联盟资金 {funds:,}（成员可 /宗门联盟 捐献 补充）。"
+                )
+            data["funds"] = funds - cost
+            data["building"] = building + 1
+            await self._save_alliance_in_tx(aid, data, now)
+            await self.db.conn.commit()
+        except Exception as e:
+            await self.db.conn.rollback()
+            logger.error(f"[宗门联盟] 建设聚灵阵异常: {e}")
+            return False, "❌ 建设联盟聚灵阵失败，请稍后再试。"
+
+        new_building = building + 1
+        bonus_pct = new_building * self.BUILDING_BONUS_PER_LEVEL * 100
+        next_text = (
+            f"下一级需联盟资金 {self.building_next_cost(new_building):,} 灵石"
+            if new_building < self.MAX_BUILDING else "已满级"
+        )
+        return True, (
+            f"🏯【宗门联盟】聚灵阵升至 Lv.{new_building}/{self.MAX_BUILDING}！\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"💸 消耗联盟资金：{cost:,} 灵石（剩余 {int(data.get('funds', 0) or 0):,}）\n"
+            f"✨ 加成：联盟每日福利与成员宗门产业分红灵石/修为 +{bonus_pct:.0f}%\n"
+            f"💡 {next_text}"
         )
 
     # ===== 退出 / 解散 =====

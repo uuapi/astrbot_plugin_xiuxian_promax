@@ -17,7 +17,7 @@ class PetBreedHandlers:
         "━━━━━━━━━━━━━━━\n"
         "/灵兽繁育（查看资质、次数与待处理请求）\n"
         "/灵兽繁育 @道友（发起繁育请求，双方灵兽需 Lv.10+）\n"
-        "/灵兽繁育 接受 <道友> / 拒绝 <道友>\n"
+        "/灵兽繁育 接受 <道友> / 拒绝 <道友> / 取消 <道友>（撤回自己发出的请求）\n"
         "💡 接受后由发起者支付 30,000 灵石 + 洗练石x2 + 强化石x1，双方资质各 +1（0~5 阶，每阶全属性 +5%）"
     )
 
@@ -61,6 +61,15 @@ class PetBreedHandlers:
                 yield event.plain_result("❌ 请指定请求发起者，例如：/灵兽繁育 拒绝 <道友>")
                 return
             _ok, msg = await self.breed_mgr.reject_request(player, target)
+            yield event.plain_result(msg)
+            return
+
+        if sub in ("取消", "撤回"):
+            target = self._resolve_target(event, rest)
+            if not target:
+                yield event.plain_result("❌ 请指定请求接收者，例如：/灵兽繁育 取消 <道友>")
+                return
+            _ok, msg = await self.breed_mgr.cancel_request(player, target)
             yield event.plain_result(msg)
             return
 

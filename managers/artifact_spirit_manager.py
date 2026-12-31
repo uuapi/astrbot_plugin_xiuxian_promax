@@ -245,7 +245,7 @@ class ArtifactSpiritManager:
             logger.error(f"[器灵] 提升异常: {e}")
             return False, "❌ 器灵提升失败，已取消（材料与灵石未扣除），请稍后再试。"
 
-        player.gold = max(0, int(player.gold or 0) - int(cost["gold"]))
+        player.gold = max(0, int(fresh.gold or 0) - int(cost["gold"]))
         player.permanent_bonus = fresh.permanent_bonus
         try:
             player.set_storage_ring_items(fresh.get_storage_ring_items())

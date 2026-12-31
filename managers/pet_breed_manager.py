@@ -6,6 +6,7 @@
 - /灵兽繁育 @道友：向对方发起繁育请求（双方灵兽均需 Lv.10+，资质未满）
 - /灵兽繁育 接受 <道友>：接受请求；发起者支付 30,000 灵石 + 洗练石x2 + 强化石x1
 - /灵兽繁育 拒绝 <道友>：拒绝请求
+- /灵兽繁育 取消 <道友>：撤回自己发出的繁育请求
 - 繁育成功后双方灵兽资质各 +1（0~5 阶，每阶全属性 +5%）
 
 约定：
@@ -126,6 +127,40 @@ class PetBreedManager:
                 pass
         return cleaned
 
+    async def _load_outgoing_clean(self, uid: str) -> list:
+        """扫描其他道友待处理请求中由 uid 发出的请求（非事务只读）"""
+        outgoing = []
+        try:
+            await self.db.ext.ensure_system_config_table()
+            async with self.db.conn.execute(
+                "SELECT key, value FROM system_config WHERE key LIKE ?",
+                (f"{self.REQ_PREFIX}%",),
+            ) as cur:
+                rows = await cur.fetchall()
+        except Exception:
+            return outgoing
+        now = int(time.time())
+        for key, value in rows:
+            target_uid = key[len(self.REQ_PREFIX):]
+            reqs = self._parse_reqs(value)
+            req = reqs.get(str(uid))
+            if not isinstance(req, dict):
+                continue
+            try:
+                expires = int(req.get("expires", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if expires <= now:
+                continue
+            outgoing.append({
+                "target": target_uid,
+                "target_name": req.get("target_name") or target_uid[:8],
+                "pet_name": req.get("pet_name", "灵兽"),
+                "remaining": max(0, expires - now),
+            })
+        outgoing.sort(key=lambda x: x["remaining"], reverse=True)
+        return outgoing
+
     async def _daily_used(self, uid: str, day: str = None) -> int:
         try:
             return await self.db.ext.syscfg_get_number(self._daily_key(uid, day))
@@ -159,6 +194,7 @@ class PetBreedManager:
         used = await self._daily_used(player.user_id)
         remaining = max(0, self.DAILY_LIMIT - used)
         reqs = await self._load_requests_clean(player.user_id)
+        outgoing = await self._load_outgoing_clean(player.user_id)
         now = int(time.time())
 
         lines = [
@@ -179,6 +215,16 @@ class PetBreedManager:
                 lines.append(f"    接受：/灵兽繁育 接受 {from_uid} · 拒绝：/灵兽繁育 拒绝 {from_uid}")
         else:
             lines.append("待处理的繁育请求：暂无")
+        if outgoing:
+            lines.append("我发出的请求：")
+            for req in outgoing[:5]:
+                lines.append(
+                    f"  · 发给 {req['target_name']} 的【{req['pet_name']}】"
+                    f"（剩余 {req['remaining'] // 60} 分钟）"
+                )
+                lines.append(f"    撤回：/灵兽繁育 取消 {req['target']}")
+        else:
+            lines.append("我发出的请求：暂无")
         lines.append("━━━━━━━━━━━━━━━")
         lines.append("💡 发起：/灵兽繁育 @道友（双方灵兽需 Lv.10+，请求 10 分钟有效）")
         lines.append(
@@ -242,6 +288,7 @@ class PetBreedManager:
             reqs[uid] = {
                 "from": uid,
                 "from_name": player.user_name or uid[:8],
+                "target_name": target_fresh.user_name or target_id[:8],
                 "pet_name": sender_pet["pet_name"],
                 "target_pet": target_pet["pet_name"],
                 "created": now,
@@ -386,6 +433,38 @@ class PetBreedManager:
             f"  · {target_pet['pet_name']} → {new_target_breed}/{self.MAX_BREED} 阶（全属性 +{new_target_breed * 5}%）\n"
             f"💡 资质计入灵兽战斗特效、协战与灵石加成；每日每方 1 次。"
         )
+
+    # ===== 取消（撤回）请求 =====
+
+    async def cancel_request(self, player: Player, target_uid: str) -> Tuple[bool, str]:
+        from_uid = player.user_id
+        target_uid = str(target_uid or "").strip()
+        if not target_uid:
+            return False, "用法：/灵兽繁育 取消 <道友>"
+        if target_uid == from_uid:
+            return False, "❌ 不能取消发给自己的繁育请求。"
+        await self.db.ext.ensure_system_config_table()
+        now = int(time.time())
+        await self.db.begin_immediate()
+        try:
+            raw = await self._get_raw(self._req_key(target_uid))
+            reqs = self._parse_reqs(raw)
+            cleaned = self._clean_reqs(reqs, now)
+            if from_uid not in cleaned:
+                if len(cleaned) != len(reqs) or (raw and not cleaned):
+                    await self._save_reqs_in_tx(target_uid, cleaned, now)
+                    await self.db.conn.commit()
+                else:
+                    await self.db.conn.rollback()
+                return False, "❌ 没有找到你发给该道友的繁育请求（可能已过期或已处理）。"
+            del cleaned[from_uid]
+            await self._save_reqs_in_tx(target_uid, cleaned, now)
+            await self.db.conn.commit()
+        except Exception as e:
+            await self.db.conn.rollback()
+            logger.error(f"[灵兽繁育] 取消请求异常: {e}")
+            return False, "❌ 撤回繁育请求失败，请稍后再试。"
+        return True, "✅ 已撤回你发出的灵兽繁育请求。"
 
     # ===== 拒绝请求 =====
 

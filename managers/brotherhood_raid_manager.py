@@ -5,12 +5,14 @@
 - /结义副本：查看本周妖王血量、参与者伤害与领取状态
 - /结义副本 挑战：每名结义成员每日 2 次，按境界造成伤害，共同削减妖王血量
 - /结义副本 领取：妖王伏诛后，所有参与者可领取一次奖励（按结义等级结算）
+- /结义副本 兑换 <物品>：每次挑战得 1 枚妖王令，可在兑换商店换取强化石/洗练石/空间石
 - 每周一自动刷新妖王（周标识变化时重建）；无结义无法参与
 
 约定：
 - 状态存 system_config，不建新表、无需数据库迁移
   brotherhood_raid_<bh_id>（JSON：week/boss_name/level/max_hp/hp/participants/claimed/status）
   brotherhood_raid_daily_<uid>_<YYYYMMDD>（每人每日 2 次，随日键清理）
+  brotherhood_raid_token_<uid>（妖王令，永久累计）
 - 挑战与领取均在 BEGIN IMMEDIATE 事务内重读结义成员/妖王状态/日键，
   伤害与领奖不会因并发而重复或丢失
 - 奖励物品全部使用真实配置物品（强化石/洗练石）
@@ -35,8 +37,16 @@ class BrotherhoodRaidManager:
     MAX_ATTACKS_PER_DAY = 2
     RAID_PREFIX = "brotherhood_raid_"
     DAILY_PREFIX = "brotherhood_raid_daily_"
+    TOKEN_PREFIX = "brotherhood_raid_token_"
+    TOKEN_PER_ATTACK = 1
     OF_PREFIX = "brotherhood_of_"
     DATA_PREFIX = "brotherhood_data_"
+
+    EXCHANGE_SHOP = {
+        "强化石": {"cost": 3, "count": 1},
+        "洗练石": {"cost": 6, "count": 1},
+        "空间石": {"cost": 12, "count": 1},
+    }
 
     def __init__(self, db: DataBase):
         self.db = db
@@ -51,6 +61,17 @@ class BrotherhoodRaidManager:
     def _daily_key(cls, uid: str, day: str = None) -> str:
         day = day or time.strftime("%Y%m%d", time.localtime())
         return f"{cls.DAILY_PREFIX}{uid}_{day}"
+
+    @classmethod
+    def _token_key(cls, uid: str) -> str:
+        return f"{cls.TOKEN_PREFIX}{uid}"
+
+    @staticmethod
+    def _parse_int(raw) -> int:
+        try:
+            return int(raw) if raw is not None and str(raw).strip() else 0
+        except (TypeError, ValueError):
+            return 0
 
     @staticmethod
     def _week() -> str:
@@ -173,6 +194,7 @@ class BrotherhoodRaidManager:
         today = time.strftime("%Y%m%d")
         used = await self.db.ext.syscfg_get_number(self._daily_key(player.user_id, today))
         attacks_left = max(0, self.MAX_ATTACKS_PER_DAY - used)
+        tokens = await self.db.ext.syscfg_get_number(self._token_key(player.user_id))
         participants = raid.get("participants") or {}
         my = participants.get(player.user_id) or {}
         claimed = player.user_id in (raid.get("claimed") or {})
@@ -185,6 +207,7 @@ class BrotherhoodRaidManager:
             f"妖王状态：{status}",
             f"妖王气血：{self._hp_bar(int(raid.get('hp', 0)), int(raid.get('max_hp', 1)))}",
             f"我的伤害：{int(my.get('damage', 0) or 0):,} · 今日剩余挑战：{attacks_left}/{self.MAX_ATTACKS_PER_DAY}",
+            f"🎫 妖王令：{tokens} 枚（/结义副本 兑换 <物品> 换取强化石/洗练石/空间石）",
         ]
         if participants:
             lines.append("参与者伤害榜：")
@@ -278,6 +301,10 @@ class BrotherhoodRaidManager:
                 raid["status"] = "defeated"
                 raid["defeated_at"] = now
             await self._put_raw(daily_key, str(count + 1), now)
+            token_key = self._token_key(uid)
+            tokens_before = self._parse_int(await self._get_raw(token_key))
+            tokens_after = tokens_before + self.TOKEN_PER_ATTACK
+            await self._put_raw(token_key, str(tokens_after), now)
             await self._put_raw(
                 self._raid_key(bh_id), json.dumps(raid, ensure_ascii=False), now
             )
@@ -293,6 +320,7 @@ class BrotherhoodRaidManager:
             "━━━━━━━━━━━━━━━",
             f"妖王气血：{self._hp_bar(hp_after, int(raid.get('max_hp', 1)))}",
             f"今日剩余挑战：{remaining_attacks}/{self.MAX_ATTACKS_PER_DAY}",
+            f"🎫 妖王令 +{self.TOKEN_PER_ATTACK}（当前 {tokens_after} 枚）",
         ]
         if defeated:
             lines.append("🎉 妖王伏诛！全体参与者可发送 /结义副本 领取 领取奖励。")
@@ -389,3 +417,78 @@ class BrotherhoodRaidManager:
             f"📦 物品：{item_text}（已存入储物戒）{rank_note}\n"
             f"💡 本周奖励已领取，下周妖王重置后可再次挑战。"
         )
+
+    # ===== 妖王令兑换 =====
+
+    async def get_exchange_text(self, player: Player) -> str:
+        try:
+            await self.db.ext.ensure_system_config_table()
+            tokens = await self.db.ext.syscfg_get_number(self._token_key(player.user_id))
+        except Exception:
+            tokens = 0
+        lines = [
+            "🎫【结义副本·妖王令兑换】",
+            "━━━━━━━━━━━━━━━",
+            f"我的妖王令：{tokens} 枚",
+            "兑换列表：",
+        ]
+        for item_name, cfg in self.EXCHANGE_SHOP.items():
+            lines.append(f"  · {item_name}：{cfg['cost']} 枚妖王令 → {item_name}x{cfg['count']}")
+        lines.append("━━━━━━━━━━━━━━━")
+        lines.append(f"💡 每次 /结义副本 挑战 可获得 {self.TOKEN_PER_ATTACK} 枚妖王令（每日 {self.MAX_ATTACKS_PER_DAY} 次）")
+        lines.append("💡 兑换：/结义副本 兑换 <物品名>")
+        return "\n".join(lines)
+
+    async def exchange(self, player: Player, item_name: str) -> Tuple[bool, str]:
+        uid = player.user_id
+        item_name = (item_name or "").strip()
+        if item_name not in self.EXCHANGE_SHOP:
+            shop_text = await self.get_exchange_text(player)
+            if item_name:
+                return False, f"❌ 未找到兑换项【{item_name}】。\n" + shop_text
+            return False, shop_text
+        cfg = self.EXCHANGE_SHOP[item_name]
+        cost = int(cfg["cost"])
+        count = int(cfg["count"])
+        await self.db.ext.ensure_system_config_table()
+        now = int(time.time())
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            token_key = self._token_key(uid)
+            have = self._parse_int(await self._get_raw(token_key))
+            if have < cost:
+                await self.db.conn.rollback()
+                return False, (
+                    f"❌ 妖王令不足！兑换【{item_name}】需 {cost} 枚，当前 {have} 枚。\n"
+                    f"💡 每次 /结义副本 挑战 可得 {self.TOKEN_PER_ATTACK} 枚妖王令。"
+                )
+            ring_items = fresh.get_storage_ring_items()
+            if not isinstance(ring_items, dict):
+                ring_items = {}
+            ring_items[item_name] = int(ring_items.get(item_name, 0) or 0) + count
+            fresh.set_storage_ring_items(ring_items)
+            await self.db.update_player_fields(
+                uid, storage_ring_items=fresh.storage_ring_items, commit=False
+            )
+            remaining = have - cost
+            await self._put_raw(token_key, str(remaining), now)
+            await self.db.conn.commit()
+        except Exception as e:
+            await self.db.conn.rollback()
+            logger.error(f"[结义副本] 兑换异常: {e}")
+            return False, "❌ 兑换妖王令奖励失败，请稍后再试。"
+        try:
+            player.set_storage_ring_items(fresh.get_storage_ring_items())
+        except Exception:
+            pass
+        return True, (
+            f"🎫【结义副本·兑换】成功！\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"消耗妖王令：{cost} 枚（剩余 {remaining} 枚）\n"
+            f"获得：{item_name}x{count}（已存入储物戒）"
+        )
+

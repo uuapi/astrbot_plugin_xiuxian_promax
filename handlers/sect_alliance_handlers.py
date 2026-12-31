@@ -21,7 +21,8 @@ class SectAllianceHandlers:
         "/宗门联盟 申请 <联盟名>（宗主，提交入盟申请）\n"
         "/宗门联盟 同意 <宗门名> / 拒绝 <宗门名>（盟主审批）\n"
         "/宗门联盟 捐献 <灵石>（盟内成员捐献，1/10 转为联盟经验）\n"
-        "/宗门联盟 领取（每日 1 次联盟福利，按联盟等级结算）\n"
+        "/宗门联盟 建设（盟主消耗联盟资金升级聚灵阵，0~5 级，+5%/级 福利与产业分红）\n"
+        "/宗门联盟 领取（每日 1 次联盟福利，按联盟等级与聚灵阵结算）\n"
         "/宗门联盟 退出（宗主退出；盟主退出自动传位）\n"
         "/宗门联盟 解散 确认（盟主解散联盟）"
     )
@@ -71,6 +72,10 @@ class SectAllianceHandlers:
                 yield event.plain_result("用法：/宗门联盟 捐献 <灵石>（至少 100 灵石）")
                 return
             _ok, msg = await self.alliance_mgr.donate(player, int(rest))
+            yield event.plain_result(msg)
+            return
+        if sub in ("建设", "升级", "聚灵阵"):
+            _ok, msg = await self.alliance_mgr.upgrade_building(player)
             yield event.plain_result(msg)
             return
         if sub in ("领取", "福利", "领福利"):

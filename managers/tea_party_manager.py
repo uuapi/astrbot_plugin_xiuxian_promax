@@ -7,6 +7,9 @@
 - /灵茶会 加入：赴会（每人每日最多赴会 3 次）
 - /灵茶会 开始：举办者开席并支付茶资（至少 2 人；举办者每日 1 次），
   全体成员获得灵石/修为与真实材料（举办者额外得洗练石）
+- 茶艺：开席时举办者 +2、赴会者 +1 茶艺点；每 5 点升 1 级（上限 Lv.10），
+  茶艺每高于 Lv.1 一级，个人茶会收益 +2%（最高 +18%）
+- 仙露茶：茶艺 Lv.4 解锁，茶资 12,000 灵石，收益 ×2.5
 - /灵茶会 离开：成员离席；举办者离开则取消茶会（未开席不扣茶资）
 
 约定：
@@ -14,6 +17,7 @@
   tea_party_<group_id>（JSON：host/host_name/tea/members/created/expires）
   tea_party_host_<uid>_<YYYYMMDD>（举办者每日 1 次，随日键清理）
   tea_party_join_<uid>_<YYYYMMDD>（赴会每日 3 次，随日键清理）
+  tea_party_art_<uid>（茶艺点数，永久累计）
 - 举办/加入/开始/离开均在 BEGIN IMMEDIATE 事务内重读状态与日键
 """
 
@@ -33,6 +37,7 @@ TEAS: Dict[str, dict] = {
     "清心茶": {"cost": 2000, "mult": 1.0, "desc": "清香安神，基础茶会"},
     "灵芽茶": {"cost": 4000, "mult": 1.5, "desc": "灵芽初绽，收益 ×1.5"},
     "悟道茶": {"cost": 8000, "mult": 2.0, "desc": "茶中悟道，收益 ×2.0"},
+    "仙露茶": {"cost": 12000, "mult": 2.5, "desc": "仙露烹茶，收益 ×2.5（茶艺 Lv.4 解锁）", "unlock_art": 4},
 }
 
 
@@ -44,9 +49,16 @@ class TeaPartyManager:
     JOIN_DAILY_LIMIT = 3
     PARTY_TTL = 600
 
+    TEA_ART_POINTS_PER_LEVEL = 5
+    TEA_ART_MAX_LEVEL = 10
+    TEA_ART_BONUS_PER_LEVEL = 0.02
+    HOST_ART_GAIN = 2
+    GUEST_ART_GAIN = 1
+
     STATE_PREFIX = "tea_party_"
     HOST_PREFIX = "tea_party_host_"
     JOIN_PREFIX = "tea_party_join_"
+    TEA_ART_PREFIX = "tea_party_art_"
 
     def __init__(self, db: DataBase):
         self.db = db
@@ -66,6 +78,29 @@ class TeaPartyManager:
     def _join_key(cls, uid: str, day: str = None) -> str:
         day = day or time.strftime("%Y%m%d", time.localtime())
         return f"{cls.JOIN_PREFIX}{uid}_{day}"
+
+    @classmethod
+    def tea_art_level(cls, points) -> int:
+        try:
+            pts = max(0, int(points or 0))
+        except (TypeError, ValueError):
+            pts = 0
+        return min(cls.TEA_ART_MAX_LEVEL, 1 + pts // cls.TEA_ART_POINTS_PER_LEVEL)
+
+    @classmethod
+    def tea_art_bonus(cls, points) -> float:
+        return (cls.tea_art_level(points) - 1) * cls.TEA_ART_BONUS_PER_LEVEL
+
+    @classmethod
+    def _tea_art_key(cls, uid: str) -> str:
+        return f"{cls.TEA_ART_PREFIX}{uid}"
+
+    @staticmethod
+    def _parse_int(raw) -> int:
+        try:
+            return int(raw) if raw is not None and str(raw).strip() else 0
+        except (TypeError, ValueError):
+            return 0
 
     @staticmethod
     def _parse(raw) -> Optional[dict]:
@@ -132,6 +167,8 @@ class TeaPartyManager:
     async def get_panel(self, group_id, player: Player) -> str:
         if not group_id:
             return "❌ 灵茶会仅在群聊中开放。"
+        art_points = await self._daily_used(self._tea_art_key(player.user_id))
+        art_level = self.tea_art_level(art_points)
         party = await self._load_party_clean(group_id)
         if party:
             members = party.get("members") or {}
@@ -148,6 +185,7 @@ class TeaPartyManager:
                 f"状态：招募中（剩余 {remain // 60} 分 {remain % 60} 秒）",
                 f"茶品：{tea}（茶资 {cfg['cost']:,} 灵石 · 收益 ×{cfg['mult']:g}）",
                 f"成员（{len(members)}/{self.MAX_MEMBERS}）：{names}",
+                f"🍵 我的茶艺：Lv.{self.tea_art_level(art_points)}（茶会收益 +{self.tea_art_bonus(art_points) * 100:.0f}%）",
                 "━━━━━━━━━━━━━━━",
                 "💡 /灵茶会 加入 赴会 · /灵茶会 开始 由举办者开席",
                 "💡 /灵茶会 离开 离席（举办者离开则取消）",
@@ -163,10 +201,13 @@ class TeaPartyManager:
             "可选茶品：",
         ]
         for tea_name, cfg in TEAS.items():
+            lock = int(cfg.get("unlock_art", 1) or 1)
+            lock_text = f"【需茶艺 Lv.{lock}】" if art_level < lock else ""
             lines.append(
-                f"  · {tea_name}（茶资 {cfg['cost']:,} 灵石，收益 ×{cfg['mult']:g}）：{cfg['desc']}"
+                f"  · {tea_name}（茶资 {cfg['cost']:,} 灵石，收益 ×{cfg['mult']:g}）{lock_text}：{cfg['desc']}"
             )
         lines.extend([
+            f"🍵 我的茶艺：Lv.{art_level}/{self.TEA_ART_MAX_LEVEL}（茶艺点 {art_points} · 茶会收益 +{self.tea_art_bonus(art_points) * 100:.0f}%）",
             f"今日举办剩余：{host_left}/{self.HOST_DAILY_LIMIT} · 今日赴会剩余：{join_left}/{self.JOIN_DAILY_LIMIT}",
             "━━━━━━━━━━━━━━━",
             "💡 举办：/灵茶会 举办 <茶名>（默认清心茶）",
@@ -193,6 +234,15 @@ class TeaPartyManager:
             if existing:
                 await self.db.conn.rollback()
                 return False, "❌ 本群已有进行中的灵茶会，请等待结束或由举办者取消。"
+            cfg_check = TEAS.get(tea_name, {})
+            need_art = int(cfg_check.get("unlock_art", 1) or 1)
+            art_points = self._parse_int(await self._get_raw(self._tea_art_key(uid)))
+            if self.tea_art_level(art_points) < need_art:
+                await self.db.conn.rollback()
+                return False, (
+                    f"❌ 【{tea_name}】需茶艺 Lv.{need_art} 解锁"
+                    f"（当前茶艺 Lv.{self.tea_art_level(art_points)}，举办/赴会可积累茶艺点）。"
+                )
             host_key = self._host_key(uid, day)
             raw_count = await self._get_raw(host_key)
             count = int(raw_count) if raw_count and str(raw_count).isdigit() else 0
@@ -326,12 +376,15 @@ class TeaPartyManager:
             member_count = len(members)
             base_gold = 500 + 200 * member_count
             base_exp = 1000 + 400 * member_count
-            gold_gain = max(1, int(base_gold * mult))
-            exp_gain = max(1, int(base_exp * mult))
             for member_id in members:
                 fresh = await self.db.get_player_by_id(member_id)
                 if not fresh:
                     continue
+                art_key = self._tea_art_key(member_id)
+                art_points = self._parse_int(await self._get_raw(art_key))
+                art_bonus = self.tea_art_bonus(art_points)
+                gold_gain = max(1, int(base_gold * mult * (1 + art_bonus)))
+                exp_gain = max(1, int(base_exp * mult * (1 + art_bonus)))
                 items = {"强化石": 1}
                 if member_id == uid:
                     items["洗练石"] = 1
@@ -348,11 +401,18 @@ class TeaPartyManager:
                 await self.db.update_player_fields(
                     member_id, storage_ring_items=fresh.storage_ring_items, commit=False
                 )
+                art_gain = self.HOST_ART_GAIN if member_id == uid else self.GUEST_ART_GAIN
+                new_art_points = art_points + art_gain
+                await self._put_raw(art_key, str(new_art_points), now)
                 results.append({
                     "uid": member_id,
                     "name": (members.get(member_id) or {}).get("name", str(member_id)[:8]),
                     "is_host": member_id == uid,
                     "items": items,
+                    "gold": gold_gain,
+                    "exp": exp_gain,
+                    "art_gain": art_gain,
+                    "art_level": self.tea_art_level(new_art_points),
                 })
             await self._del_raw(self._state_key(group_id))
             await self.db.conn.commit()
@@ -365,13 +425,16 @@ class TeaPartyManager:
             f"🍵【灵茶会】{tea_name} 开席！茶香四溢，众人论道。",
             "━━━━━━━━━━━━━━━",
             f"举办者：{party.get('host_name', uid[:8])}（支付茶资 {cost:,} 灵石）",
-            f"参会人数：{len(results)} 人 · 每人获得 {gold_gain:,} 灵石 + {exp_gain:,} 修为",
+            f"参会人数：{len(results)} 人 · 茶品倍率 ×{mult:g}",
             "参会名单：",
         ]
         for r in results:
             item_text = "、".join(f"{k}x{v}" for k, v in r["items"].items())
             role = "（举办者）" if r["is_host"] else ""
-            lines.append(f"  · {r['name']}{role}：{item_text}（已存入储物戒）")
+            lines.append(
+                f"  · {r['name']}{role}：+{r['gold']:,} 灵石 +{r['exp']:,} 修为 · "
+                f"{item_text}（已存入储物戒）· 茶艺 +{r['art_gain']} → Lv.{r['art_level']}"
+            )
         lines.append("━━━━━━━━━━━━━━━")
         lines.append("💡 今日已开席，明日可再次举办 /灵茶会 举办 <茶名>")
         return True, "\n".join(lines)
