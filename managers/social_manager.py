@@ -85,7 +85,7 @@ class SocialManager:
         return "\n".join(lines)
 
     async def bond_companion(self, player: Player, name: str) -> Tuple[bool, str]:
-        """结缘仙灵"""
+        """结缘仙灵（v3.57.2：检查/扣款/写入同一事务，并发双发只成功一次）"""
         cfg = SPIRIT_COMPANIONS.get(name)
         if not cfg:
             return False, f"❌ 没有名为【{name}】的仙灵。发送 /仙灵结缘 查看全部仙灵。"
@@ -95,30 +95,49 @@ class SocialManager:
         if existing:
             old_name = SPIRIT_COMPANIONS.get(existing["npc_id"], {}).get("title", existing["npc_id"])
             return False, f"❌ 你已与【{existing['npc_id']}】（{old_name}）结缘。先 /仙灵解除 再结新缘。"
-        # 与真人双修互斥：有待处理的双修请求（作为发起者）时不可结缘
-        async with self.db.conn.execute(
-            "SELECT COUNT(*) FROM dual_cultivation_requests WHERE from_id = ?", (player.user_id,)
-        ) as cursor:
-            cnt = (await cursor.fetchone())[0]
-        if cnt > 0:
-            return False, "❌ 你有未处理的双修请求，请先 /拒绝双修 或等对方回应，再考虑仙灵结缘。"
         if player.gold < COMPANION_COST:
             return False, f"❌ 结缘需要 {COMPANION_COST:,} 灵石（三书六礼总要有的）。"
 
-        # v3.25.5：条件原子扣款（防快照过期透支），不再整行覆写玩家快照
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (COMPANION_COST, player.user_id, COMPANION_COST)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 结缘需要 {COMPANION_COST:,} 灵石（三书六礼总要有的）。"
         now = int(time.time())
-        await self.db.conn.execute(
-            "INSERT OR REPLACE INTO npc_partners (user_id, npc_id, bond, daily_time, created_at) VALUES (?, ?, 0, 0, ?)",
-            (player.user_id, name, now)
-        )
-        await self.db.conn.commit()
+        await self.db.begin_immediate()
+        try:
+            # 事务内重读已有道侣
+            async with self.db.conn.execute(
+                "SELECT npc_id FROM npc_partners WHERE user_id = ?", (player.user_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row:
+                await self.db.conn.rollback()
+                old_name = SPIRIT_COMPANIONS.get(row[0], {}).get("title", row[0])
+                return False, f"❌ 你已与【{row[0]}】（{old_name}）结缘。先 /仙灵解除 再结新缘。"
+
+            # 与真人双修互斥：仅统计未过期的待处理请求（过期请求不再永久拦截结缘）
+            async with self.db.conn.execute(
+                "SELECT COUNT(*) FROM dual_cultivation_requests WHERE from_id = ? AND expires_at > ?",
+                (player.user_id, now),
+            ) as cursor:
+                cnt = (await cursor.fetchone())[0]
+            if cnt > 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你有未处理的双修请求，请先 /拒绝双修 或等对方回应，再考虑仙灵结缘。"
+
+            # 条件原子扣款（防快照过期透支），与结缘写入同事务
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (COMPANION_COST, player.user_id, COMPANION_COST),
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 结缘需要 {COMPANION_COST:,} 灵石（三书六礼总要有的）。"
+            await self.db.conn.execute(
+                "INSERT INTO npc_partners (user_id, npc_id, bond, daily_time, created_at) VALUES (?, ?, 0, 0, ?)",
+                (player.user_id, name, now),
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        player.gold = max(0, getattr(player, "gold", 0) - COMPANION_COST)
         return True, (
             f"💍 结缘成功！\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -157,6 +176,12 @@ class SocialManager:
             return False, "❌ 今日已与仙灵共修过了，明日再来（一日不见如隔三秋）。"
         await self.db.add_player_exp(player.user_id, exp_gain)
         await self.db.conn.commit()
+        # v3.57.2：仙灵共修也计入道侣周任务「与道侣双修」进度（仙灵道侣与真人双修互斥）
+        try:
+            from .couple_quest_manager import CoupleQuestManager
+            await CoupleQuestManager(self.db).record_action(player, "dual")
+        except Exception:
+            pass
 
         up_note = ""
         if new_level > level:

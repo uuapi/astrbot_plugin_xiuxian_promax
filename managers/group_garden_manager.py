@@ -93,6 +93,12 @@ class GroupGardenManager:
                         f"🌱 园中已种着【{garden.get('crop')}】"
                         f"（{total}/{need} 人次），尚未成熟，不可重种。"
                     )
+                if garden and garden.get("ready"):
+                    await self.db.conn.rollback()
+                    return False, (
+                        f"✨ 园中【{garden.get('crop')}】已经成熟待收取，"
+                        "请先由参与者发送 /收取灵园 分配灵石，不可直接覆盖重种。"
+                    )
 
                 garden = {
                     "crop": crop_id,
@@ -275,13 +281,19 @@ class GroupGardenManager:
         if not gid:
             return "🌿 群聊灵植园仅支持群聊使用，私聊不可用。"
 
-        msg = (getattr(event, "message_str", "") or "").strip() if event else ""
-        parts = msg.replace("　", " ").split()
+        try:
+            msg = (event.get_message_str() or "").strip() if event else ""
+        except Exception:
+            msg = (getattr(event, "message_str", "") or "").strip() if event else ""
+        msg = msg.replace("　", " ").strip().lstrip("/#!！").strip()
+        if msg.startswith("灵植园"):
+            msg = msg[len("灵植园"):].strip()
+        parts = msg.split()
         garden = await self.get_garden(gid)
 
         # /灵植园 种下 <作物名>
-        if len(parts) >= 2 and parts[1] in ("种下", "种植", "种"):
-            if len(parts) < 3:
+        if parts and parts[0] in ("种下", "种植", "种"):
+            if len(parts) < 2:
                 return "❌ 用法：/灵植园 种下 <作物名>\n可选：" + " / ".join(GARDEN_CROPS.keys())
             # 种植需要玩家对象
             player = None
@@ -290,7 +302,7 @@ class GroupGardenManager:
                 player = await self.db.get_player_by_id(str(uid))
             if not player:
                 return "❌ 未找到你的修仙档案，请先 /我的信息 创建角色。"
-            ok, text = await self.plant(gid, player, parts[2])
+            ok, text = await self.plant(gid, player, parts[1])
             return text
 
         # 无参：查看状态

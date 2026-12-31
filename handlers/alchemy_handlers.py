@@ -45,7 +45,21 @@ class AlchemyHandlers:
         except ValueError:
             yield event.plain_result("❌ 请输入有效的丹药配方ID")
             return
-        
+
+        # v3.57.2 修复：火候两段式流程——首次投料进入火候选择，/火候 后再发同一 ID 开炉
+        fire_state = await self.alchemy_mgr.peek_fire_state(user_id)
+        if not (fire_state and int(fire_state.get("pill_id", -1)) == pill_id_int):
+            ok_pre, pre_msg = await self.alchemy_mgr.precheck_craft(user_id, pill_id_int)
+            if not ok_pre:
+                yield event.plain_result(pre_msg)
+                return
+            ok_start, start_msg = await self.alchemy_mgr.start_fire_control(user_id, pill_id_int, pre_msg)
+            if ok_start:
+                yield event.plain_result(start_msg)
+                self.last_craft_success[user_id] = False
+                self.last_perfect[user_id] = False
+                return
+
         success, msg, result_data = await self.alchemy_mgr.craft_pill(user_id, pill_id_int)
         # 记录本次是否真正炼成（丹劫毁丹/失败不算），供任务进度判定
         self.last_craft_success[user_id] = bool(result_data and result_data.get("success"))

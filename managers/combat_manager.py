@@ -124,9 +124,27 @@ class CombatManager:
             extra_dmg = int(damage * 0.5)
             damage += extra_dmg
             logs.append(f"⚡ {attacker.name} 触发功法连击，追加 {extra_dmg} 伤害！")
-            
-        # 4. 防御减伤
-        final_damage = cls.apply_damage_reduction(damage, defender.defense)
+
+        # 3.5 功法/洗练/炼器强化提供的伤害倍率（v3.57.2：此前这些倍率从未参与战斗结算）
+        try:
+            dmg_mult = float(effects.get("damage_multiplier", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            dmg_mult = 1.0
+        if dmg_mult != 1.0:
+            damage = max(1, int(damage * max(0.0, dmg_mult)))
+
+        # 4. 防御减伤（含功法固定防御加成与防御倍率）
+        def_effects = defender.effects or {}
+        try:
+            def_mult = float(def_effects.get("defense_multiplier", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            def_mult = 1.0
+        try:
+            def_bonus = float(def_effects.get("defense_bonus", 0) or 0)
+        except (TypeError, ValueError):
+            def_bonus = 0.0
+        effective_defense = max(0, int(defender.defense * max(0.0, def_mult) + def_bonus))
+        final_damage = cls.apply_damage_reduction(damage, effective_defense)
         
         # 5. 吸血计算
         lifesteal_percent = effects.get("lifesteal", 0)
@@ -138,13 +156,18 @@ class CombatManager:
                 
         logs.append(f"🗡️ {attacker.name} 造成 {final_damage} 点伤害")
         
-        # 6. ===== 灵兽协战判定 =====
+        # 6. ===== 灵兽协战判定（v3.57.2：改为每次攻击独立掷骰，不再整场必中） =====
         pet_damage_mult = effects.get("pet_damage_mult", 0)
         if pet_damage_mult > 0:
-            pet_damage = int(attacker.atk * pet_damage_mult)
-            pet_damage = cls.apply_damage_reduction(pet_damage, defender.defense)
-            final_damage += pet_damage
-            logs.append(f"🐾 {attacker.name} 的灵兽发起协同攻击，造成额外 {pet_damage} 点伤害！")
+            try:
+                pet_rate = float(effects.get("pet_coop_rate", 0.2) or 0.2)
+            except (TypeError, ValueError):
+                pet_rate = 0.2
+            if random.random() < max(0.0, min(1.0, pet_rate)):
+                pet_damage = int(attacker.atk * pet_damage_mult)
+                pet_damage = cls.apply_damage_reduction(pet_damage, effective_defense)
+                final_damage += pet_damage
+                logs.append(f"🐾 {attacker.name} 的灵兽发起协同攻击，造成额外 {pet_damage} 点伤害！")
         # ==========================
 
         return final_damage, logs, heal_amount
@@ -350,8 +373,22 @@ class CombatManager:
             
             b_dmg, b_logs, b_heal = cls._execute_attack(boss, player)
             player.hp -= b_dmg
+            # v3.57.2 修复：Boss 吸血返回值此前被丢弃，日志与实际血量不一致
+            if b_heal > 0:
+                boss.hp = min(boss.max_hp, boss.hp + b_heal)
+                combat_log.append(f"🩸 {boss.name} 回复了 {b_heal} 点气血")
             combat_log.extend(b_logs)
             combat_log.append(f"{player.name} 剩余 HP: {max(0, player.hp)}")
+
+            # v3.57.2 修复：PVE 战斗此前不结算玩家反伤（counter_damage）
+            if player.hp > 0 and boss.hp > 0:
+                counter = (player.effects or {}).get("counter_damage", 0)
+                if counter > 0:
+                    reflect_dmg = int(b_dmg * (counter / 100))
+                    if reflect_dmg > 0:
+                        boss.hp -= reflect_dmg
+                        combat_log.append(f"🛡️ {player.name} 触发反伤，反弹 {reflect_dmg} 点伤害！")
+                        combat_log.append(f"{boss.name} 剩余 HP: {max(0, boss.hp)}")
             combat_log.append("")
             
         if boss.hp <= 0:

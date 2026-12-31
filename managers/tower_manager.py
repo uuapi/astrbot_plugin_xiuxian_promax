@@ -143,7 +143,14 @@ class TowerManager:
             effects = em.get_combat_effects(player)
         except Exception:
             effects = {}
-        element = cm.get_element_from_name(player.main_technique) or cm.get_element_from_name(player.weapon)
+        element = ""
+        try:
+            if self.config_manager and hasattr(self.config_manager, "get_item_element"):
+                element = (self.config_manager.get_item_element(player.main_technique)
+                           or self.config_manager.get_item_element(player.weapon) or "")
+        except Exception:
+            element = ""
+        element = element or cm.get_element_from_name(player.main_technique) or cm.get_element_from_name(player.weapon)
 
         player_stats = CombatStats(
             user_id=uid,
@@ -178,6 +185,13 @@ class TowerManager:
                 await self.db.ext.syscfg_adjust_number(self._challenge_key(uid), -1)
                 return False, "⚠️ 层数记录刚刚被推进，请稍后再挑战。", False
 
+            try:
+                from .pet_manager import PetManager
+                pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(uid)
+                if pet_gold > 0:
+                    gold_reward = int(gold_reward * (1 + pet_gold))
+            except Exception:
+                pass
             await self.db.add_player_exp(uid, exp_reward)
             await self.db.add_player_gold(uid, gold_reward)
 
@@ -244,6 +258,13 @@ class TowerManager:
         exp_reward, gold_reward = self._floor_rewards(best)
         exp_reward = int(exp_reward * self.SWEEP_RATE)
         gold_reward = int(gold_reward * self.SWEEP_RATE)
+        try:
+            from .pet_manager import PetManager
+            pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(uid)
+            if pet_gold > 0:
+                gold_reward = int(gold_reward * (1 + pet_gold))
+        except Exception:
+            pass
         await self.db.add_player_exp(uid, exp_reward)
         await self.db.add_player_gold(uid, gold_reward)
 

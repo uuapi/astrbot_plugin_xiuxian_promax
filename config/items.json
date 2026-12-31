@@ -588,7 +588,7 @@
     }
   },
   "1053": {
-    "name": "混沌丹",
+    "name": "混沌丹·古",
     "type": "丹药",
     "rank": "黄阶",
     "shop_weight": 999,
@@ -1595,7 +1595,7 @@
     "physical_damage": 100
   },
   "1139": {
-    "name": "噬魂丹",
+    "name": "噬魂丹·古",
     "type": "丹药",
     "rank": "天阶",
     "shop_weight": 1,
@@ -1651,7 +1651,7 @@
     "physical_damage": 30
   },
   "1144": {
-    "name": "混元丹",
+    "name": "混元丹·古",
     "type": "丹药",
     "rank": "玄阶",
     "shop_weight": 990,
@@ -5545,7 +5545,7 @@
     "physical_damage": 19
   },
   "1484": {
-    "name": "长生丹",
+    "name": "长生丹·古",
     "type": "丹药",
     "rank": "地阶",
     "shop_weight": 900,
@@ -17239,7 +17239,7 @@
     }
   },
   "10006": {
-    "name": "凝神丹",
+    "name": "凝神丹·古",
     "type": "丹药",
     "rank": "黄阶",
     "shop_weight": 0,

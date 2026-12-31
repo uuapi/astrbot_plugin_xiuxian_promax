@@ -242,9 +242,15 @@ class PillHandler:
         if price > 0:
             info_lines.append(f"价格：{price} 灵石")
 
-        # 效果描述
+        # 效果描述（无 effect_type 的突破丹/修为丹/legacy 丹药也显示）
         effect_type = pill_data.get('effect_type', '')
-        if effect_type:
+        subtype = pill_data.get('subtype', '')
+        has_effect = bool(
+            effect_type or subtype or pill_data.get('effect')
+            or pill_data.get('exp_gain') is not None
+            or pill_data.get('breakthrough_bonus') is not None
+        )
+        if has_effect:
             info_lines.append("\n【效果】")
             info_lines.append(self._get_effect_description(pill_data))
 
@@ -281,6 +287,16 @@ class PillHandler:
 
         elif subtype == "resurrection":
             lines.append("  抵消一次死亡，复活后属性减半")
+
+        elif subtype in ("breakthrough", "breakthrough_boost"):
+            bonus = pill_data.get('breakthrough_bonus', 0)
+            if bonus:
+                lines.append(f"  突破成功率：+{int(float(bonus) * 100)}%")
+            target = pill_data.get('target_level_index')
+            if target is not None:
+                lines.append(f"  目标境界等级：{target}")
+            if not lines:
+                lines.append("  辅助突破境界")
 
         elif effect_type == "temporary":
             duration = pill_data.get('duration_minutes', 0)
@@ -340,5 +356,22 @@ class PillHandler:
                     lines.append("  瞬间恢复灵气至满")
                 else:
                     lines.append(f"  瞬间恢复灵气：{restore}")
+
+        if not lines:
+            effect = pill_data.get('effect')
+            if isinstance(effect, dict) and effect:
+                label_map = {
+                    "add_experience": "增加修为", "add_hp": "恢复气血", "add_mp": "恢复灵气",
+                    "add_attack": "物伤", "add_defense": "物防", "add_physical_damage": "物伤",
+                    "add_magic_damage": "法伤", "add_physical_defense": "物防",
+                    "add_magic_defense": "法防", "add_mental_power": "精神力",
+                    "add_lifespan": "寿命", "add_max_hp": "气血上限",
+                }
+                for k, v in effect.items():
+                    label = label_map.get(k, k)
+                    if isinstance(v, (int, float)):
+                        lines.append(f"  {label}：{v:+d}" if isinstance(v, int) else f"  {label}：{v:+g}")
+                    else:
+                        lines.append(f"  {label}：{v}")
 
         return "\n".join(lines) if lines else "  特殊效果"

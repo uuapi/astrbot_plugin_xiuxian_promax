@@ -76,7 +76,7 @@ class PlayerHandler:
             },
             "08-15": {
                 "name": "太阴盛会", "desc": "月圆之夜，太阴之精最盛，适合吸收月华修炼。",
-                "gold": 5000, "exp": 5000, "item": "九叶灵芝", "item_count": 1
+                "gold": 5000, "exp": 5000, "item": "空间石", "item_count": 1
             },
             "09-09": {
                 "name": "重阳飞升日", "desc": "登高望远，触摸天门，各大宗门发放试炼奖励。",
@@ -92,7 +92,7 @@ class PlayerHandler:
             },
             "12-22": {
                 "name": "阴极冬至", "desc": "阴极之至，阳气始生，天道赐下纯阳之气助你突破。",
-                "gold": 4200, "exp": 4200, "item": "天阶·混元道果", "item_count": 1
+                "gold": 4200, "exp": 4200, "item": "护体符", "item_count": 1
             },
             "12-25": {
                 "name": "瑞雪丰年", "desc": "天降祥瑞，灵石矿脉爆发，万物生机盎然。",
@@ -858,6 +858,12 @@ class PlayerHandler:
 
         await self.db.delete_player_cascade(player.user_id)
         await self.db.ext.set_system_config(key, str(now))
+        # 称号：弃道重修计数（角色已删除，计数保留，新角色查询称号时 sync 补发）
+        try:
+            from ..managers.title_hooks import TitleHooks
+            await TitleHooks(self.db).bump(player, "rebirth")
+        except Exception:
+            pass
 
         yield event.plain_result(
             "💀 你选择了弃道重修，旧生一切化为尘埃。\n"

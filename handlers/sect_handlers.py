@@ -5,6 +5,7 @@ from astrbot.api.all import At
 from ..managers.sect_manager import SectManager
 from ..data.data_manager import DataBase
 from ..models_extended import UserStatus
+from .utils import extract_at_target, extract_command_args
 
 class SectHandlers:
     def __init__(self, db: DataBase, sect_mgr: SectManager, config_manager=None):
@@ -113,14 +114,9 @@ class SectHandlers:
     async def handle_kick_member(self, event: AstrMessageEvent, target: str):
         """踢出宗门成员"""
         user_id = event.get_sender_id()
-        target_id = None
-        for component in event.message_obj.message:
-            if isinstance(component, At):
-                target_id = str(component.qq)
-                break
-        
-        if not target_id:
-            if target.isdigit(): target_id = target
+        target_id = extract_at_target(event, target)
+        if not target_id and target.isdigit():
+            target_id = target
         
         if not target_id:
             yield event.plain_result("❌ 请指定要踢出的成员（At或输入ID）")
@@ -132,15 +128,9 @@ class SectHandlers:
     async def handle_transfer(self, event: AstrMessageEvent, target: str):
         """宗主传位"""
         user_id = event.get_sender_id()
-        target_id = None
-        for component in event.message_obj.message:
-            if isinstance(component, At):
-                target_id = str(component.qq)
-                break
-        
+        target_id = extract_at_target(event, target)
         if not target_id and target.isdigit():
-             target_id = target
-             
+            target_id = target
         if not target_id:
             yield event.plain_result("❌ 请指定传位目标（At或输入ID）")
             return
@@ -151,15 +141,9 @@ class SectHandlers:
     async def handle_position_change(self, event: AstrMessageEvent, target: str, position: int):
         """职位变更"""
         user_id = event.get_sender_id()
-        target_id = None
-        for component in event.message_obj.message:
-            if isinstance(component, At):
-                target_id = str(component.qq)
-                break
-        
+        target_id = extract_at_target(event, target)
         if not target_id and target.isdigit():
-             target_id = target
-             
+            target_id = target
         if not target_id:
             yield event.plain_result("❌ 请指定目标（At或输入ID）")
             return
@@ -192,13 +176,7 @@ class SectHandlers:
             yield event.plain_result("❌ 当前没有宗门大比活动。")
             return
             
-        target_id = None
-        for component in event.message_obj.message:
-            if isinstance(component, At):
-                target_id = str(component.qq)
-                break
-        if not target_id and target.strip().lstrip("@").isdigit():
-            target_id = target.strip().lstrip("@")
+        target_id = extract_at_target(event, target)
 
         if not target_id or target_id == user_id:
             yield event.plain_result("❌ 请使用 @某人 指定你的对手，且不能挑战自己。")
@@ -258,7 +236,9 @@ class SectHandlers:
         # 用法：/大比切磋 @人 剑 —— 双方均按盲选职业倍率重算攻击（被克方无感知，是"盲"选）
         CLASS_MULT = {"剑修": 1.5, "魔修": 1.3, "佛修": 0.6}
         note_msg = ""
-        picked = (target or "").strip()
+        _full_args = extract_command_args(event, target, "大比切磋")
+        _tokens = _full_args.split()
+        picked = _tokens[-1] if _tokens and _tokens[-1] in ("剑修", "剑", "魔修", "魔", "佛修", "佛") else (target or "").strip()
         if picked in ("剑修", "剑", "魔修", "魔", "佛修", "佛"):
             picked = {"剑": "剑修", "魔": "魔修", "佛": "佛修"}.get(picked, picked)
             base1 = cm.calculate_atk(p1_stats.exp, 0, 0, 0, 0, "灵修")
@@ -301,10 +281,14 @@ class SectHandlers:
             yield event.plain_result(f"{log}\n\n🏆 你赢下了这场大比！{extra_msg}\n(今日剩余次数：{3 - (count + 1)})")
             
         elif result["winner"] == target_id:
-            # 被挑战者胜
-            extra_msg = await self.sect_mgr.record_battle_result(target_id, is_winner=True)
+            # 被挑战者胜（v3.57.2：防守方每日奖励限 3 次，防小号刷贡献）
+            def_key = f"sect_battle_def_{target_id}_{time.strftime('%Y%m%d')}"
+            if await self.db.ext.syscfg_claim_slot(def_key, 3):
+                extra_msg = await self.sect_mgr.record_battle_result(target_id, is_winner=True)
+            else:
+                extra_msg = "\n（对方今日防守奖励已达上限）"
             await self.sect_mgr.record_battle_result(user_id, is_winner=False) # 败者保底
-            yield event.plain_result(f"{log}\n\n💀 你输掉了这场大比...对方获得了荣誉。\n(今日剩余次数：{3 - (count + 1)})")
+            yield event.plain_result(f"{log}\n\n💀 你输掉了这场大比...对方获得了荣誉。{extra_msg}\n(今日剩余次数：{3 - (count + 1)})")
             
         else:
             # 平局

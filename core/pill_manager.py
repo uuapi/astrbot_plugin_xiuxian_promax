@@ -105,6 +105,23 @@ class PillManager:
                 has_changes = True
                 logger.info(f"玩家 {player.user_id} 的丹药效果 {effect.get('pill_name')} 已过期")
 
+        # 同名临时效果去重（保留剩余时间最长的一条），清理历史重复叠加
+        dedup = {}
+        order = []
+        for eff in updated_effects:
+            pname = eff.get("pill_name")
+            if not pname:
+                order.append(eff)
+                continue
+            if pname not in dedup:
+                dedup[pname] = eff
+                order.append(pname)
+            elif int(eff.get("expiry_time", 0) or 0) > int(dedup[pname].get("expiry_time", 0) or 0):
+                dedup[pname] = eff
+        if any(not isinstance(x, str) for x in order) or len(dedup) != len([e for e in updated_effects if e.get("pill_name")]):
+            has_changes = True
+        updated_effects = [x if not isinstance(x, str) else dedup[x] for x in order]
+
         if has_changes or len(updated_effects) != len(effects):
             player.set_active_pill_effects(updated_effects)
             await self.db.update_player_fields(
@@ -153,8 +170,13 @@ class PillManager:
                 f"💡 通过 /闭关 /历练 提升修为后 /突破 提高境界"
             )
 
-        effect_type = pill_data.get("effect_type", "instant")
+        # v3.57.2 修复：不再默认 instant——legacy 药力丹（无 effect_type、仅 effect/add_* 字段）
+        # 此前被 instant 分支截胡，服用后毫无效果却扣丹
+        effect_type = pill_data.get("effect_type", "")
         subtype = pill_data.get("subtype", "")
+        is_legacy = ("effect" in pill_data) or any(
+            str(k).startswith("add_") for k in pill_data.keys()
+        )
 
         if subtype == "breakthrough":
             return False, f"【{pill_name}】是破境丹，只能在突破时使用！"
@@ -197,12 +219,15 @@ class PillManager:
             elif effect_type == "permanent":
                 result = await self._use_permanent_pill(player, pill_name, pill_data)
             elif effect_type == "instant":
-                result = await self._use_instant_pill(player, pill_name, pill_data)
-            elif "effect" in pill_data or any(k.startswith("add_") for k in pill_data.keys()):
+                if is_legacy and "spiritual_qi_restore" not in pill_data and "blood_qi_restore" not in pill_data and not pill_data.get("resets_permanent_pills") and not pill_data.get("blocks_next_debuff"):
+                    result = await self._use_legacy_pill(player, pill_name, pill_data)
+                else:
+                    result = await self._use_instant_pill(player, pill_name, pill_data)
+            elif is_legacy:
                 # legacy 丹药（items.json 中 type=丹药，effect 字段直接含 add_xxx）
                 result = await self._use_legacy_pill(player, pill_name, pill_data)
             else:
-                return False, f"未知的丹药类型：{effect_type}"
+                return False, f"未知的丹药类型：{effect_type or '未配置'}"
 
             if not result[0]:
                 return result
@@ -406,7 +431,11 @@ class PillManager:
             if key in pill_data:
                 effect[key] = pill_data[key]
 
-        effects = player.get_active_pill_effects()
+        # v3.57.2 修复：同名临时丹不重复叠加——再次服用刷新持续时间
+        effects = [
+            e for e in player.get_active_pill_effects()
+            if e.get("pill_name") != pill_name
+        ]
         effects.append(effect)
         player.set_active_pill_effects(effects)
 
@@ -449,9 +478,11 @@ class PillManager:
     async def _use_permanent_pill(self, player: Player, pill_name: str, pill_data: dict) -> Tuple[bool, str]:
         """使用永久属性丹药"""
         permanent_gains = player.get_permanent_pill_gains()
+        if not isinstance(permanent_gains, dict):
+            permanent_gains = {}
         level_key = f"level_{player.level_index}"
 
-        if level_key not in permanent_gains:
+        if not isinstance(permanent_gains.get(level_key), dict):
             permanent_gains[level_key] = {
                 "physical_damage": 0, "magic_damage": 0,
                 "physical_defense": 0, "magic_defense": 0,
@@ -459,7 +490,18 @@ class PillManager:
                 "max_spiritual_qi": 0, "max_blood_qi": 0,
             }
 
+        # v3.57.2 修复：30% 上限的基数改为"该境界累计基础属性"（初始属性 + 各层突破增量），
+        # 原实现取当前层突破增量（炼气一层为 0），导致正向增益被截为 0/极小、高价值丹变废
         base_attrs = self._get_base_attributes_for_level(player, player.level_index)
+
+        limit_bonus = 0.0
+        for _entry in permanent_gains.values():
+            if isinstance(_entry, dict):
+                try:
+                    limit_bonus += float(_entry.get("base_attribute_limit_increase", 0) or 0)
+                except (TypeError, ValueError):
+                    pass
+        limit_bonus = max(0.0, limit_bonus)
 
         attr_mapping = {
             "physical_damage_gain": ("physical_damage", "物伤"),
@@ -474,51 +516,94 @@ class PillManager:
 
         gains_applied = {}
         gains_blocked = {}
+        requested_positive = False
+        positive_applied = False
 
         for gain_key, (attr_key, attr_name) in attr_mapping.items():
             if gain_key not in pill_data:
                 continue
 
-            gain = pill_data[gain_key]
+            gain = int(pill_data[gain_key])
             if gain == 0:
                 continue
-
             if gain > 0:
-                current_gain = permanent_gains[level_key].get(attr_key, 0)
-                base_value = base_attrs.get(attr_key, 100)
-                limit = base_value * 0.3
+                requested_positive = True
+                current_gain = int(permanent_gains[level_key].get(attr_key, 0) or 0)
+                base_value = max(100, int(base_attrs.get(attr_key, 100) or 0))
+                limit = base_value * 0.3 * (1 + limit_bonus)
 
                 if current_gain >= limit:
                     gains_blocked[attr_name] = f"已达上限({limit:.0f})"
                     continue
 
-                actual_gain = min(gain, limit - current_gain)
-                if actual_gain < gain:
-                    gains_blocked[attr_name] = f"部分受限(+{actual_gain:.0f}/{gain})"
+                actual_int = int(min(gain, limit - current_gain))
+                if actual_int <= 0:
+                    gains_blocked[attr_name] = f"已达上限({limit:.0f})"
+                    continue
+                if actual_int < gain:
+                    gains_blocked[attr_name] = f"部分受限(+{actual_int}/{gain})"
 
-                # v3.52.8：追踪值与实际生效值同步取整——原 float 累加会略大于实际
-                # int 生效值，导致 30% 封顶提前误触发
-                permanent_gains[level_key][attr_key] += int(actual_gain)
-                setattr(player, attr_key, getattr(player, attr_key) + int(actual_gain))
-                gains_applied[attr_name] = int(actual_gain)
+                permanent_gains[level_key][attr_key] = current_gain + actual_int
+                setattr(player, attr_key, getattr(player, attr_key) + actual_int)
+                gains_applied[attr_name] = actual_int
+                positive_applied = True
             else:
-                permanent_gains[level_key][attr_key] += int(gain)
-                setattr(player, attr_key, getattr(player, attr_key) + int(gain))
-                gains_applied[attr_name] = int(gain)
+                permanent_gains[level_key][attr_key] = int(permanent_gains[level_key].get(attr_key, 0) or 0) + gain
+                setattr(player, attr_key, getattr(player, attr_key) + gain)
+                gains_applied[attr_name] = gain
 
         if "cultivation_multiplier" in pill_data:
-            cult_mult = pill_data["cultivation_multiplier"]
-            if "cultivation_multiplier" not in permanent_gains[level_key]:
-                permanent_gains[level_key]["cultivation_multiplier"] = 0
-            permanent_gains[level_key]["cultivation_multiplier"] += cult_mult
-            gains_applied["修炼速度"] = f"{cult_mult:+.0%}"
+            cult_mult = float(pill_data["cultivation_multiplier"])
+            if cult_mult != 0:
+                permanent_gains[level_key]["cultivation_multiplier"] = float(
+                    permanent_gains[level_key].get("cultivation_multiplier", 0) or 0
+                ) + cult_mult
+                gains_applied["修炼速度"] = f"{cult_mult:+.0%}"
+                if cult_mult > 0:
+                    positive_applied = True
+                    requested_positive = True
+
+        # v3.57.2：永久四维倍率（伐体丹等）此前完全未写入/未消费
+        for mult_key, label in (
+            ("physical_damage_multiplier", "物伤倍率"),
+            ("magic_damage_multiplier", "法伤倍率"),
+            ("physical_defense_multiplier", "物防倍率"),
+            ("magic_defense_multiplier", "法防倍率"),
+        ):
+            if mult_key in pill_data:
+                mult = float(pill_data[mult_key])
+                if mult != 0:
+                    permanent_gains[level_key][mult_key] = float(
+                        permanent_gains[level_key].get(mult_key, 0) or 0
+                    ) + mult
+                    gains_applied[label] = f"{mult:+.0%}"
+                    if mult > 0:
+                        positive_applied = True
+                        requested_positive = True
+
+        # v3.57.2：洗髓丹/易筋丹——永久提高基础属性丹药上限百分比
+        if "base_attribute_limit_increase" in pill_data:
+            inc = float(pill_data["base_attribute_limit_increase"])
+            if inc != 0:
+                permanent_gains[level_key]["base_attribute_limit_increase"] = float(
+                    permanent_gains[level_key].get("base_attribute_limit_increase", 0) or 0
+                ) + inc
+                gains_applied["基础属性上限"] = f"+{inc:.0%}"
+                positive_applied = True
+                requested_positive = True
 
         if "death_protection_multiplier" in pill_data:
-            death_mult = pill_data["death_protection_multiplier"]
-            if "death_protection_multiplier" not in permanent_gains[level_key]:
-                permanent_gains[level_key]["death_protection_multiplier"] = 1.0
-            permanent_gains[level_key]["death_protection_multiplier"] *= death_mult
+            death_mult = float(pill_data["death_protection_multiplier"])
+            permanent_gains[level_key]["death_protection_multiplier"] = float(
+                permanent_gains[level_key].get("death_protection_multiplier", 1.0) or 1.0
+            ) * death_mult
             gains_applied["突破死亡概率"] = f"降低{(1 - death_mult) * 100:.0f}%"
+            positive_applied = True
+            requested_positive = True
+
+        if requested_positive and not positive_applied and gains_applied:
+            # 正向增益全部已达上限，只剩负面减益：不扣丹、不生效
+            return False, "该丹药的正向增益已达上限，服用只会承受负面效果，已为你保留丹药。"
 
         if not gains_applied:
             return False, "该丹药的所有属性增益都已达到上限，无法使用！"
@@ -553,7 +638,7 @@ class PillManager:
         msg_parts = [f"✨ 服用【{pill_name}】成功！", "━━━━━━━━━━━━━━━", "💪 永久增益："]
         for attr_name, value in gains_applied.items():
             if isinstance(value, int):
-                msg_parts.append(f"  {attr_name} +{value}")
+                msg_parts.append(f"  {attr_name} +{value}" if value >= 0 else f"  {attr_name} {value}")
             else:
                 msg_parts.append(f"  {attr_name} {value}")
 
@@ -569,7 +654,13 @@ class PillManager:
 
     async def _use_instant_pill(self, player: Player, pill_name: str, pill_data: dict) -> Tuple[bool, str]:
         """使用瞬间效果丹药"""
-        msg_parts = [f"✨ 服用【{pill_name}】成功！", "━━━━━━━━━━━━━━━"]
+        # v3.57.2 修复：无效状态（已有护盾/无永久增益可重置/灵修服体修专用丹）不得白扣丹药
+        if pill_data.get("resets_permanent_pills"):
+            _gains = player.get_permanent_pill_gains()
+            if not _gains:
+                return False, "当前没有可重置的永久增益，无需服用（未消耗丹药）。"
+        if pill_data.get("blocks_next_debuff") and player.has_debuff_shield:
+            return False, "定魂护盾已存在，无需重复使用（未消耗丹药）。"
 
         energy_restore = None
         energy_label = "灵气"
@@ -587,6 +678,11 @@ class PillManager:
                 energy_label = "气血"
                 current_energy = player.blood_qi
                 max_energy = player.max_blood_qi
+
+        if energy_restore is None and not pill_data.get("resets_permanent_pills") and not pill_data.get("blocks_next_debuff"):
+            return False, f"【{pill_name}】对当前修炼类型没有可用效果（体修专用丹药），未消耗丹药。"
+
+        msg_parts = [f"✨ 服用【{pill_name}】成功！", "━━━━━━━━━━━━━━━"]
 
         if energy_restore is not None:
             if energy_restore == -1:
@@ -620,11 +716,8 @@ class PillManager:
                 msg_parts.append("ℹ️ 当前没有可重置的永久增益")
 
         if pill_data.get("blocks_next_debuff"):
-            if player.has_debuff_shield:
-                msg_parts.append("🛡️ 定魂护盾已存在，无需重复使用")
-            else:
-                player.has_debuff_shield = True
-                msg_parts.append("🛡️ 获得定魂护盾：下一次负面效果将被抵消")
+            player.has_debuff_shield = True
+            msg_parts.append("🛡️ 获得定魂护盾：下一次负面效果将被抵消")
 
         inventory = player.get_pills_inventory()
         inventory[pill_name] -= 1
@@ -658,27 +751,36 @@ class PillManager:
         return True, "\n".join(msg_parts)
 
     def _get_base_attributes_for_level(self, player: Player, level_index: int) -> dict:
-        """获取当前境界的基础属性"""
+        """获取该境界累计基础属性（初始属性 + 1~当前层突破增量之和）"""
         level_data = self.config_manager.get_level_data(player.cultivation_type)
         if not level_data:
             level_data = self.config_manager.level_data
+        if not level_data:
+            level_data = []
 
-        if level_data:
-            level_index = min(level_index, len(level_data) - 1)
-            level_config = level_data[level_index]
-        else:
-            level_config = {}
-
-        return {
-            "physical_damage": level_config.get("breakthrough_physical_damage_gain", 10),
-            "magic_damage": level_config.get("breakthrough_magic_damage_gain", 10),
-            "physical_defense": level_config.get("breakthrough_physical_defense_gain", 5),
-            "magic_defense": level_config.get("breakthrough_magic_defense_gain", 5),
-            "mental_power": level_config.get("breakthrough_mental_power_gain", 100),
-            "lifespan": level_config.get("breakthrough_lifespan_gain", 100),
-            "max_spiritual_qi": level_config.get("breakthrough_spiritual_qi_gain", 100),
-            "max_blood_qi": level_config.get("breakthrough_blood_qi_gain", 100),
+        base = {
+            "physical_damage": 10,
+            "magic_damage": 10,
+            "physical_defense": 5,
+            "magic_defense": 5,
+            "mental_power": 100,
+            "lifespan": 100,
+            "max_spiritual_qi": 1000,
+            "max_blood_qi": 0,
         }
+        if level_data:
+            idx = max(0, min(int(level_index), len(level_data) - 1))
+            for i in range(1, idx + 1):
+                lc = level_data[i] or {}
+                base["physical_damage"] += int(lc.get("breakthrough_physical_damage_gain", 0) or 0)
+                base["magic_damage"] += int(lc.get("breakthrough_magic_damage_gain", 0) or 0)
+                base["physical_defense"] += int(lc.get("breakthrough_physical_defense_gain", 0) or 0)
+                base["magic_defense"] += int(lc.get("breakthrough_magic_defense_gain", 0) or 0)
+                base["mental_power"] += int(lc.get("breakthrough_mental_power_gain", 0) or 0)
+                base["lifespan"] += int(lc.get("breakthrough_lifespan_gain", 0) or 0)
+                base["max_spiritual_qi"] += int(lc.get("breakthrough_spiritual_qi_gain", 0) or 0)
+                base["max_blood_qi"] += int(lc.get("breakthrough_blood_qi_gain", 0) or 0)
+        return base
 
     async def handle_resurrection(self, player: Player) -> bool:
         """处理玩家死亡时的回生丹效果"""
@@ -730,10 +832,17 @@ class PillManager:
             "cultivation_speed": 1.0,
         }
 
+        seen_pills = set()
         for effect in effects:
             expiry_time = effect.get("expiry_time", 0)
             if expiry_time > 0 and current_time >= expiry_time:
                 continue
+            # v3.57.2：兼容历史存档里同名重复的临时效果（只取一份，不再无限叠加）
+            _pname = effect.get("pill_name")
+            if _pname:
+                if _pname in seen_pills:
+                    continue
+                seen_pills.add(_pname)
             if "physical_damage_multiplier" in effect:
                 multipliers["physical_damage"] += effect["physical_damage_multiplier"]
             if "magic_damage_multiplier" in effect:
@@ -746,14 +855,28 @@ class PillManager:
                 multipliers["cultivation_speed"] += effect["cultivation_multiplier"]
 
         permanent_gains = player.get_permanent_pill_gains()
-        level_key = f"level_{player.level_index}"
-        if level_key in permanent_gains:
-            level_gains = permanent_gains[level_key]
+        if not isinstance(permanent_gains, dict):
+            permanent_gains = {}
+        # v3.57.2 修复：永久加成遍历全部境界条目（原实现只读当前 level_key，突破后永久
+        # 修炼速度/四维倍率凭空消失），并接入永久四维倍率（伐体丹等）
+        for level_gains in permanent_gains.values():
+            if not isinstance(level_gains, dict):
+                continue
+            for key in ("physical_damage_multiplier", "magic_damage_multiplier",
+                        "physical_defense_multiplier", "magic_defense_multiplier"):
+                if key in level_gains:
+                    try:
+                        multipliers[key] += float(level_gains[key] or 0)
+                    except (TypeError, ValueError):
+                        pass
             if "cultivation_multiplier" in level_gains:
-                multipliers["cultivation_speed"] += level_gains["cultivation_multiplier"]
+                try:
+                    multipliers["cultivation_speed"] += float(level_gains["cultivation_multiplier"] or 0)
+                except (TypeError, ValueError):
+                    pass
 
         for key in multipliers:
-            multipliers[key] = max(0.0, multipliers[key])
+            multipliers[key] = max(0.0, min(20.0, multipliers[key]))
 
         return multipliers
 
@@ -920,8 +1043,10 @@ class PillManager:
             "max_blood_qi",
         ]
 
-        changed = False
+        changed = bool(permanent_gains)
         for gain in permanent_gains.values():
+            if not isinstance(gain, dict):
+                continue
             for attr_key in attr_keys:
                 value = gain.get(attr_key, 0)
                 if value:

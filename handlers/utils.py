@@ -24,7 +24,7 @@ BUSY_STATE_ALLOWED_COMMANDS = [
     
     # 收菜与领奖（不打架，纯收益）
     CMD_CHECK_IN, "签到", "领取利息", "洞天收取", "收获", "灵眼收取", 
-    "领取任务奖励", "完成悬赏", "完成探索", "完成历练", "完成宗门任务",
+    "领取任务奖励", "完成悬赏", "完成秘境探索", "完成历练", "完成宗门任务",
     
     # 榜单与状态
     "任务榜", "悬赏状态", "历练状态", "境界排行", "战力排行", "灵石排行", "宗门排行", "存款排行", "贡献排行", "传承排行",
@@ -105,6 +105,65 @@ def player_required(func: Callable[..., Coroutine[any, any, AsyncGenerator[any, 
     return wrapper
 
 
+def extract_at_target(event, arg: str = "") -> str:
+    """统一 @目标 解析：At 组件 > CQ 码 > 纯数字；排除发送者与机器人自身"""
+    from astrbot.api.all import At
+    try:
+        sender_id = str(event.get_sender_id())
+    except Exception:
+        sender_id = ""
+    bot_ids = set()
+    try:
+        sid = getattr(event, "get_self_id", None)
+        if callable(sid):
+            v = sid()
+            if v:
+                bot_ids.add(str(v))
+    except Exception:
+        pass
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj:
+        for comp in (getattr(msg_obj, "message", None) or []):
+            if isinstance(comp, At):
+                for attr in ("qq", "target", "uin"):
+                    v = getattr(comp, attr, None)
+                    if v and str(v) != sender_id and str(v) not in bot_ids:
+                        return str(v)
+    if arg:
+        import re
+        cleaned = str(arg).strip()
+        cq = re.search(r"\[CQ:at,qq=(\d{5,})\]", cleaned)
+        if cq and cq.group(1) != sender_id and cq.group(1) not in bot_ids:
+            return cq.group(1)
+        c2 = cleaned.lstrip("@").strip()
+        if c2.isdigit() and len(c2) >= 5 and c2 != sender_id and c2 not in bot_ids:
+            return c2
+    return ""
+
+
+def extract_command_args(event, fallback: str = "", command=None) -> str:
+    """从事件原始消息提取完整指令参数（兼容 AstrBot 普通参数只注入首个 token）。
+    command 可传字符串或候选指令名列表；若原始消息不含指令名则原样返回。"""
+    fb = (fallback or "").strip()
+    try:
+        raw = (event.get_message_str() or "").strip()
+    except Exception:
+        raw = ""
+    if not raw:
+        return fb
+    raw = raw.replace("　", " ").strip().lstrip("/#!！").strip()
+    if command:
+        names = [command] if isinstance(command, str) else list(command)
+        # 长名优先，避免短前缀误剥
+        for cmd in sorted(names, key=len, reverse=True):
+            if raw.startswith(cmd):
+                raw = raw[len(cmd):].strip()
+                break
+    if not raw:
+        return fb
+    return raw
+
+
 def _is_command_allowed(message_text: str, allowed_commands: list) -> bool:
     """检查命令是否在允许列表中（v3.56.0：改为精确匹配指令名，避免
     「储物戒」「押镖」等白名单前缀放行同前缀的其他指令）"""
@@ -139,7 +198,7 @@ async def _check_loan_status(db, player: Player) -> dict:
             try:
                 # 重新检查贷款状态
                 loan = await db.ext.get_active_loan(player.user_id)
-                if not loan or loan["status"] != "active":
+                if not loan or loan["status"] not in ("active", "overdue"):
                     await db.conn.rollback()
                     return None
                 

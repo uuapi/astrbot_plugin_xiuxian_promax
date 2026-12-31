@@ -44,8 +44,11 @@ class SpiritFarmHandlers:
                     if not rows:
                         rows.append(("（空地）", "可种植"))
                     season_rows = []
-                    if hasattr(self.mgr, "get_current_season"):
-                        season_rows.append(("当前季节", f"{self.mgr.get_current_season()['icon']} {self.mgr.get_current_season()['name']}"))
+                    try:
+                        season = self.mgr.get_current_season()
+                        season_rows.append(("当前季节", f"{season['icon']} {season['name']}"))
+                    except Exception:
+                        pass
                     card_path = await render_card_async(
                         "spirit",
                         f"我的灵田 Lv.{farm['level']}",
@@ -89,23 +92,38 @@ class SpiritFarmHandlers:
             )
             return
         
-        # 解析数量后缀
+        # v3.57.2：AstrBot 只把第一个 token 绑定到 herb_name，需从完整消息文本取回数量
         import re
-        # 支持两种格式：灵草6 或 灵草 6
-        match = re.match(r"(.*?)(\d+)$", herb_name.strip())
+        raw_text = ""
+        try:
+            raw_text = (event.get_message_str() or "").strip()
+        except Exception:
+            raw_text = (getattr(event, "message_str", "") or "").strip()
+        raw_text = raw_text.lstrip("/").lstrip("#").strip()
+        arg_text = herb_name.strip()
+        if raw_text:
+            tokens = raw_text.split(None, 1)
+            if len(tokens) == 2:
+                # 去掉指令名（如「种植」）后的完整参数
+                cmd_name = tokens[0]
+                if cmd_name in ("种植", "种"):
+                    arg_text = tokens[1].strip()
+                elif not arg_text:
+                    arg_text = tokens[1].strip()
+
+        # 解析数量后缀：支持 灵草6 / 灵草 6 / 灵草 6 6（多 token 形式）
+        match = re.match(r"(.*?)(\d+)$", arg_text)
         if match:
             name = match.group(1).strip()
             count = int(match.group(2))
             count = max(1, count)  # 至少种植1株
         else:
-            # 检查是否有空格分隔的数量
-            parts = herb_name.strip().split()
-            if len(parts) == 2 and parts[1].isdigit():
-                name = parts[0].strip()
-                count = int(parts[1])
-                count = max(1, count)
+            parts = arg_text.split()
+            if len(parts) >= 2 and parts[-1].isdigit():
+                name = " ".join(parts[:-1]).strip()
+                count = max(1, int(parts[-1]))
             else:
-                name = herb_name.strip()
+                name = arg_text
                 count = 1
         
         success, msg = await self.mgr.plant_herb(player, name, count)

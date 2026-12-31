@@ -7,7 +7,7 @@ from ..data import DataBase
 from ..core import StorageRingManager
 from ..config_manager import ConfigManager
 from ..models import Player
-from .utils import player_required
+from .utils import player_required, extract_at_target, extract_command_args
 
 CMD_STORAGE_RING = "储物戒"
 CMD_STORE_ITEM = "存入"
@@ -208,25 +208,18 @@ class StorageRingHandler:
         item_name = None
         count = 1
 
-        # 从消息链中提取 At 组件和 Plain 文本
+        # 从消息链中提取 At 组件和 Plain 文本（跳过机器人与发送者自身）
+        target_id = extract_at_target(event, args) or None
         text_parts = []
         message_chain = event.message_obj.message if hasattr(event, 'message_obj') and event.message_obj else []
-        
         for comp in message_chain:
-            if isinstance(comp, At):
-                # 兼容多种At属性名
-                if target_id is None:
-                    if hasattr(comp, 'qq'):
-                        target_id = str(comp.qq)
-                    elif hasattr(comp, 'target'):
-                        target_id = str(comp.target)
-                    elif hasattr(comp, 'uin'):
-                        target_id = str(comp.uin)
-            elif isinstance(comp, Plain):
+            if isinstance(comp, Plain):
                 text_parts.append(comp.text)
 
-        # 合并文本内容并移除命令前缀
+        # 合并文本内容并移除命令前缀（若消息链无完整文本则回退到事件原始参数）
         text_content = "".join(text_parts).strip()
+        if not text_content:
+            text_content = extract_command_args(event, args, "赠予")
         for prefix in ["#赠予", "/赠予", "赠予"]:
             if text_content.startswith(prefix):
                 text_content = text_content[len(prefix):].strip()

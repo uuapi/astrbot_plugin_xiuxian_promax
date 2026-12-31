@@ -235,10 +235,35 @@ class Player:
                 total["max_spiritual_qi"] += item.spiritual_qi
                 total["max_blood_qi"] += item.blood_qi
 
-        if pill_multipliers:
-            total["physical_damage"] = int(total["physical_damage"] * pill_multipliers.get("physical_damage", 1.0))
-            total["magic_damage"] = int(total["magic_damage"] * pill_multipliers.get("magic_damage", 1.0))
-            total["physical_defense"] = int(total["physical_defense"] * pill_multipliers.get("physical_defense", 1.0))
-            total["magic_defense"] = int(total["magic_defense"] * pill_multipliers.get("magic_defense", 1.0))
+        # v3.57.2：炼器强化等级（每级 +2% 四维）纳入属性面板
+        forge_mult = 1.0
+        try:
+            _pb = json.loads(self.permanent_bonus) if self.permanent_bonus else {}
+            if isinstance(_pb, dict):
+                forge_mult = 1.0 + max(0, int(_pb.get("forge_level", 0) or 0)) * 0.02
+        except Exception:
+            forge_mult = 1.0
+
+        phys_mult = forge_mult * (pill_multipliers.get("physical_damage", 1.0) if pill_multipliers else 1.0)
+        magic_mult = forge_mult * (pill_multipliers.get("magic_damage", 1.0) if pill_multipliers else 1.0)
+        phys_def_mult = forge_mult * (pill_multipliers.get("physical_defense", 1.0) if pill_multipliers else 1.0)
+        magic_def_mult = forge_mult * (pill_multipliers.get("magic_defense", 1.0) if pill_multipliers else 1.0)
+        if forge_mult != 1.0 or pill_multipliers:
+            total["physical_damage"] = int(total["physical_damage"] * phys_mult)
+            total["magic_damage"] = int(total["magic_damage"] * magic_mult)
+            total["physical_defense"] = int(total["physical_defense"] * phys_def_mult)
+            total["magic_defense"] = int(total["magic_defense"] * magic_def_mult)
+
+        # v3.57.2：装备套装加成纳入属性面板（与 enhance_systems.EquipSetManager 同源）
+        try:
+            from .managers.enhance_systems import EquipSetManager
+            for entry in EquipSetManager(None).match_sets(self):
+                st = entry.get("stats") or {}
+                total["physical_damage"] += int(st.get("atk", 0) or 0)
+                total["magic_damage"] += int(st.get("magic", 0) or 0)
+                total["physical_defense"] += int(st.get("phys_def", 0) or 0)
+                total["magic_defense"] += int(st.get("magic_def", 0) or 0)
+        except Exception:
+            pass
 
         return total

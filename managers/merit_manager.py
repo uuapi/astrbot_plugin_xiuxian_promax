@@ -43,13 +43,18 @@ class MeritManager:
             bless_until = int(raw) if raw and raw.isdigit() else 0
         except Exception:
             pass
-        bless_left = max(0, bless_until - int(time.time())) // 3600
+        bless_sec = max(0, bless_until - int(time.time()))
+        if bless_sec > 0:
+            bless_h, bless_m = bless_sec // 3600, (bless_sec % 3600) // 60
+            bless_text = f"剩余 {bless_h} 小时 {bless_m} 分"
+        else:
+            bless_text = "未生效"
 
         lines = [
             "🪷【功德善堂】",
             "━━━━━━━━━━━━━━━",
             f"☯ 你的功德：{karma:+d}" + ("（业力缠身，多行善可消解）" if karma < 0 else ""),
-            f"🌟 天道庇佑：{'剩余 ' + str(bless_left) + ' 小时' if bless_left > 0 else '未生效'}",
+            f"🌟 天道庇佑：{bless_text}",
             "━━━━━━━━━━━━━━━",
             "【货架】（消耗功德，功德降低会影响突破加成）",
         ]

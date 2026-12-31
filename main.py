@@ -32,6 +32,7 @@ from .managers import (
     AuctionManager, EscortManager, EncounterManager, LifeSkillManager, CalamityManager
 )
 from .models_extended import UserStatus
+from .handlers.utils import extract_command_args
 
 def require_whitelist(func):
     """装饰器：检查群聊白名单权限 + 强制指令前缀（/ 或 #）+ 指令参与度埋点"""
@@ -51,7 +52,7 @@ def require_whitelist(func):
         # v3.24.0 参与度埋点（v3.25.3 修复：main.py 是顶层模块，`..` 相对导入越界，改 `.managers`）
         try:
             from .managers.game_store import GameStore
-            GameStore(self.db).note_call(getattr(func, "_cmd_label", None) or func.__name__)
+            await GameStore(self.db).note_call(getattr(func, "_cmd_label", None) or func.__name__)
         except Exception:
             pass
         async for result in func(self, event, *args, **kwargs):
@@ -419,6 +420,12 @@ class XiuXianPlugin(Star):
         from .managers.almanac_manager import AlmanacManager
         self.almanac_mgr = AlmanacManager(self.db)
         self.misc_handler.almanac_ref = self.almanac_mgr
+        # v3.57.2 修复：玩家处理器读取的灵潮/黄历引用此前未注入（恒为 None 导致加成失效）
+        try:
+            self.player_handler.almanac_ref = self.almanac_mgr
+            self.player_handler.spirit_tide_mgr = self.spirit_tide_mgr
+        except Exception:
+            pass
         self.collection_mgr = CollectionManager(self.db, self.title_mgr)
         self.ckms_mgr = CheckinMilestoneManager(self.db)
         self.season_mgr = SeasonManager(self.db)
@@ -506,6 +513,7 @@ class XiuXianPlugin(Star):
         migration_manager = MigrationManager(self.db.conn, self.config_manager)
         await migration_manager.migrate()
         await self.db.ext.ensure_system_config_table()
+        await self.db.ext.ensure_bounty_tables()
         # v3.24.0：建表完成后再补性能索引（connect 阶段表尚不存在）
         await self.db.ensure_performance_indexes()
 
@@ -566,23 +574,32 @@ class XiuXianPlugin(Star):
             return ""
 
     def _extract_at_target(self, event, arg: str = "") -> str:
-        """统一的 @目标 解析：At组件 > CQ码文本 > 纯数字，排除发送者自己"""
+        """统一的 @目标 解析：At组件 > CQ码文本 > 纯数字，排除发送者自己与机器人自身"""
         from astrbot.api.all import At
         sender_id = str(event.get_sender_id())
+        bot_ids = set()
+        try:
+            sid = getattr(event, "get_self_id", None)
+            if callable(sid):
+                v = sid()
+                if v:
+                    bot_ids.add(str(v))
+        except Exception:
+            pass
         if hasattr(event, "message_obj") and event.message_obj:
             for comp in (event.message_obj.message or []):
                 if isinstance(comp, At):
                     for attr in ("qq", "target", "uin"):
                         v = getattr(comp, attr, None)
-                        if v and str(v) != sender_id:
+                        if v and str(v) != sender_id and str(v) not in bot_ids:
                             return str(v)
         if arg:
             cleaned = arg.strip()
             cq = re.search(r'\[CQ:at,qq=(\d{5,})\]', cleaned)
-            if cq and cq.group(1) != sender_id:
+            if cq and cq.group(1) != sender_id and cq.group(1) not in bot_ids:
                 return cq.group(1)
             c2 = cleaned.lstrip("@").strip()
-            if c2.isdigit() and len(c2) >= 5 and c2 != sender_id:
+            if c2.isdigit() and len(c2) >= 5 and c2 != sender_id and c2 not in bot_ids:
                 return c2
         return ""
 
@@ -925,7 +942,10 @@ class XiuXianPlugin(Star):
         try:
             platforms = self.context.platform_manager.get_insts()
             for platform in platforms:
-                platform_name = platform.meta().name if hasattr(platform, 'meta') and callable(platform.meta) else "unknown"
+                platform_name = "unknown"
+                if hasattr(platform, 'meta') and callable(platform.meta):
+                    _m = platform.meta()
+                    platform_name = getattr(_m, "id", None) or getattr(_m, "name", None) or "unknown"
                 for group_id in self.whitelist_groups:
                     umo = f"{platform_name}:GroupMessage:{group_id}"
                     try:
@@ -955,7 +975,10 @@ class XiuXianPlugin(Star):
         try:
             platforms = self.context.platform_manager.get_insts()
             for platform in platforms:
-                platform_name = platform.meta().name if hasattr(platform, 'meta') and callable(platform.meta) else "unknown"
+                platform_name = "unknown"
+                if hasattr(platform, 'meta') and callable(platform.meta):
+                    _m = platform.meta()
+                    platform_name = getattr(_m, "id", None) or getattr(_m, "name", None) or "unknown"
                 for group_id in self.whitelist_groups:
                     umo = f"{platform_name}:GroupMessage:{group_id}"
                     try:
@@ -975,7 +998,10 @@ class XiuXianPlugin(Star):
         try:
             platforms = self.context.platform_manager.get_insts()
             for platform in platforms:
-                platform_name = platform.meta().name if hasattr(platform, 'meta') and callable(platform.meta) else "unknown"
+                platform_name = "unknown"
+                if hasattr(platform, 'meta') and callable(platform.meta):
+                    _m = platform.meta()
+                    platform_name = getattr(_m, "id", None) or getattr(_m, "name", None) or "unknown"
                 for group_id in self.whitelist_groups:
                     umo = f"{platform_name}:GroupMessage:{group_id}"
                     try:
@@ -1066,10 +1092,14 @@ class XiuXianPlugin(Star):
     @filter.command(CMD_BREAKTHROUGH, "尝试突破境界")
     @require_whitelist
     async def handle_breakthrough(self, event: AstrMessageEvent, pill_name: str = ""):
+        before = await self.db.get_player_by_id(event.get_sender_id())
+        before_level = before.level_index if before else -1
         async for r in self.breakthrough_handler.handle_breakthrough(event, pill_name):
             yield r
         player = await self.db.get_player_by_id(event.get_sender_id())
-        if player:
+        # v3.57.2 修复：仅在突破真正成功（境界提升）后触发教程/称号/七日/下一步提示；
+        # 原实现失败也全部触发（且师徒师德已在核心成功分支发放，这里重复调用）
+        if player and player.level_index > before_level:
             tutorial_msg = await self.tutorial_mgr.check_and_advance(player, "breakthrough")
             if tutorial_msg:
                 yield event.plain_result(tutorial_msg)
@@ -1088,12 +1118,6 @@ class XiuXianPlugin(Star):
             # 七日任务：突破
             try:
                 await self.first_week.record_action(player, "breakthrough")
-            except Exception:
-                pass
-            try:
-                from .managers.social_manager import SocialManager
-                _, mentor_msg = await SocialManager(self.db).on_disciple_breakthrough(player.user_id)
-                if mentor_msg: yield event.plain_result(mentor_msg)
             except Exception:
                 pass
 
@@ -1162,6 +1186,7 @@ class XiuXianPlugin(Star):
     @filter.command(CMD_RETRIEVE_ITEM, "从储物戒取出物品")
     @require_whitelist
     async def handle_retrieve_item(self, event: AstrMessageEvent, args: str = ""):
+        args = extract_command_args(event, args, "取出")
         async for r in self.storage_ring_handler.handle_retrieve_item(event, args): yield r
 
     @filter.command(CMD_UPGRADE_RING, "升级储物戒")
@@ -1172,11 +1197,13 @@ class XiuXianPlugin(Star):
     @filter.command(CMD_DISCARD_ITEM, "丢弃储物戒中的物品")
     @require_whitelist
     async def handle_discard_item(self, event: AstrMessageEvent, args: str = ""):
+        args = extract_command_args(event, args, "丢弃")
         async for r in self.storage_ring_handler.handle_discard_item(event, args): yield r
 
     @filter.command(CMD_GIFT_ITEM, "赠予物品给其他玩家")
     @require_whitelist
     async def handle_gift_item(self, event: AstrMessageEvent, args: str = ""):
+        args = extract_command_args(event, args, "赠予")
         async for r in self.storage_ring_handler.handle_gift_item(event, args): yield r
 
     @filter.command(CMD_ACCEPT_GIFT, "接收赠予的物品")
@@ -1310,6 +1337,15 @@ class XiuXianPlugin(Star):
     @filter.command(CMD_SECT_POSITION, "变更成员职位")
     @require_whitelist
     async def handle_sect_position(self, event: AstrMessageEvent, target: str = "", position: str = "-1"):
+        full = extract_command_args(event, f"{target} {position}".strip(), CMD_SECT_POSITION)
+        at_id = self._extract_at_target(event, target)
+        parts = full.split()
+        if at_id:
+            target = at_id
+            if parts and parts[-1].lstrip("-").isdigit():
+                position = parts[-1]
+        elif len(parts) >= 2 and parts[-1].lstrip("-").isdigit():
+            target, position = parts[0], parts[-1]
         try: pos_int = int(position)
         except ValueError:
             yield event.plain_result("职位必须是数字！")
@@ -1371,8 +1407,16 @@ class XiuXianPlugin(Star):
             yield r
         # 只有获胜才计入 win_pvp 任务进度（结果按 user_id 隔离，取后即清）
         last_result = self.combat_handlers.last_duel_result.pop(user_id, None)
+        if last_result is not None:
+            try:
+                await self.db.ext.syscfg_adjust_number(f"title_cnt_duel_count_{user_id}", 1)
+            except Exception:
+                pass
         if last_result and last_result.get("winner") == user_id:
             await self.db.ext.add_task_progress(user_id, "win_pvp", 1)
+            tmsg = await self._title_bump(user_id, "win_pvp")
+            if tmsg:
+                yield event.plain_result(tmsg)
 
     @filter.command(CMD_SPAR, "切磋")
     @require_whitelist
@@ -1805,6 +1849,14 @@ class XiuXianPlugin(Star):
         # 挑战成功（真正打出伤害）计入 boss_damage 任务进度（结果按 user_id 隔离）
         if self.world_boss_mgr.last_challenge_ok.pop(user_id, False):
             await self.db.ext.add_task_progress(user_id, "boss_damage", 1)
+            # 称号/成就计数：讨伐世界Boss
+            for _tk in ("boss_damage", "boss_kill"):
+                try:
+                    tmsg = await self._title_bump(user_id, _tk)
+                    if tmsg:
+                        yield event.plain_result(tmsg)
+                except Exception:
+                    pass
             # 悬赏联动（boss_damage/tide tag）
             player = await self.db.get_player_by_id(user_id)
             if player:
@@ -2143,6 +2195,7 @@ class XiuXianPlugin(Star):
     @filter.command("坊市上架", "上架物品到坊市")
     @require_whitelist
     async def handle_market_sell(self, event: AstrMessageEvent, args: str = ""):
+        args = extract_command_args(event, args, "坊市上架")
         async for r in self.auction_handlers.handle_list_item(event, args): yield r
 
     @filter.command("坊市购买", "购买坊市物品")
@@ -2291,29 +2344,37 @@ class XiuXianPlugin(Star):
             return
         today = _time.strftime("%Y-%m-%d")
         key = f"dogood_{player.user_id}"
-        last = await self.db.ext.get_system_config(key)
-        if last == today:
-            yield event.plain_result("❌ 你今日已经行过善了，明日再来。")
-            return
         cost = 2000
-        if player.gold < cost:
-            yield event.plain_result(f"❌ 行善需要捐献 {cost:,} 灵石（为贫苦散修购置丹药）。")
-            return
-        # v3.26.0：条件原子扣款 + 功德原子累加（不再整行覆写快照）
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (cost, player.user_id, cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            yield event.plain_result(f"❌ 行善需要捐献 {cost:,} 灵石（为贫苦散修购置丹药）。")
-            return
-        await self.db.conn.execute(
-            "UPDATE players SET karma = karma + 1 WHERE user_id = ?", (player.user_id,)
-        )
-        await self.db.conn.commit()
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (key,)
+            ) as _cur:
+                _row = await _cur.fetchone()
+            if _row and _row[0] == today:
+                await self.db.conn.rollback()
+                yield event.plain_result("❌ 你今日已经行过善了，明日再来。")
+                return
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ?, karma = karma + 1 WHERE user_id = ? AND gold >= ?",
+                (cost, player.user_id, cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                yield event.plain_result(f"❌ 行善需要捐献 {cost:,} 灵石（为贫苦散修购置丹药）。")
+                return
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (key, today, int(_time.time()))
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        player.gold = max(0, player.gold - cost)
         player.karma = (getattr(player, "karma", 0) or 0) + 1
-        await self.db.ext.set_system_config(key, today)
         # 称号：功德
         try:
             tmsg = await self.title_hooks.bump_value(player, "karma", player.karma)
@@ -2445,7 +2506,7 @@ class XiuXianPlugin(Star):
         yield event.plain_result(msg)
         # 称号：魔潮抵御次数
         try:
-            if success and "捐献成功" in msg:
+            if success and ("捐献成功" in msg or "成功抵御" in msg):
                 tmsg = await self._title_bump(event.get_sender_id(), "tide_resist")
                 if tmsg: yield event.plain_result(tmsg)
         except Exception:
@@ -2562,7 +2623,7 @@ class XiuXianPlugin(Star):
                 "  [2] 文火慢煨 —— 成功率+6%，难出极品\n"
                 "  [3] 控火守中 —— 一切如常\n"
                 "━━━━━━━━━━━━━━━\n"
-                "💡 先 /炼丹 <ID> 投料，再 /火候 <编号>；开炉时再 /炼丹 <同一ID>"
+                "💡 先 /炼制丹药 <ID> 投料，再 /火候 <编号>；开炉时再 /炼制丹药 <同一ID>"
             )
             return
         success, msg = await self.alchemy_mgr.set_fire_choice(event.get_sender_id(), choice.strip())
@@ -2809,16 +2870,32 @@ class XiuXianPlugin(Star):
         # 每周一次
         week = __import__("time").strftime("%G-W%V")
         key = f"pill_party_{player.sect_id}_{week}"
-        opened = await self.db.ext.get_system_config(key)
-        if opened:
-            yield event.plain_result("❌ 本周丹会已开启过，下周再来。")
-            return
-        await self.db.ext.set_system_config(key, "1")
-        # 宗主自己先领（v3.25.5 修复：原代码只发文案未实际发放丹药；且旧奖池 5 个丹药名中
-        # 4 个不存在于配置，唯一存在的也会被储物戒拒绝——丹药必须走丹药背包）
         pills_pool = ["炼气丹", "聚灵丹", "凝气丹", "培元丹", "凝神丹"]
         pill = _random.choice(pills_pool)
-        await self.pill_handler.pill_manager.add_pill_to_inventory(player, pill, 2)
+        import time as _pt
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            cur = await self.db.conn.execute(
+                "INSERT OR IGNORE INTO system_config (key, value, updated_at) VALUES (?, '1', ?)",
+                (key, int(_pt.time())),
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                yield event.plain_result("❌ 本周丹会已开启过，下周再来。")
+                return
+            fresh = await self.db.get_player_by_id(player.user_id) or player
+            inv = fresh.get_pills_inventory()
+            inv[pill] = inv.get(pill, 0) + 2
+            fresh.set_pills_inventory(inv)
+            await self.db.update_player_fields(
+                player.user_id, pills_inventory=fresh.pills_inventory, commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        player.set_pills_inventory(inv)
         yield event.plain_result(
             "🍶 宗门丹会开启！\n"
             f"【{sect.sect_name}】炼丹房灯火通明，香飘十里。\n"
@@ -2838,21 +2915,42 @@ class XiuXianPlugin(Star):
             yield event.plain_result("❌ 你还未加入宗门。")
             return
         week = __import__("time").strftime("%G-W%V")
-        opened = await self.db.ext.get_system_config(f"pill_party_{player.sect_id}_{week}")
-        if not opened:
-            yield event.plain_result("❌ 本宗本周尚未开启丹会（宗主每周可开启一次）。")
-            return
         claim_key = f"pill_party_claim_{player.sect_id}_{week}_{player.user_id}"
-        claimed = await self.db.ext.get_system_config(claim_key)
-        if claimed:
-            yield event.plain_result("❌ 本周已领过丹会丹了。")
-            return
-        # 随机丹药池（v3.25.5 修复：原池 5 个名字仅 1 个存在于配置；改用丹药背包发放，
-        # 储物戒 store_item 会拒绝丹药）
         pills_pool = ["炼气丹", "聚灵丹", "凝气丹", "培元丹", "凝神丹"]
         pill = _random.choice(pills_pool)
-        await self.pill_handler.pill_manager.add_pill_to_inventory(player, pill, 2)
-        await self.db.ext.set_system_config(claim_key, "1")
+        import time as _pt
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?",
+                (f"pill_party_{player.sect_id}_{week}",),
+            ) as _cur:
+                _opened = await _cur.fetchone()
+            if not _opened or not _opened[0]:
+                await self.db.conn.rollback()
+                yield event.plain_result("❌ 本宗本周尚未开启丹会（宗主每周可开启一次）。")
+                return
+            cur = await self.db.conn.execute(
+                "INSERT OR IGNORE INTO system_config (key, value, updated_at) VALUES (?, '1', ?)",
+                (claim_key, int(_pt.time())),
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                yield event.plain_result("❌ 本周已领过丹会丹了。")
+                return
+            fresh = await self.db.get_player_by_id(player.user_id) or player
+            inv = fresh.get_pills_inventory()
+            inv[pill] = inv.get(pill, 0) + 2
+            fresh.set_pills_inventory(inv)
+            await self.db.update_player_fields(
+                player.user_id, pills_inventory=fresh.pills_inventory, commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        player.set_pills_inventory(inv)
         yield event.plain_result(
             f"🍶 丹会领丹成功！\n"
             f"获得【{pill}】x2（已放入丹药背包）\n"
@@ -3744,6 +3842,7 @@ class XiuXianPlugin(Star):
         if not player:
             yield event.plain_result("❌ 道友尚未踏入仙途。")
             return
+        arg = extract_command_args(event, arg, "观礼下注")
         parts = (arg or "").split()
         if not parts or not parts[0].isdigit():
             yield event.plain_result("用法：/观礼下注 <金额> [败]\n💡 末尾加'败'即押渡劫失败，不加则押成功。金额 100-100000。")
@@ -3769,6 +3868,7 @@ class XiuXianPlugin(Star):
         if not player:
             yield event.plain_result("❌ 道友尚未踏入仙途。")
             return
+        arg = extract_command_args(event, arg, "轮回兑换")
         async for r in self.samsara_mgr.handle_buy(player, event, arg):
             yield r
 
@@ -3793,11 +3893,16 @@ class XiuXianPlugin(Star):
         if not player:
             yield event.plain_result("❌ 道友尚未踏入仙途。")
             return
-        if arg.strip().startswith("种下"):
-            crop_name = arg.strip()[2:].strip()
-            ok, msg = await self.garden_mgr.plant(group_id, player, crop_name)
-            yield event.plain_result(msg)
-            return
+        full = extract_command_args(event, arg, "灵植园")
+        for lead in ("种下", "种植", "种"):
+            if full.startswith(lead):
+                crop_name = full[len(lead):].strip().split()[0] if full[len(lead):].strip() else ""
+                if not crop_name:
+                    yield event.plain_result("❌ 用法：/灵植园 种下 <作物名>")
+                    return
+                ok, msg = await self.garden_mgr.plant(group_id, player, crop_name)
+                yield event.plain_result(msg)
+                return
         msg = await self.garden_mgr.handle_garden(group_id, event)
         yield event.plain_result(msg)
 
@@ -3927,6 +4032,7 @@ class XiuXianPlugin(Star):
         if not player:
             yield event.plain_result("❌ 道友尚未踏入仙途。")
             return
+        arg = extract_command_args(event, arg, "进攻灵脉")
         parts = (arg or "").split()
         if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
             yield event.plain_result("用法：/进攻灵脉 <编号1-5> <灵石>")
@@ -3970,6 +4076,7 @@ class XiuXianPlugin(Star):
         if not player:
             yield event.plain_result("❌ 道友尚未踏入仙途。")
             return
+        arg = extract_command_args(event, arg, "发布悬赏")
         parts = (arg or "").rsplit(maxsplit=1)
         if len(parts) < 2 or not parts[1].isdigit():
             yield event.plain_result("用法：/发布悬赏 <描述> <赏金>（描述 2-30 字，赏金 1000-500000，预扣托管）")
@@ -4035,6 +4142,7 @@ class XiuXianPlugin(Star):
         if not player:
             yield event.plain_result("❌ 道友尚未踏入仙途。")
             return
+        arg = extract_command_args(event, arg, "答题")
         parts = (arg or "").split()
         if len(parts) < 2 or not parts[0].isdigit():
             yield event.plain_result("用法：/答题 <题号> <A/B/C/D>")
@@ -4049,6 +4157,7 @@ class XiuXianPlugin(Star):
         if not player:
             yield event.plain_result("❌ 道友尚未踏入仙途。")
             return
+        arg = extract_command_args(event, arg, "罗盘")
         async for r in self.wheel_mgr.handle_wheel(player, event, (arg or "").strip()):
             yield r
 
@@ -4192,6 +4301,7 @@ class XiuXianPlugin(Star):
         if not player:
             yield event.plain_result("❌ 道友尚未踏入仙途。")
             return
+        arg = extract_command_args(event, arg, "宗门研科技")
         parts = (arg or "").rsplit(maxsplit=1)
         if len(parts) < 2 or not parts[1].isdigit():
             yield event.plain_result("用法：/宗门研科技 <科技名称> <灵石>（/宗门科技 查看费用）")
@@ -4273,6 +4383,7 @@ class XiuXianPlugin(Star):
         if not player:
             yield event.plain_result("❌ 道友尚未踏入仙途。")
             return
+        arg = extract_command_args(event, arg, "称号熔炼")
         parts = (arg or "").split()
         if not parts:
             msg = await self.title_forge_mgr.handle_board(player, event)
@@ -4312,21 +4423,6 @@ class XiuXianPlugin(Star):
             yield event.plain_result("❌ 你没有管理员权限！")
             return
 
-        # 1. 尝试获取被 @ 的玩家 ID
-        at_id = None
-        if hasattr(event, "message_obj") and event.message_obj:
-            from astrbot.api.all import At
-            for comp in event.message_obj.message:
-                if isinstance(comp, At):
-                    at_id = str(comp.qq)
-                    break
-                elif isinstance(comp, str) and "[CQ:at,qq=" in comp:
-                    import re
-                    m = re.search(r"\[CQ:at,qq=(\d+)\]", comp)
-                    if m:
-                        at_id = m.group(1)
-                        break
-
         # 2. 暴力提取纯文本，防止 @ 组件剥离导致错位
         try:
             raw_text = event.get_plain_text()
@@ -4341,6 +4437,8 @@ class XiuXianPlugin(Star):
 
         parts = args_str.split()
         clean_parts = [p for p in parts if p.strip()]
+        # 1. 统一解析被 @ 的玩家 ID（跳过机器人与管理员自身；兼容 CQ 码文本）
+        at_id = self._extract_at_target(event, args_str)
 
         if not clean_parts:
             yield event.plain_result("❌ 请提供子指令。例如：/仙界管理 发灵石 12345 1000")
@@ -4450,9 +4548,20 @@ class XiuXianPlugin(Star):
         # ================= 重置状态 =================
         elif sub == "发称号":
             # /仙界管理 发称号 <ID或@> <称号名>
-            target_id = self._extract_at_target(event, arg1)
-            tid = target_id or (arg1 if arg1.isdigit() else "")
-            title_name = arg2.strip()
+            rest = clean_parts[1:]
+            if at_id:
+                tid = at_id
+                title_tokens = rest
+                if title_tokens and (
+                    title_tokens[0].lstrip("@") == tid
+                    or title_tokens[0].startswith("@")
+                    or title_tokens[0].startswith("[CQ:at")
+                ):
+                    title_tokens = title_tokens[1:]
+                title_name = " ".join(title_tokens).strip()
+            else:
+                tid = rest[0].lstrip("@") if rest and (rest[0].isdigit() or rest[0].startswith("@")) else ""
+                title_name = " ".join(rest[1:]).strip() if tid else ""
             if not tid or not title_name:
                 yield event.plain_result("用法：/仙界管理 发称号 <ID或@玩家> <称号名>")
                 return
@@ -4487,28 +4596,33 @@ class XiuXianPlugin(Star):
             return
 
         elif sub == "清冷却":
-            # /仙界管理 清冷却 <ID> —— 清历练疲劳/决斗/押镖等玩家侧CD
-            if not arg1.isdigit():
+            # /仙界管理 清冷却 <ID/@> —— 清历练疲劳/决斗/押镖等玩家侧CD
+            cd_uid = at_id or (arg1.lstrip("@") if arg1 and arg1.lstrip("@").isdigit() else "")
+            if not cd_uid:
                 yield event.plain_result("用法：/仙界管理 清冷却 <玩家ID>")
                 return
+            await self.db.ext.ensure_system_config_table()
             cleaned = 0
+            patterns = (
+                f"adv_cd_{cd_uid}_%", f"escort_cd_{cd_uid}", f"duel_pair_{cd_uid}_%", f"duel_pair_%_{cd_uid}",
+                f"escort_rob_cd_{cd_uid}", f"sect_battle_cd_{cd_uid}", f"sect_battle_daily_{cd_uid}%",
+                f"bounty_abandon_cd_{cd_uid}", f"rebirth_last_{cd_uid}",
+            )
+            where = " OR ".join("key LIKE ?" for _ in patterns)
             async with self.db.conn.execute(
-                "SELECT key FROM system_config WHERE key LIKE ? OR key LIKE ? OR key LIKE ? OR key LIKE ? "
-                "OR key LIKE ? OR key LIKE ? OR key LIKE ? OR key LIKE ? OR key LIKE ?",
-                (
-                    f"adv_cd_{arg1}_%", f"escort_cd_{arg1}", f"duel_pair_{arg1}_%", f"duel_pair_%_{arg1}",
-                    f"escort_rob_cd_{arg1}",          # 劫镖冷却
-                    f"sect_battle_cd_{arg1}",         # 大比冷却
-                    f"sect_battle_daily_{arg1}",      # 大比每日次数
-                    f"bounty_abandon_cd_{arg1}",      # 放弃悬赏冷却
-                    f"rebirth_last_{arg1}",           # 弃道重修冷却
-                )
+                f"SELECT key FROM system_config WHERE {where}", patterns
             ) as cursor:
                 rows = await cursor.fetchall()
             for (k,) in rows:
-                await self.db.ext.set_system_config(k, "")
-                cleaned += 1
-            yield event.plain_result(f"✅ 已清理玩家 {arg1} 的 {cleaned} 项冷却。")
+                cur = await self.db.conn.execute("DELETE FROM system_config WHERE key = ?", (k,))
+                cleaned += max(0, cur.rowcount)
+            try:
+                cur = await self.db.conn.execute("DELETE FROM combat_cooldowns WHERE user_id = ?", (cd_uid,))
+                cleaned += max(0, cur.rowcount)
+            except Exception:
+                pass
+            await self.db.conn.commit()
+            yield event.plain_result(f"✅ 已清理玩家 {cd_uid} 的 {cleaned} 项冷却。")
             return
 
         elif sub == "重置状态":
@@ -4612,8 +4726,19 @@ class XiuXianPlugin(Star):
                 yield event.plain_result("用法：/仙界管理 补偿 <灵石> <修为> [全体|ID/@/道号]（灵石>0）")
                 return
             rest_parts = clean_parts[3:]
-            tgt = rest_parts[0] if rest_parts else "全体"
-            reason = " ".join(rest_parts[1:]) or "管理员补偿"
+            if at_id:
+                tgt = at_id
+                # 文本中若仍残留 @ 占位 token 则跳过，其余作为理由
+                if rest_parts and (
+                    rest_parts[0].lstrip("@") == at_id
+                    or rest_parts[0].startswith("@")
+                    or rest_parts[0].startswith("[CQ:at")
+                ):
+                    rest_parts = rest_parts[1:]
+                reason = " ".join(rest_parts) or "管理员补偿"
+            else:
+                tgt = rest_parts[0] if rest_parts else "全体"
+                reason = " ".join(rest_parts[1:]) or "管理员补偿"
             if tgt == "全体":
                 ids = await self.db.get_all_player_ids()
                 await self.db.conn.execute(
@@ -4728,18 +4853,31 @@ class XiuXianPlugin(Star):
 
         elif sub == "设境界":
             # /仙界管理 设境界 <ID/道号/@> <境界等级> —— 直接改写 level_index（谨慎使用）
-            lv_target = at_id or (arg1.lstrip("@") if arg1 and (arg1.isdigit() or arg1.startswith("@")) else None)
-            if not lv_target and arg1:
-                tp = await self.db.get_player_by_name(arg1)
-                lv_target = tp.user_id if tp else None
-            lv_num = int(arg2) if arg2.isdigit() else -1
-            level_data = self.config_manager.get_level_data("灵修")
-            if not lv_target or not (0 <= lv_num < len(level_data)):
-                yield event.plain_result(f"用法：/仙界管理 设境界 <ID/道号/@> <0-{len(level_data) - 1}>")
+            if at_id:
+                lv_target = at_id
+                lv_token = arg2
+                # @ 被剥离时 clean_parts 只剩 [设境界, 等级]
+                for tok in reversed(clean_parts[1:]):
+                    if tok.lstrip("-").isdigit():
+                        lv_token = tok
+                        break
+            else:
+                lv_target = arg1.lstrip("@") if arg1 and (arg1.isdigit() or arg1.startswith("@")) else None
+                if not lv_target and arg1:
+                    tp = await self.db.get_player_by_name(arg1)
+                    lv_target = tp.user_id if tp else None
+                lv_token = arg2
+            lv_num = int(lv_token) if str(lv_token).isdigit() else -1
+            if not lv_target:
+                yield event.plain_result("用法：/仙界管理 设境界 <ID/道号/@> <境界等级>")
                 return
             tp2 = await self.db.get_player_by_id(lv_target)
             if not tp2:
                 yield event.plain_result("❌ 未找到该玩家。")
+                return
+            level_data = self.config_manager.get_level_data(getattr(tp2, "cultivation_type", "灵修") or "灵修")
+            if not (0 <= lv_num < len(level_data)):
+                yield event.plain_result(f"用法：/仙界管理 设境界 <ID/道号/@> <0-{len(level_data) - 1}>")
                 return
             old_name = tp2.get_level(self.config_manager)
             # 修为同步到该境界门槛，避免立即被突降的判定卡住

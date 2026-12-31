@@ -68,7 +68,7 @@ ACHIEVEMENTS: List[Dict] = [
      "check": lambda p, c: _cnt(c, "forge_count") >= 20,
      "reward_gold": 5000, "reward_exp": 8000},
     {"id": "a10", "name": "切磋常客", "desc": "累计切磋/决斗 10 场",
-     "check": lambda p, c: _cnt(c, "spar_count") >= 10,
+     "check": lambda p, c: _cnt(c, "spar_count") + _cnt(c, "duel_count") >= 10,
      "reward_gold": 3000, "reward_exp": 5000},
     {"id": "a11", "name": "秘境探索者", "desc": "累计秘境探索 10 次",
      "check": lambda p, c: _cnt(c, "rift_count") >= 10,
@@ -120,7 +120,7 @@ class AchievementManager:
         """读取该玩家所有现成计数 key（可能为 None/非数字，容错 0）"""
         keys = ("checkin_count", "cultivate_count", "adventure_count",
                 "rift_count", "craft_count", "forge_count", "spar_count",
-                "boss_kill")
+                "duel_count", "boss_kill")
         counters: Dict[str, int] = {}
         try:
             for key in keys:

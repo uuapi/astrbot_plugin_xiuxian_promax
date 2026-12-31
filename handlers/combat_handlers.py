@@ -108,12 +108,20 @@ class CombatHandlers:
     def _calculate_equipment_bonus(self, player) -> dict:
         bonus = {"atk": 0, "defense": 0}
         if not self.config_manager: return bonus
-        if player.weapon and player.weapon in self.config_manager.weapons_data:
-            data = self.config_manager.weapons_data[player.weapon]
-            bonus["atk"] += data.get("atk", 0) + data.get("physical_damage", 0) + data.get("magic_damage", 0)
-        if player.armor and player.armor in self.config_manager.items_data:
-            data = self.config_manager.items_data[player.armor]
-            bonus["defense"] += data.get("physical_defense", 0) + data.get("magic_defense", 0)
+        # v3.57.2 修复：武器/防具兼容 weapons.json 与 items.json（原实现只查 weapons_data，
+        # 导致 items.json 中数百件法器武器在 PVP/心魔面板攻击加成恒为 0）
+        if player.weapon:
+            data = (self.config_manager.weapons_data.get(player.weapon)
+                    or self.config_manager.items_data.get(player.weapon))
+            if data:
+                bonus["atk"] += (data.get("atk", 0) or 0) + (data.get("physical_damage", 0) or 0) + (data.get("magic_damage", 0) or 0)
+                bonus["defense"] += (data.get("physical_defense", 0) or 0) + (data.get("magic_defense", 0) or 0)
+        if player.armor:
+            data = (self.config_manager.items_data.get(player.armor)
+                    or self.config_manager.weapons_data.get(player.armor))
+            if data:
+                bonus["defense"] += (data.get("physical_defense", 0) or 0) + (data.get("magic_defense", 0) or 0)
+                bonus["atk"] += (data.get("atk", 0) or 0) + (data.get("physical_damage", 0) or 0) + (data.get("magic_damage", 0) or 0)
         return bonus
 
     async def _prepare_combat_stats(self, user_id: str) -> CombatStats:
@@ -129,12 +137,23 @@ class CombatHandlers:
         atk_buff = impart_info.impart_atk_per if impart_info else 0.0
         
         base_hp, base_mp = self.combat_mgr.calculate_hp_mp(player.experience, hp_buff, mp_buff)
-        hp = int(base_hp * max(pill_multipliers.get("physical_damage", 1.0), pill_multipliers.get("magic_damage", 1.0)))
+        # v3.57.2 修复：攻击丹药倍率此前被错误乘到气血；且防御减益被 max(物防,法防) 掩盖
+        hp = base_hp
         mp = base_mp
+        is_body = getattr(player, "cultivation_type", "灵修") == "体修"
+        dmg_key = "physical_damage" if is_body else "magic_damage"
+        def_key = "physical_defense" if is_body else "magic_defense"
+        try:
+            atk_pill_mult = float(pill_multipliers.get(dmg_key, 1.0) or 1.0)
+        except (TypeError, ValueError):
+            atk_pill_mult = 1.0
+        try:
+            def_pill_mult = float(pill_multipliers.get(def_key, 1.0) or 1.0)
+        except (TypeError, ValueError):
+            def_pill_mult = 1.0
         
         base_atk = self.combat_mgr.calculate_atk(player.experience, player.atkpractice, atk_buff, player.physical_damage, player.magic_damage, player.cultivation_type)
-        final_atk_multiplier = max(pill_multipliers.get("physical_damage", 1.0), pill_multipliers.get("magic_damage", 1.0))
-        base_atk = int(base_atk * final_atk_multiplier)
+        base_atk = int(base_atk * max(0.0, atk_pill_mult))
         
         equip_bonus = self._calculate_equipment_bonus(player)
         final_atk = base_atk + equip_bonus["atk"]
@@ -155,16 +174,31 @@ class CombatHandlers:
                 effects["lifesteal"] = effects.get("lifesteal", 0) + int(tstats.get("lifesteal", 0))
         except Exception: pass
 
+        # v3.57.2：装备套装固定攻防加成生效
+        try:
+            from ..managers.enhance_systems import EquipSetManager
+            for entry in EquipSetManager(self.db).match_sets(player):
+                st = entry.get("stats") or {}
+                final_atk += int(st.get("atk", 0) or 0) + int(st.get("magic", 0) or 0)
+                title_def_bonus += int(st.get("phys_def", 0) or 0) + int(st.get("magic_def", 0) or 0)
+        except Exception:
+            pass
+
         from ..managers.pet_manager import PetManager
         pet_mgr = PetManager(self.db)
         pet = await pet_mgr.get_pet(user_id)
         if pet:
             pet_effects = pet_mgr.get_pet_combat_effects(pet)
             for k, v in pet_effects.items(): effects[k] = effects.get(k, 0) + v
-            triggered, log_msg, mult = await pet_mgr.pet_coop_attack(pet, user_id=user_id)
-            if triggered: effects["pet_damage_mult"] = mult
+            try:
+                coop_rate, coop_mult = await pet_mgr.get_coop_profile(pet, user_id=user_id)
+                if coop_rate > 0 and coop_mult > 0:
+                    effects["pet_damage_mult"] = coop_mult
+                    effects["pet_coop_rate"] = coop_rate
+            except Exception:
+                pass
                 
-        final_defense = int(equip_bonus["defense"] * max(pill_multipliers.get("physical_defense", 1.0), pill_multipliers.get("magic_defense", 1.0)))
+        final_defense = int(equip_bonus["defense"] * max(0.0, def_pill_mult))
         final_defense += title_def_bonus
         final_atk += title_magic
         

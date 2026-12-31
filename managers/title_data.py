@@ -158,6 +158,7 @@ TITLES = [
 
     T("月度人杰", 5, "manual", atk=300, exp=0.25, luck=15),
     T("月度大善", 5, "manual", atk=150, exp=0.20, luck=25),
+    T("当代天骄", 5, "manual", atk=300, exp=0.25, luck=15),  # 天骄榜赛季榜一（season_manager 颁发）
 
     # ========== 帝品（唯一性/隐藏，8）==========
     T("灭世魔神·帝", 6, "manual", atk=600, crit=15, lifesteal=8),

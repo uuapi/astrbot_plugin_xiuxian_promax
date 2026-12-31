@@ -51,8 +51,9 @@ class ExitManager:
         route = adv.routes.get(route_key) or next(iter(adv.routes.values()))
 
         now = int(time.time())
-        elapsed = max(0, now - user_cd.create_time)
         full_duration = max(1, user_cd.scheduled_time - user_cd.create_time)
+        # v3.57.2：提前退出按路线时长截断，防止超时挂机后提前退出收益无限增长
+        elapsed = max(0, min(now - user_cd.create_time, full_duration))
         ratio = min(1.0, elapsed / full_duration)
 
         # 比例结算（向下取整）：基础收益 × 时间比例（不含完成奖励——未完成没有完成奖）
@@ -106,8 +107,8 @@ class ExitManager:
             exp_range, gold_range, rift_name = [1000, 5000], [500, 2000], "未知秘境"
 
         now = int(time.time())
-        elapsed = max(0, now - user_cd.create_time)
         full_duration = max(1, user_cd.scheduled_time - user_cd.create_time)
+        elapsed = max(0, min(now - user_cd.create_time, full_duration))
         ratio = min(1.0, elapsed / full_duration)
 
         # 区间中值 × 时间比例（向下取整）

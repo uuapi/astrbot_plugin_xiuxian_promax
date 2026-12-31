@@ -41,7 +41,7 @@
     },
     {
         "id": 6,
-        "name": "造化丹",
+        "name": "紫府丹",
         "level_required": 8,
         "materials": {"灵石": 8000},
         "success_rate": 50,

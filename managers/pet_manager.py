@@ -78,6 +78,12 @@ class PetManager:
         pet_name = pet["pet_name"]
         await self.db.conn.execute("DELETE FROM player_pets WHERE user_id = ?", (player.user_id,))
         await self.db.conn.commit()
+        # v3.57.2：放生/吞噬后清理出战位，避免已不存在的灵兽继续提供协修加成
+        try:
+            if await self.db.ext.get_system_config(f"battle_pet_{player.user_id}"):
+                await self.db.ext.delete_system_config(f"battle_pet_{player.user_id}")
+        except Exception:
+            pass
         
         return True, f"🕊️ 你已解开契约，将【{pet_name}】放归山林。\n当前灵兽栏已空，可以契约新灵兽了。"
 
@@ -103,6 +109,11 @@ class PetManager:
         await self.db.conn.commit()
         if cursor.rowcount == 0:
             return False, "❌ 你当前没有携带灵兽（可能已被吞噬或放生）。"
+        try:
+            if await self.db.ext.get_system_config(f"battle_pet_{player.user_id}"):
+                await self.db.ext.delete_system_config(f"battle_pet_{player.user_id}")
+        except Exception:
+            pass
         await self.db.add_player_gold(player.user_id, refund_gold)
         await self.db.add_player_exp(player.user_id, refund_exp)
 
@@ -331,28 +342,45 @@ class PetManager:
         elif pet_info["attr"] == "all":
             effects["crit_rate"] = base_val
             effects["lifesteal"] = base_val / 2
+        elif pet_info["attr"] == "gold_bonus":
+            # v3.57.2：噬金鼠「日常灵石掉落」特性此前无任何消费方
+            effects["gold_bonus"] = base_val
             
         return effects
 
-    async def pet_coop_attack(self, pet: Optional[Dict], user_id: str = None) -> Tuple[bool, str, int]:
-        """灵兽协战判定（每回合触发）；灵汐仙灵加成协战概率"""
-        if not pet:
-            return False, "", 0
+    async def get_gold_bonus(self, user_id: str) -> float:
+        """灵兽提供的灵石收益加成（噬金鼠等），异常安全返回 0"""
+        try:
+            pet = await self.get_pet(user_id)
+            if not pet:
+                return 0.0
+            return max(0.0, float(self.get_pet_combat_effects(pet).get("gold_bonus", 0) or 0))
+        except Exception:
+            return 0.0
 
-        # 基础触发概率 20% + 等级加成 + 仙灵加成
-        trigger_rate = 0.2 + (pet["level"] * 0.01)
+    async def get_coop_profile(self, pet: Optional[Dict], user_id: str = None) -> Tuple[float, float]:
+        """返回 (每回合协战触发概率, 伤害倍率)；灵汐仙灵直接加算触发概率"""
+        if not pet:
+            return 0.0, 0.0
+        trigger_rate = 0.2 + (int(pet.get("level", 1) or 1) * 0.01)
         if user_id:
             try:
                 from .social_manager import SocialManager
                 comp_bonus = await SocialManager(self.db).companion_bonus_async(user_id, "pet")
                 if comp_bonus > 0:
-                    trigger_rate += comp_bonus * 0.5  # +5%起
+                    trigger_rate += comp_bonus
             except Exception:
                 pass
-        
+        trigger_rate = max(0.0, min(1.0, trigger_rate))
+        # v3.57.2：原 level*0.5（Lv50 每次追加 25 倍攻击）严重失衡，改为每级 +2% 攻击、上限 1.5 倍
+        damage_mult = min(1.5, 0.02 * int(pet.get("level", 1) or 1))
+        return trigger_rate, damage_mult
+
+    async def pet_coop_attack(self, pet: Optional[Dict], user_id: str = None) -> Tuple[bool, str, int]:
+        """灵兽协战判定（每回合触发）；灵汐仙灵加成协战概率"""
+        if not pet:
+            return False, "", 0
+        trigger_rate, damage_mult = await self.get_coop_profile(pet, user_id=user_id)
         if random.random() < trigger_rate:
-            # 灵兽伤害基于主人境界（假设与玩家等级相关）
-            damage_mult = pet["level"] * 0.5
             return True, f"🐾 【{pet['pet_name']}】扑向敌人，发起协同攻击！", damage_mult
-            
         return False, "", 0

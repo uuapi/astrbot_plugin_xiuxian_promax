@@ -35,8 +35,8 @@ SETTLE_EXP = 20000     # 结算：占领宗门每人修为
 
 
 def current_week() -> str:
-    """当前周标识（YYYYWW）"""
-    return time.strftime("%Y%W")
+    """当前周标识（ISO 周：YYYYWW，跨年自然周不拆键）"""
+    return time.strftime("%G%V")
 
 
 class StrongholdManager:
@@ -71,11 +71,31 @@ class StrongholdManager:
         )
 
     async def _ensure_data(self) -> Dict:
-        data = await self._load_data()
-        if not data:
-            data = self._fresh_data(current_week())
-            await self._save_data(data)
-        return data
+        """确保本周数据存在（事务内重读，避免并发看板覆盖已扣款写入的积分）"""
+        await self.db.ext.ensure_system_config_table()
+        week = current_week()
+        data_key = self._data_key(week)
+        await self.db.begin_immediate()
+        try:
+            raw = await self.db.ext.get_system_config(data_key)
+            data = None
+            if raw:
+                try:
+                    data = json.loads(raw)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    data = None
+            if isinstance(data, dict) and isinstance(data.get("spots"), dict):
+                await self.db.conn.rollback()
+                return data
+            data = self._fresh_data(week)
+            await self.db.ext.set_system_config(
+                data_key, json.dumps(data, ensure_ascii=False), commit=False
+            )
+            await self.db.conn.commit()
+            return data
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
     async def _sect_name(self, sect_id: int) -> str:
         if not sect_id:
@@ -199,47 +219,64 @@ class StrongholdManager:
 
     async def weekly_settle(self) -> str:
         """每周一届结算（主控定时调用，week key 变化时触发）。
-        返回结算摘要文本供广播；无新周切换时返回空串"""
+        返回结算摘要文本供广播；同一周已结算过则返回空串。
+
+        v3.57.2：
+        - 使用 ISO 周键（%G%V），跨年自然周不会拆成两个 key；
+        - 用独立的 `stronghold_settled_{week}` 标记判定是否已结算，不再以
+          “当前周数据键存在”作为已结算依据（玩家抢先看板/进攻不会漏发上届奖励）；
+        - 事务内回查上一届数据并保留当前周已产生的数据，结算后清理旧周键。
+        """
         try:
             week = current_week()
             data_key = self._data_key(week)
-            # v3.56.0 修复：新周初始化竞态、全宗奖励发放放进同一事务
-            # （原实现 CAS 初始化先提交、逐宗门发奖后提交：发奖中途失败则该周已标记
-            #  结算，后续再也不会补发；且初始化在事务外与并发进攻互相干扰）
+            settled_key = f"stronghold_settled_{week}"
             await self.db.ext.ensure_system_config_table()
             await self.db.begin_immediate()
             try:
-                raw = await self.db.ext.get_system_config(data_key)
-                if raw:
+                if await self.db.ext.get_system_config(settled_key):
                     await self.db.conn.rollback()
-                    return ""  # 本周已初始化，无需结算
+                    return ""  # 本周已结算，无需重复结算
 
-                # 读取上一届数据（逐周回查最近 2 周，防漏结）
+                # 回查上一届数据：取所有早于当前周的数据键中最新的一份
                 last_data = None
-                year, wk = int(week[:4]), int(week[4:])
-                for back in (1, 2):
-                    prev_wk = wk - back
-                    prev_year = year
-                    if prev_wk < 0:
-                        prev_wk += 52
-                        prev_year -= 1
-                    prev_raw = await self.db.ext.get_system_config(self._data_key(f"{prev_year}{prev_wk:02d}"))
-                    if prev_raw:
-                        try:
-                            last_data = json.loads(prev_raw)
-                            break
-                        except (json.JSONDecodeError, TypeError, ValueError):
-                            continue
+                prev_keys = []
+                async with self.db.conn.execute(
+                    "SELECT key, value FROM system_config WHERE key GLOB 'stronghold_week_*'"
+                ) as cur:
+                    rows = await cur.fetchall()
+                for key, raw_prev in rows:
+                    if not key or key >= data_key or not raw_prev:
+                        continue
+                    prev_keys.append(key)
+                    try:
+                        parsed = json.loads(raw_prev)
+                        if isinstance(parsed, dict) and isinstance(parsed.get("spots"), dict):
+                            if last_data is None or key > last_data[0]:
+                                last_data = (key, parsed)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        continue
 
                 lines = ["🏆 仙盟争霸·灵脉据点战 本届结算", "━━━━━━━━━━━━━━━"]
-                # 抢占新一届初始化权（事务内写入，提交后即幂等）
-                await self.db.ext.set_system_config(
-                    data_key, json.dumps(self._fresh_data(week), ensure_ascii=False), commit=False
-                )
+                # 保留当前周已有数据（玩家已在周一抢先看板/进攻），没有则初始化
+                cur_raw = await self.db.ext.get_system_config(data_key)
+                cur_valid = False
+                if cur_raw:
+                    try:
+                        cur_obj = json.loads(cur_raw)
+                        cur_valid = isinstance(cur_obj, dict) and isinstance(cur_obj.get("spots"), dict)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        cur_valid = False
+                if not cur_valid:
+                    await self.db.ext.set_system_config(
+                        data_key, json.dumps(self._fresh_data(week), ensure_ascii=False), commit=False
+                    )
+
                 if not last_data:
                     lines.append("上一届风平浪静，无据点归属。")
                 else:
-                    for sid_str, spot in last_data.get("spots", {}).items():
+                    last_week, last_obj = last_data
+                    for sid_str, spot in last_obj.get("spots", {}).items():
                         occupant = spot.get("occupant", 0)
                         spot_name = STRONGHOLD_SPOTS.get(int(sid_str), f"据点#{sid_str}")
                         if not occupant:
@@ -261,10 +298,16 @@ class StrongholdManager:
                             f"⛰️ {spot_name}：【{sect_name}】守土成功"
                             f"（{shown_score:,} 分）→ 全宗 {member_count} 人各得 {SETTLE_GOLD:,} 灵石 + {SETTLE_EXP:,} 修为"
                         )
-                    occupied = sum(1 for s in last_data.get("spots", {}).values() if s.get("occupant"))
+                    occupied = sum(1 for s in last_obj.get("spots", {}).values() if s.get("occupant"))
                     if not occupied:
                         lines.append("上一届五脉皆无主。")
+                    # 清理所有旧周数据键（防止历史键无限累积/重复结算）
+                    for old_key in prev_keys:
+                        await self.db.conn.execute(
+                            "DELETE FROM system_config WHERE key = ?", (old_key,)
+                        )
 
+                await self.db.ext.set_system_config(settled_key, "1", commit=False)
                 await self.db.conn.commit()
             except Exception:
                 await self.db.conn.rollback()

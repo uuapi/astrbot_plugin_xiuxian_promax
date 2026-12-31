@@ -55,13 +55,6 @@ class EscortManager:
         if player.level_index < self.MIN_LEVEL:
             return False, f"❌ 押镖需要达到境界等级 {self.MIN_LEVEL}（练气后期）。", {}
 
-        user_cd = await self.db.ext.get_user_cd(user_id)
-        if not user_cd:
-            await self.db.ext.create_user_cd(user_id)
-            user_cd = await self.db.ext.get_user_cd(user_id)
-        if user_cd.type != UserStatus.IDLE:
-            return False, f"❌ 你当前正{UserStatus.get_name(user_cd.type)}，无法押镖！", {}
-
         # 镖银与修为按境界浮动（v3.18.4 数值平衡：押镖收益对历练的风险溢价压缩到合理区间）
         base = 2000 + player.level_index * 500
         escort_bonus = await self._companion_bonus(user_id, "escort")
@@ -84,7 +77,14 @@ class EscortManager:
             "escort_gold": escort_gold,
             "escort_exp": escort_exp,
         }
-        await self.db.ext.set_user_busy(user_id, UserStatus.DELIVERING, now + self.ESCORT_DURATION, extra_data=extra)
+        # v3.57.2：原子占位，避免与历练/秘境/双开押镖并发互相覆盖状态
+        if not await self.db.ext.claim_user_busy_if_idle(
+            user_id, UserStatus.DELIVERING, now + self.ESCORT_DURATION, extra_data=extra
+        ):
+            cur_cd = await self.db.ext.get_user_cd(user_id)
+            if cur_cd and cur_cd.type != UserStatus.IDLE:
+                return False, f"❌ 你当前正{UserStatus.get_name(cur_cd.type)}，无法押镖！", {}
+            return False, "❌ 你当前正忙，无法押镖！", {}
 
         msg = (
             f"🛡️ 你接下了一趟灵石镖！\n"
@@ -114,6 +114,23 @@ class EscortManager:
         extra = user_cd.get_extra_data() if hasattr(user_cd, "get_extra_data") else {}
         escort_gold = int(extra.get("escort_gold", 2000))
         escort_exp = int(extra.get("escort_exp", 1000))
+
+        # v3.57.2：补齐宗门生财阵与灵兽（噬金鼠）灵石加成
+        try:
+            if getattr(player, "sect_id", 0):
+                from .sect_tech_manager import SectTechManager
+                tech_gold = await SectTechManager(self.db).get_gold_bonus(int(player.sect_id))
+                if tech_gold > 0:
+                    escort_gold = int(escort_gold * (1 + tech_gold))
+        except Exception:
+            pass
+        try:
+            from .pet_manager import PetManager
+            pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(user_id)
+            if pet_gold > 0:
+                escort_gold = int(escort_gold * (1 + pet_gold))
+        except Exception:
+            pass
 
         # v3.25.5：先原子抢占结算权（防并发双领镖银），再原子记账
         if not await self.db.ext.claim_user_free_if_type(user_id, UserStatus.DELIVERING):
@@ -174,7 +191,7 @@ class EscortManager:
         if not self.storage_ring_mgr.has_item(attacker, self.ROB_ITEM, 1):
             return False, f"❌ 劫镖需要消耗【{self.ROB_ITEM}】x1，你的储物戒里没有。"
 
-        # 劫镖冷却（10分钟）
+        # 劫镖冷却（10分钟）：CAS 原子占位，防止并发两次 /劫镖 同时穿过冷却校验
         cd_key = f"escort_rob_cd_{attacker.user_id}"
         cd_value = await self.db.ext.get_system_config(cd_key)
         now_ts = int(time.time())
@@ -182,10 +199,26 @@ class EscortManager:
             remain = int(cd_value) - now_ts
             return False, f"❌ 劫镖调息中，请 {remain // 60} 分 {remain % 60} 秒后再来。"
 
+        new_cd = str(now_ts + self.ROB_COOLDOWN)
+        expect = cd_value if cd_value not in (None, "") else None
+        if not await self.db.ext.syscfg_cas(cd_key, new_cd, expect):
+            cur_cd = await self.db.ext.get_system_config(cd_key)
+            remain = max(0, int(cur_cd) - now_ts) if cur_cd and cur_cd.isdigit() else 0
+            return False, f"❌ 劫镖调息中，请 {remain // 60} 分 {remain % 60} 秒后再来。"
+
         success, _ = await self.storage_ring_mgr.retrieve_item(attacker, self.ROB_ITEM, 1)
         if not success:
+            # 扣除失败：释放刚占用的冷却位（仅删除仍是本次写入的值）
+            await self.db.conn.execute(
+                "DELETE FROM system_config WHERE key = ? AND value = ?", (cd_key, new_cd)
+            )
+            await self.db.conn.commit()
             return False, "❌ 消耗迷神香失败。"
-        await self.db.ext.set_system_config(cd_key, str(now_ts + self.ROB_COOLDOWN))
+        try:
+            from .weekly_report_manager import WeeklyReportManager
+            await WeeklyReportManager(self.db).record_rob(attacker.user_id)
+        except Exception:
+            pass
 
         # 用天道压制引擎快速构建双方战斗属性
         def build_stats(p: Player) -> CombatStats:

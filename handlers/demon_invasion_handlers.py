@@ -4,7 +4,7 @@ from astrbot.api.all import At
 from ..data import DataBase
 from ..managers.demon_invasion_manager import DemonInvasionManager
 from ..models import Player
-from .utils import player_required
+from .utils import player_required, extract_at_target
 
 class DemonInvasionHandlers:
     def __init__(self, db: DataBase, demon_mgr: DemonInvasionManager, storage_ring_mgr):
@@ -30,7 +30,10 @@ class DemonInvasionHandlers:
             if self.context:
                 from astrbot.api.event import MessageChain
                 platforms = self.context.platform_manager.get_insts()
-                platform_name = platforms[0].meta().name if platforms and hasattr(platforms[0], 'meta') and callable(platforms[0].meta) else "unknown"
+                platform_name = "unknown"
+                if platforms and hasattr(platforms[0], 'meta') and callable(platforms[0].meta):
+                    _m = platforms[0].meta()
+                    platform_name = getattr(_m, "id", None) or getattr(_m, "name", None) or "unknown"
 
                 for uid in demon_ids:
                     umo = f"{platform_name}:PrivateMessage:{uid}"
@@ -47,14 +50,7 @@ class DemonInvasionHandlers:
 
     @player_required
     async def handle_catch(self, player: Player, event: AstrMessageEvent, target: str = ""):
-        target_id = None
-        if hasattr(event, 'message_obj') and event.message_obj:
-            for comp in event.message_obj.message:
-                if isinstance(comp, At):
-                    target_id = str(comp.qq)
-                    break
-        if not target_id and target.strip().lstrip("@").isdigit():
-            target_id = target.strip().lstrip("@")
+        target_id = extract_at_target(event, target)
 
         if not target_id:
             yield event.plain_result("❌ 请使用 @某人 指定你要查验的修士。")

@@ -3,6 +3,7 @@
 秘境系统管理器 - 处理秘境探索、奖励等逻辑
 """
 
+import json
 import random
 import time
 from typing import Tuple, List, Optional, Dict, TYPE_CHECKING
@@ -44,33 +45,62 @@ class RiftManager:
             {"name": "功法残页", "weight": 20, "min": 1, "max": 2},
             {"name": "天材地宝", "weight": 15, "min": 1, "max": 1},
         ],
+        4: [  # 玄冰地宫
+            {"name": "玄铁", "weight": 25, "min": 3, "max": 6},
+            {"name": "星辰石", "weight": 25, "min": 2, "max": 5},
+            {"name": "灵兽内丹", "weight": 20, "min": 2, "max": 3},
+            {"name": "天材地宝", "weight": 18, "min": 1, "max": 2},
+            {"name": "混沌精华", "weight": 12, "min": 1, "max": 1},
+        ],
+        5: [  # 上古遗迹
+            {"name": "星辰石", "weight": 25, "min": 3, "max": 6},
+            {"name": "天材地宝", "weight": 25, "min": 2, "max": 4},
+            {"name": "混沌精华", "weight": 20, "min": 1, "max": 2},
+            {"name": "神兽之骨", "weight": 15, "min": 1, "max": 1},
+            {"name": "远古秘籍", "weight": 10, "min": 1, "max": 1},
+            {"name": "仙器碎片", "weight": 5, "min": 1, "max": 1},
+        ],
     }
-    
-    # 秘境稀有丹药掉落表（按秘境等级分组，低概率掉落通用增益丹）
+
+    # 秘境稀有丹药掉落表（按秘境等级分组，全部使用真实存在的丹药名）
     RIFT_PILL_DROP_TABLE = {
         1: [  # 低级秘境 - 3%概率掉落
-            {"name": "三品凝神增益丹", "weight": 100, "min": 1, "max": 1},
+            {"name": "聚灵丹", "weight": 100, "min": 1, "max": 1},
         ],
         2: [  # 中级秘境 - 5%概率掉落
-            {"name": "三品凝神增益丹", "weight": 50, "min": 1, "max": 1},
-            {"name": "四品破境增益丹", "weight": 40, "min": 1, "max": 1},
-            {"name": "五品渡劫增益丹", "weight": 10, "min": 1, "max": 1},
+            {"name": "玄灵丹", "weight": 50, "min": 1, "max": 1},
+            {"name": "碧灵丹", "weight": 40, "min": 1, "max": 1},
+            {"name": "紫府丹", "weight": 10, "min": 1, "max": 1},
         ],
         3: [  # 高级秘境 - 10%概率掉落
-            {"name": "四品破境增益丹", "weight": 40, "min": 1, "max": 1},
-            {"name": "五品渡劫增益丹", "weight": 30, "min": 1, "max": 1},
-            {"name": "六品破境增益丹", "weight": 20, "min": 1, "max": 1},
-            {"name": "七品化神增益丹", "weight": 10, "min": 1, "max": 1},
+            {"name": "黄龙丹", "weight": 40, "min": 1, "max": 1},
+            {"name": "青云丹", "weight": 30, "min": 1, "max": 1},
+            {"name": "天元丹", "weight": 20, "min": 1, "max": 1},
+            {"name": "金阳丹", "weight": 10, "min": 1, "max": 1},
+        ],
+        4: [  # 玄冰地宫 - 15%概率掉落
+            {"name": "九转灵丹", "weight": 40, "min": 1, "max": 1},
+            {"name": "龙虎丹", "weight": 30, "min": 1, "max": 1},
+            {"name": "凤凰涅槃丹", "weight": 20, "min": 1, "max": 1},
+            {"name": "麒麟圣丹", "weight": 10, "min": 1, "max": 1},
+        ],
+        5: [  # 上古遗迹 - 20%概率掉落
+            {"name": "紫霄神丹", "weight": 40, "min": 1, "max": 1},
+            {"name": "九天玄丹", "weight": 30, "min": 1, "max": 1},
+            {"name": "星辰造化丹", "weight": 20, "min": 1, "max": 1},
+            {"name": "混元道丹", "weight": 10, "min": 1, "max": 1},
         ],
     }
-    
+
     # 秘境丹药掉落概率（百分比）
     RIFT_PILL_DROP_CHANCE = {
         1: 3,   # 低级秘境 3%
         2: 5,   # 中级秘境 5%
         3: 10,  # 高级秘境 10%
+        4: 15,  # 玄冰地宫 15%
+        5: 20,  # 上古遗迹 20%
     }
-    
+
     def __init__(self, db: DataBase, config_manager=None, storage_ring_manager: "StorageRingManager" = None):
         self.db = db
         self.config_manager = config_manager
@@ -193,7 +223,7 @@ class RiftManager:
         ):
             return False, "❌ 你当前正忙于其他事务，无法探索秘境！"
         
-        return True, f"✨ 你进入了『{rift.rift_name}』！探索需要 {self.explore_duration//60} 分钟。\n使用 /完成探索 领取奖励"
+        return True, f"✨ 你进入了『{rift.rift_name}』！探索需要 {self.explore_duration//60} 分钟。\n使用 /完成秘境探索 领取奖励"
     
     async def finish_exploration(
         self,
@@ -277,16 +307,14 @@ class RiftManager:
         dropped_items = []
         item_msg = ""
         dropped_items = await self._roll_rift_drops(player, rift_level, event["item_chance"])
+        pill_counts = {}
         if dropped_items:
             item_lines = []
             for item_name, count in dropped_items:
                 # 检查是否为丹药，丹药存入丹药背包，其他存入储物戒
                 is_pill = self._is_pill_item(item_name)
                 if is_pill:
-                    # 存入丹药背包
-                    inventory = player.get_pills_inventory()
-                    inventory[item_name] = inventory.get(item_name, 0) + count
-                    player.set_pills_inventory(inventory)
+                    pill_counts[item_name] = pill_counts.get(item_name, 0) + count
                     item_lines.append(f"  · {item_name} x{count}（丹药背包）")
                 elif self.storage_ring_manager:
                     success, _ = await self.storage_ring_manager.store_item(player, item_name, count, silent=True)
@@ -299,10 +327,29 @@ class RiftManager:
             if item_lines:
                 item_msg = "\n\n📦 获得物品：\n" + "\n".join(item_lines)
         
-        # 7. 应用奖励（v3.25.5：改原子记账，不再整行覆写快照；掉落的丹药单独落库）
+        # 7. 应用奖励（v3.25.5：改原子记账，不再整行覆写快照）
         await self.db.add_player_exp(user_id, exp_reward)
         await self.db.add_player_gold(user_id, gold_reward)
-        await self.db.update_player_fields(user_id, pills_inventory=player.pills_inventory)
+        # v3.57.2：仅在本次实际掉落丹药时，事务内基于最新背包写回，避免覆盖并发服用结果
+        if pill_counts:
+            await self.db.begin_immediate()
+            try:
+                fresh = await self.db.get_player_by_id(user_id)
+                inv = fresh.get_pills_inventory() if fresh else {}
+                if not isinstance(inv, dict):
+                    inv = {}
+                for pname, pcount in pill_counts.items():
+                    inv[pname] = inv.get(pname, 0) + pcount
+                await self.db.update_player_fields(
+                    user_id,
+                    pills_inventory=json.dumps(inv, ensure_ascii=False),
+                    commit=False,
+                )
+                await self.db.conn.commit()
+                player.set_pills_inventory(inv)
+            except Exception:
+                await self.db.conn.rollback()
+                raise
 
         # v3.19.0 天骄榜：赛季修为增量（异常安全）
         try:
@@ -312,8 +359,8 @@ class RiftManager:
         except Exception:
             pass
         
-        # 8. 清除CD
-        await self.db.ext.set_user_free(user_id)
+        # 8. 状态已在结算入口由 claim_user_free_if_type 原子清空，此处不再重复 set_user_free
+        # （避免清空并发新开的探索状态）
         
         msg = f"""
 🌀 探索完成 - {rift_name}
@@ -418,8 +465,9 @@ class RiftManager:
         if not user_cd or user_cd.type != UserStatus.EXPLORING:
             return False, "❌ 你当前不在探索秘境！"
         
-        # 3. 清除CD状态
-        await self.db.ext.set_user_free(user_id)
+        # 3. 原子清除探索状态（仅当仍为 EXPLORING，避免清空并发新开的探索）
+        if not await self.db.ext.claim_user_free_if_type(user_id, UserStatus.EXPLORING):
+            return False, "❌ 你当前不在探索秘境！"
         
         return True, "✅ 你已退出秘境，本次探索未获得任何奖励。"
     

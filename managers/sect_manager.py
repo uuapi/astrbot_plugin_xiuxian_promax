@@ -680,21 +680,12 @@ class SectManager:
             win_key = f"sect_battle_wins_{user_id}"
             current_wins = await self.db.ext.syscfg_adjust_number(win_key, 1)
 
-            if current_wins == 1 and not player.title:
-                player.title = "初露锋芒"
-                title_msg = "\n👑 恭喜你！赢得大比首胜，获得荣誉称号【初露锋芒】！"
-            elif current_wins >= 3 and player.title not in ["一代宗师", "灭世魔神"]:
-                player.title = "一代宗师"
-                title_msg = "\n👑 恭喜你！累计胜场达到 3 场，获得荣誉称号【一代宗师】！"
-
-            # 图鉴双写：此前大比称号只写展示位，图鉴/加成拿不到
+            # v3.57.2：统一走称号系统（事务内重读+落库），移除手写展示位称号与重复提示
             try:
-                from .title_manager import TitleManager
-                tm = TitleManager(self.db)
-                grant_msg = tm.grant_by_key(player, "sect_battle_win", current_wins)
+                from .title_hooks import TitleHooks
+                grant_msg = await TitleHooks(self.db).bump_value(player, "sect_battle_win", current_wins)
                 if grant_msg:
                     title_msg += grant_msg
-                    await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
             except Exception as e:
                 logger.warning(f"大比称号写入图鉴失败: {e}")
 

@@ -140,14 +140,22 @@ class GroupChronicleManager:
         return f"⚔️ 斗法台锦标赛落幕，{name or '神秘修士'} 技压群雄，问鼎冠军！"
 
     async def _entry_ascension(self) -> Optional[str]:
-        data = await self._get_json("ascension_project")
-        if not data:
+        """登仙台状态实际存于 ascension_stage / ascension_funds 数值键"""
+        try:
+            stage = await self.db.ext.syscfg_get_number("ascension_stage")
+            funds = await self.db.ext.syscfg_get_number("ascension_funds")
+        except Exception:
             return None
-        stage = data.get("stage")
-        funds = data.get("funds")
-        if stage is None and funds is None:
+        if stage == 0 and funds == 0:
+            data = await self._get_json("ascension_project")
+            if data:
+                stage = int(data.get("stage", 0) or 0)
+                funds = int(data.get("funds", 0) or 0)
+        if stage == 0 and funds == 0:
             return None
-        return f"🗼 登仙台修建进度：阶段「{stage}」，已募集灵石 {funds}。"
+        names = ["残垣", "基石", "台身", "灵坛", "仙门", "通天"]
+        stage_name = names[stage] if 0 <= stage < len(names) else "通天"
+        return f"🗼 登仙台修建进度：当前阶段「{stage_name}」，已募集灵石 {funds:,}。"
 
     async def _entry_records(self) -> Optional[str]:
         """全服之最：修为最高 + 境界最高（兜底条目）"""

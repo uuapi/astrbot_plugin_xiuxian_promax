@@ -115,8 +115,9 @@ class ReincarnationManager:
             player.permanent_pill_gains = "{}"
 
             player.tutorial_step = 0
-            player.reincarnation_count += 1
-            player.fate_points += earned_points
+            # v3.57.2 修复：转生次数/仙缘点基于事务内最新值累加，避免旧快照覆盖并发写入
+            player.reincarnation_count = (fresh.reincarnation_count if fresh else player.reincarnation_count) + 1
+            player.fate_points = (fresh.fate_points if fresh else player.fate_points) + earned_points
 
             # 保存永久加成（含传家宝）——字段级写回，事务内挂账
             player.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)

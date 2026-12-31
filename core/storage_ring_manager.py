@@ -40,35 +40,57 @@ class StorageRingManager:
         return self.get_ring_capacity(player.storage_ring) + self.get_enchant_bonus(player)
 
     async def enchant_ring(self, player: Player, stone_count: int = 1) -> Tuple[bool, str]:
-        """空间附魔：消耗空间石永久扩充储物戒容量"""
+        """空间附魔：消耗空间石永久扩充储物戒容量（事务化防并发双扣/覆盖）"""
         if stone_count <= 0:
             return False, "❌ 请输入有效的空间石数量。"
-
-        current_enchant = self.get_enchant_bonus(player)
-        if current_enchant >= self.ENCHANT_MAX:
-            return False, f"❌ 空间附魔已达上限（+{self.ENCHANT_MAX}容量）。"
-
-        stones_usable = min(stone_count, (self.ENCHANT_MAX - current_enchant) // self.ENCHANT_BONUS_PER_STONE)
-        if stones_usable <= 0:
-            return False, f"❌ 剩余可附魔空间不足 {self.ENCHANT_BONUS_PER_STONE} 点，无法继续。"
-
-        need = stones_usable
-        if not self.has_item(player, self.ENCHANT_ITEM, need):
-            have = self.get_item_count(player, self.ENCHANT_ITEM)
-            return False, f"❌ 空间石不足（拥有 {have}，需要 {need}）。"
-
-        success, msg = await self.retrieve_item(player, self.ENCHANT_ITEM, need)
-        if not success:
-            return False, f"❌ 扣除空间石失败：{msg}"
-
+        await self.db.begin_immediate()
         try:
-            data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            current_enchant = self.get_enchant_bonus(fresh)
+            if current_enchant >= self.ENCHANT_MAX:
+                await self.db.conn.rollback()
+                return False, f"❌ 空间附魔已达上限（+{self.ENCHANT_MAX}容量）。"
+            stones_usable = min(stone_count, (self.ENCHANT_MAX - current_enchant) // self.ENCHANT_BONUS_PER_STONE)
+            if stones_usable <= 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 剩余可附魔空间不足 {self.ENCHANT_BONUS_PER_STONE} 点，无法继续。"
+            need = stones_usable
+            if not self.has_item(fresh, self.ENCHANT_ITEM, need):
+                have = self.get_item_count(fresh, self.ENCHANT_ITEM)
+                await self.db.conn.rollback()
+                return False, f"❌ 空间石不足（拥有 {have}，需要 {need}）。"
+            success, msg = await self.retrieve_item(
+                fresh, self.ENCHANT_ITEM, need, external_transaction=True
+            )
+            if not success:
+                await self.db.conn.rollback()
+                return False, f"❌ 扣除空间石失败：{msg}"
+            try:
+                data = json.loads(fresh.permanent_bonus) if fresh.permanent_bonus else {}
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+            data["storage_enchant"] = current_enchant + need * self.ENCHANT_BONUS_PER_STONE
+            fresh.permanent_bonus = json.dumps(data, ensure_ascii=False)
+            await self.db.update_player_fields(
+                player.user_id,
+                permanent_bonus=fresh.permanent_bonus,
+                storage_ring_items=fresh.storage_ring_items,
+                commit=False,
+            )
+            await self.db.conn.commit()
         except Exception:
-            data = {}
-        data["storage_enchant"] = current_enchant + need * self.ENCHANT_BONUS_PER_STONE
-        player.permanent_bonus = json.dumps(data, ensure_ascii=False)
-        await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
-
+            await self.db.conn.rollback()
+            raise
+        player.permanent_bonus = fresh.permanent_bonus
+        try:
+            player.set_storage_ring_items(fresh.get_storage_ring_items())
+        except Exception:
+            pass
         return True, (
             f"✨ 空间附魔成功！\n"
             f"━━━━━━━━━━━━━━━\n"

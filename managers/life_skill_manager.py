@@ -52,26 +52,34 @@ class LifeSkillManager:
                 f"改换职业需消耗 {CHANGE_COST:,} 灵石"
             )
 
-        current = self.get_skill(player)
-        if current == skill_name:
-            return False, f"❌ 你已经是【{skill_name}】了。"
-
-        cost = 0 if not current else CHANGE_COST
-        if cost and player.gold < cost:
-            return False, f"❌ 改换职业需要 {cost:,} 灵石。"
-
-        # v3.25.5：条件原子扣款 + 定向落库（不再整行覆写；cost 可为 0）
-        if cost:
-            cursor = await self.db.conn.execute(
-                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-                (cost, player.user_id, cost)
-            )
-            await self.db.conn.commit()
-            if cursor.rowcount == 0:
+        # v3.57.2：事务内重读 + 条件扣款 + 写职业，防并发改换双扣
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 未找到你的修仙档案。"
+            current = self.get_skill(fresh)
+            if current == skill_name:
+                await self.db.conn.rollback()
+                return False, f"❌ 你已经是【{skill_name}】了。"
+            cost = 0 if not current else CHANGE_COST
+            if cost and fresh.gold < cost:
+                await self.db.conn.rollback()
                 return False, f"❌ 改换职业需要 {cost:,} 灵石。"
-            player.gold -= cost
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ?, life_skill = ? WHERE user_id = ? AND gold >= ?",
+                (cost, skill_name, player.user_id, cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 改换职业需要 {cost:,} 灵石。"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        player.gold = max(0, int(getattr(player, "gold", 0) or 0) - cost)
         player.life_skill = skill_name
-        await self.db.update_player_fields(player.user_id, life_skill=skill_name)
 
         info = LIFE_SKILLS[skill_name]
         return True, (

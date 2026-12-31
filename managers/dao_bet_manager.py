@@ -198,7 +198,7 @@ class DaoBetManager:
         uid = player.user_id
         side = self.SIDES.get((side_str or "").strip())
         if not side:
-            return False, (settle_msg + "\n❌ 用法：/天道盘 押 <红|玄> <灵石>（100 - 50000）").strip()
+            return False, (settle_msg + "\n❌ 用法：/天道盘押 <红|玄> <灵石>（100 - 50000）").strip()
         try:
             amount = int(str(amount_str).strip().translate(str.maketrans("０１２３４５６７８９", "0123456789")))
         except (TypeError, ValueError):
@@ -286,7 +286,7 @@ class DaoBetManager:
         else:
             lines.append("🪙 我还未押注")
         lines.append("━━━━━━━━━━━━━━━")
-        lines.append("💡 /天道盘 押 <红|玄> <灵石>（100-50000，当日 24 点开奖）")
+        lines.append("💡 /天道盘押 <红|玄> <灵石>（100-50000，当日 24 点开奖）")
         lines.append("💡 押中按注额比例瓜分奖池，押错血本无归——孤注一掷，还是落袋为安？")
         if settle_msg:
             lines.insert(0, settle_msg)

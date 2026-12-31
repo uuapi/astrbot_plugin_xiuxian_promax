@@ -130,7 +130,8 @@ class BreakthroughManager:
         player: Player,
         pill_name: Optional[str] = None,
         temp_bonus: float = 0.0,
-        death_rate_multiplier: float = 1.0
+        death_rate_multiplier: float = 1.0,
+        consume_temp_effects: bool = False
     ) -> Tuple[bool, str, bool]:
         """执行突破"""
         # 1. 检查突破条件
@@ -148,44 +149,19 @@ class BreakthroughManager:
                 f"💡 无论成败资费皆消耗，请做好万全准备再闯关。"
             ), False
 
-        # ===== 核心修复：扣除玩家背包里的破境丹 =====
+        # ===== 破境丹校验：先确认配置与持有，实际扣除放到资费扣除成功之后 =====
+        # v3.57.2 修复：原实现先扣丹再扣资费，资费不足/扣款失败会白扣一颗破境丹
+        pill_data = None
         if pill_name:
-            # 先校验丹药配置，防止扣了丹却没有任何加成
             pill_data = self.config_manager.pills_data.get(pill_name)
             if not pill_data or pill_data.get("subtype") != "breakthrough":
                 return False, f"❌ 【{pill_name}】不是有效的破境丹，已中止突破（未消耗丹药）！", False
             target_level = pill_data.get("target_level_index", -1)
             if target_level != player.level_index + 1:
                 return False, f"❌ 【{pill_name}】不适用于本次突破（它用于突破到第{target_level + 1}境界），已中止（未消耗丹药）！", False
-
             inventory = player.get_pills_inventory()
-            if pill_name in inventory and inventory[pill_name] > 0:
-                inventory[pill_name] -= 1
-                if inventory[pill_name] <= 0:
-                    del inventory[pill_name]
-                player.set_pills_inventory(inventory)
-                await self.db.update_player_fields(
-                    player.user_id,
-                    pills_inventory=player.pills_inventory,
-                )
-            else:
+            if pill_name not in inventory or inventory[pill_name] <= 0:
                 return False, f"❌ 你的背包中没有【{pill_name}】，无法使用！", False
-        # =========================================
-
-        # 2. 计算成功率（v3.55.1：天象/黄历乘数已纳入 calculate 口径）
-        success_rate, rate_info = await self.calculate_breakthrough_success_rate(player, pill_name, temp_bonus)
-
-        level_data = self.config_manager.get_level_data(player.cultivation_type)
-
-        # v3.50.0 仙缘突破卷：自动消耗一张，成功率 +8%
-        try:
-            from ..managers.reincarnation_manager import ReincarnationManager
-            charge_bonus, charge_note = await ReincarnationManager.consume_bt_charge(self.db, player)
-            if charge_bonus > 0:
-                success_rate = min(1.0, success_rate + charge_bonus)
-                rate_info += charge_note
-        except Exception:
-            pass
 
         # 3. 判定突破结果（资费已缴，无论成败不退）
         # v3.56.0 修复：资费必须真正落库（原实现只改内存对象 player.gold，玩家可无限白嫖突破）
@@ -197,6 +173,46 @@ class BreakthroughManager:
             ), False
         player.gold = max(0, player.gold - breakthrough_cost)
         cost_note = f"\n💰 突破资费：-{breakthrough_cost:,} 灵石（剩余 {player.gold:,}）"
+
+        # 资费确认扣除后再扣破境丹（扣丹失败则退回资费，避免白扣）
+        if pill_name:
+            inventory = player.get_pills_inventory()
+            if pill_name not in inventory or inventory[pill_name] <= 0:
+                await self.db.add_player_gold(player.user_id, breakthrough_cost)
+                player.gold += breakthrough_cost
+                return False, f"❌ 你的背包中没有【{pill_name}】，无法使用！", False
+            inventory[pill_name] -= 1
+            if inventory[pill_name] <= 0:
+                del inventory[pill_name]
+            player.set_pills_inventory(inventory)
+            await self.db.update_player_fields(
+                player.user_id,
+                pills_inventory=player.pills_inventory,
+            )
+
+        # 2. 计算成功率（v3.55.1：天象/黄历乘数已纳入 calculate 口径）
+        success_rate, rate_info = await self.calculate_breakthrough_success_rate(player, pill_name, temp_bonus)
+
+        level_data = self.config_manager.get_level_data(player.cultivation_type)
+
+        # 破境丹最大成功率上限：后续突破卷/连败保底/周目加成均不得突破该上限
+        pill_max_rate = 1.0
+        if pill_name and pill_data:
+            try:
+                pill_max_rate = max(0.0, min(1.0, float(pill_data.get("max_success_rate", 1.0))))
+            except (TypeError, ValueError):
+                pill_max_rate = 1.0
+        rate_cap = min(0.98, pill_max_rate)
+
+        # v3.50.0 仙缘突破卷：自动消耗一张，成功率 +8%
+        try:
+            from ..managers.reincarnation_manager import ReincarnationManager
+            charge_bonus, charge_note = await ReincarnationManager.consume_bt_charge(self.db, player)
+            if charge_bonus > 0:
+                success_rate = min(1.0, pill_max_rate, success_rate + charge_bonus)
+                rate_info += charge_note
+        except Exception:
+            pass
 
         # ===== v6.20 连败保底（v3.18.4 调整）：连败3次后成功率提升。
         # 提升幅度随基础成功率衰减：≥5% 的境界固定 +15%；<5% 的境界 +3倍基础成功率
@@ -210,7 +226,7 @@ class BreakthroughManager:
         fail_streak = int(pity_data.get("bt_fail_streak", 0))
         if fail_streak >= 3:
             pity_bonus = 0.15 if success_rate >= 0.05 else success_rate * 3
-            success_rate = min(0.98, success_rate + pity_bonus)
+            success_rate = min(rate_cap, success_rate + pity_bonus)
             cost_note += f"\n🌟 道心磨砺（连败{fail_streak}次）：本次成功率+{pity_bonus*100:.2f}%"
 
         # v3.19.0 新玩法：轮回周目成功率加成 + 天象对突破的影响（异常安全）
@@ -218,11 +234,21 @@ class BreakthroughManager:
             from ..managers.samsara_manager import SamsaraManager
             sr_bonus = SamsaraManager.get_success_rate_bonus(player)
             if sr_bonus > 0:
-                success_rate = min(0.98, success_rate + sr_bonus)
+                success_rate = min(rate_cap, success_rate + sr_bonus)
                 cost_note += f"\n🔄 周目神通：成功率+{sr_bonus:.0%}"
         except Exception:
             pass
         # （v3.55.1：天象/黄历乘数已统一纳入 calculate 口径，此处不再重复结算）
+
+        success_rate = max(0.0, min(success_rate, pill_max_rate))
+
+        # 突破尝试已确认消耗资源：此时才消耗临时突破丹药效果（提前返回的失败不消耗）
+        if consume_temp_effects:
+            try:
+                from .pill_manager import PillManager
+                await PillManager(self.db, self.config_manager).consume_breakthrough_effects(player)
+            except Exception as e:
+                logger.warning(f"消耗临时突破效果失败: {e}")
 
         # 渡劫必成符（道韵满100积累）：直接成功
         guarantee = int(pity_data.get("daoyun_guarantee", 0))
@@ -725,9 +751,12 @@ class BreakthroughManager:
             interest = int(loan["principal"] * loan["interest_rate"] * days_borrowed)
             total_due = loan["principal"] + interest
             
+            paid = False
             if player.gold >= total_due:
+                # v3.57.2 修复：校验条件扣款结果，扣款失败不得关闭贷款（原实现忽略返回值直接销账）
+                paid = await self.db.deduct_player_gold_if(player.user_id, total_due)
+            if paid:
                 player.gold -= total_due
-                await self.db.deduct_player_gold_if(player.user_id, total_due)
                 await self.db.ext.close_loan(loan["id"])
                 
                 bank_data = await self.db.ext.get_bank_account(player.user_id)

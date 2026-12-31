@@ -84,45 +84,63 @@ class TitleAuctionManager:
             return False, "❌ 无效编号。可选 1-3，/封号台 查看。"
 
         owner_key = self._owner_key(month, idx)
-        # 检查是否已被竞得
-        existing = await self.db.ext.get_system_config(owner_key)
-        if existing:
-            try:
-                prev = json.loads(existing)
-                return False, f"❌ 「{target['name']}」本月已被【{prev.get('buyer_name', '?')}】竞得。"
-            except (json.JSONDecodeError, TypeError):
-                return False, f"❌ 「{target['name']}」已被竞得。"
-
-        # 条件原子扣款
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (target["price"], player.user_id, target["price"])
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 灵石不足！「{target['name']}」需 {target['price']:,} 灵石。"
-
-        # CAS 占坑
         record = json.dumps({
             "buyer": player.user_id,
             "buyer_name": player.user_name or player.user_id[:8],
             "title": target["name"],
             "month": month,
         }, ensure_ascii=False)
-        claimed = await self.db.ext.syscfg_cas(owner_key, record, None)
-        if not claimed:
-            # 退款（并发竞争失败）
-            await self.db.add_player_gold(player.user_id, target["price"])
-            return False, f"❌ 「{target['name']}」刚刚被他人抢先竞得，灵石已退还。"
-
-        # 写入封号（permanent_bonus）
+        # v3.57.2：检查占坑 + 条件扣款 + 写封号放进同一事务，避免并发双卖/扣款后失败
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
         try:
-            data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
-        except (json.JSONDecodeError, TypeError):
-            data = {}
-        data["auction_title"] = target["name"]
-        player.permanent_bonus = json.dumps(data, ensure_ascii=False)
-        await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (owner_key,)
+            ) as cur:
+                existing_row = await cur.fetchone()
+            if existing_row and existing_row[0]:
+                await self.db.conn.rollback()
+                try:
+                    prev = json.loads(existing_row[0])
+                    return False, f"❌ 「{target['name']}」本月已被【{prev.get('buyer_name', '?')}】竞得。"
+                except (json.JSONDecodeError, TypeError):
+                    return False, f"❌ 「{target['name']}」已被竞得。"
+
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (target["price"], player.user_id, target["price"])
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！「{target['name']}」需 {target['price']:,} 灵石。"
+
+            import time as _t
+            cur = await self.db.conn.execute(
+                "INSERT OR IGNORE INTO system_config (key, value, updated_at) VALUES (?, ?, ?)",
+                (owner_key, record, int(_t.time())),
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 「{target['name']}」刚刚被他人抢先竞得，灵石已退还。"
+
+            fresh = await self.db.get_player_by_id(player.user_id) or player
+            try:
+                data = json.loads(fresh.permanent_bonus) if fresh.permanent_bonus else {}
+                if not isinstance(data, dict):
+                    data = {}
+            except (json.JSONDecodeError, TypeError):
+                data = {}
+            data["auction_title"] = target["name"]
+            fresh.permanent_bonus = json.dumps(data, ensure_ascii=False)
+            await self.db.update_player_fields(
+                fresh.user_id, permanent_bonus=fresh.permanent_bonus, commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        player.permanent_bonus = fresh.permanent_bonus
+        player.gold = max(0, int(getattr(player, "gold", 0) or 0) - target["price"])
 
         return True, (
             f"🏛️ 恭喜！你竞得封号「{target['name']}」！\n"

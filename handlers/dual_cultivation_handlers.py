@@ -6,7 +6,7 @@ from astrbot.api.all import At
 from ..data import DataBase
 from ..managers.dual_cultivation_manager import DualCultivationManager
 from ..models import Player
-from .utils import player_required
+from .utils import player_required, extract_at_target
 
 __all__ = ["DualCultivationHandlers"]
 
@@ -21,15 +21,9 @@ class DualCultivationHandlers:
     @player_required
     async def handle_dual_request(self, player: Player, event: AstrMessageEvent, target: str = ""):
         """发起双修"""
-        # 尝试从 message chain 中获取 at
-        target_id = None
-        for component in event.message_obj.message:
-            if isinstance(component, At):
-                target_id = str(component.qq) # 假设是 QQ 适配器
-                break
-        
+        # 尝试从 message chain / 参数中获取 at（跳过机器人与发送者自身）
+        target_id = extract_at_target(event, target)
         if not target_id:
-            # 尝试从 target 参数中提取
             target_id = self._extract_user_id(target)
         
         if not target_id:

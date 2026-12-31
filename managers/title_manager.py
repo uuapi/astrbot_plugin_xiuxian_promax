@@ -29,6 +29,15 @@ class TitleManager:
         except Exception:
             return {}
 
+    def _get_auction_title(self, player: Player) -> str:
+        try:
+            data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
+            if isinstance(data, dict):
+                return str(data.get("auction_title") or "")
+        except Exception:
+            pass
+        return ""
+
     def _save_owned(self, player: Player, owned: Dict[str, float]):
         try:
             data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
@@ -104,6 +113,15 @@ class TitleManager:
             # 1. 提前获取需要查外部表的属性
             pet_level = 0
             land_level = 0
+            tower_best = 0
+            hunt_total = 0
+            ladder_pts = 0
+            try:
+                tower_best = await self.db.ext.syscfg_get_number(f"tower_best_{fresh.user_id}")
+                hunt_total = await self.db.ext.syscfg_get_number(f"hunt_total_{fresh.user_id}")
+                ladder_pts = await self.db.ext.syscfg_get_number(f"ladder_pts_{fresh.user_id}")
+            except Exception:
+                pass
 
             try:
                 async with self.db.conn.execute("SELECT level FROM player_pets WHERE user_id = ?", (fresh.user_id,)) as cur:
@@ -184,6 +202,12 @@ class TitleManager:
                         met = pet_level >= cond
                     elif how == "land_level":
                         met = land_level >= cond
+                    elif how == "tower_floor":
+                        met = tower_best >= cond
+                    elif how == "hunt_count":
+                        met = hunt_total >= cond
+                    elif how == "ladder_points":
+                        met = ladder_pts >= cond
 
                     # 外部事件累进类：读批量计数缓存
                     elif how not in ("manual", "furnace_max"):
@@ -256,10 +280,14 @@ class TitleManager:
         # 容错处理：去除首尾空格和 @ 符号
         clean_name = title_name.strip().lstrip("@") if title_name else ""
         
-        # 如果没填名字，自动佩戴最高品阶
+        auction_title = self._get_auction_title(player)
+        # 如果没填名字，自动佩戴最高品阶（无称号但有封号时佩戴封号）
         if not clean_name:
             best = self.get_active_title(player)
             if not best:
+                if auction_title:
+                    player.title = auction_title
+                    return True, f"✅ 已自动为你佩戴封号【{auction_title}】。"
                 return False, "❌ 你尚未拥有任何称号。"
             player.title = best["name"]
             return True, f"✅ 已自动为你佩戴最高品阶称号【{best['name']}】。"
@@ -268,10 +296,16 @@ class TitleManager:
             player.title = ""
             return True, "已摘下称号。"
 
+        if auction_title and clean_name == auction_title:
+            player.title = clean_name
+            return True, f"已佩戴封号【{clean_name}】。"
+
         # 容错匹配
         if clean_name not in owned:
             matched = [k for k in owned if k == clean_name or k.strip() == clean_name]
             if not matched:
+                if auction_title:
+                    return False, f"❌ 你尚未拥有称号【{clean_name}】。当前可用封号【{auction_title}】"
                 return False, f"❌ 你尚未拥有称号【{clean_name}】。发送 /称号图鉴 查看图鉴"
             clean_name = matched[0]
 
@@ -318,6 +352,9 @@ class TitleManager:
                 how_txt = self._how_text(t)
                 lines.append(f"  {mark}【{t['name']}】{how_txt}{active_mark}")
                 
+        auction_title = self._get_auction_title(player)
+        if auction_title:
+            lines.append(f"🏛️ 当前封号：【{auction_title}】（/佩戴称号 {auction_title} 可展示）")
         lines.append("━━━━━━━━━━━━━━━")
         lines.append("💡 加成自动按已拥有的最高品阶称号生效；/佩戴称号 <名> 更换展示")
         return "\n".join(lines)
@@ -403,7 +440,8 @@ class TitleManager:
     def my_titles_summary(self, player: Player) -> str:
         """展示玩家已拥有的所有称号，按品阶降序排列"""
         owned = self._load_owned(player)
-        if not owned:
+        auction_title = self._get_auction_title(player)
+        if not owned and not auction_title:
             return "📜 你目前尚未获得任何称号，快去探索仙途吧！"
         
         owned_titles = []
@@ -417,6 +455,10 @@ class TitleManager:
         best_title = owned_titles[0][0] if owned_titles else None
         
         lines = [f"🏅 我的称号（已拥有 {len(owned_titles)} 个）", "━━━━━━━━━━━━━━━"]
+        if auction_title:
+            amark = " ⭐当前佩戴" if player.title == auction_title else ""
+            lines.append(f"【封号】{auction_title}{amark}")
+            lines.append("  └ 天道封号台竞得 · 本月专属展示封号")
         for t, _ in owned_titles:
             tier_name = TIERS.get(t["tier"], ("未知",))[0]
             stats_desc = self._format_stats(t["stats"])

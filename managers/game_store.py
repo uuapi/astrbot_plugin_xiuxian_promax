@@ -51,11 +51,11 @@ class GameStore:
     def __init__(self, db):
         self.db = db
 
-    def note_call(self, feature: str) -> int:
-        """记录某玩法/指令今日调用次数（stats_{feature}_{YYYYMMDD}，日键自动清理）"""
+    async def note_call(self, feature: str) -> int:
+        """记录某玩法/指令今日调用次数（stats_cmd_{feature}_{YYYYMMDD}，日键自动清理）"""
         try:
-            key = f"stats_{feature}_{time.strftime('%Y%m%d')}"
-            return self.db.ext.syscfg_adjust_number(key, 1)
+            key = f"stats_cmd_{feature}_{time.strftime('%Y%m%d')}"
+            return await self.db.ext.syscfg_adjust_number(key, 1)
         except Exception:
             return 0
 
@@ -66,7 +66,7 @@ class GameStore:
             now = time.time()
             for i in range(days):
                 day = time.strftime("%Y%m%d", time.localtime(now - i * 86400))
-                raw = await self.db.ext.get_system_config(f"stats_{feature}_{day}")
+                raw = await self.db.ext.get_system_config(f"stats_cmd_{feature}_{day}")
                 result.append((day, int(raw) if raw and raw.isdigit() else 0))
         except Exception:
             pass

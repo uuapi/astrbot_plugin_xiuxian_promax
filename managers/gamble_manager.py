@@ -43,7 +43,18 @@ class GambleManager:
             return False, f"❌ 灵石不足！切 {count} 块原石需要 {total_cost:,} 灵石。"
 
         # ===== 修复点：动态获取可用物品池，防止出现配置里没有的“幽灵物品” =====
-        all_items = list(self.config_manager.items_data.values())
+        # v3.57.2：过滤不可入储物戒的条目（丹药/储物戒），避免切出即被 store_item 拒绝
+        all_items = []
+        for _it in self.config_manager.items_data.values():
+            _name = _it.get("name")
+            if not _name:
+                continue
+            try:
+                _can, _ = self.storage_ring_mgr.can_store_item(_name)
+            except Exception:
+                _can = _it.get("type") != "丹药"
+            if _can:
+                all_items.append(_it)
 
         def get_random_by_rank(rank):
             pool = [i for i in all_items if i.get("rank") == rank]
@@ -73,23 +84,35 @@ class GambleManager:
                 if roll < 0.80:
                     # 80% 废料 (黄阶)
                     item_name = get_random_by_rank("黄阶")
-                    results.append(f"切出了【{item_name}】（废料）")
-                    await self.storage_ring_mgr.store_item(fresh, item_name, 5, silent=True, external_transaction=True)
+                    ok_s, smsg = await self.storage_ring_mgr.store_item(fresh, item_name, 5, silent=True, external_transaction=True)
+                    if ok_s:
+                        results.append(f"切出了【{item_name}】（废料）")
+                    else:
+                        results.append(f"切出了一块废料（【{item_name}】无法存入储物戒：{smsg}）")
                 elif roll < 0.95:
                     # 15% 稀有材料 (玄阶)
                     item_name = get_random_by_rank("玄阶")
-                    results.append(f"✨ 切出了【{item_name}】！")
-                    await self.storage_ring_mgr.store_item(fresh, item_name, 1, silent=True, external_transaction=True)
+                    ok_s, smsg = await self.storage_ring_mgr.store_item(fresh, item_name, 1, silent=True, external_transaction=True)
+                    if ok_s:
+                        results.append(f"✨ 切出了【{item_name}】！")
+                    else:
+                        results.append(f"✨ 切出了【{item_name}】，但无法存入储物戒（{smsg}）")
                 elif roll < 0.999:
                     # 4.9% 地阶/天阶法宝
                     rank_pool = "天阶" if random.random() < 0.2 else "地阶"
                     item_name = get_random_by_rank(rank_pool)
-                    results.append(f"🎉 金光四射！切出了【{item_name}】！")
-                    await self.storage_ring_mgr.store_item(fresh, item_name, 1, silent=True, external_transaction=True)
+                    ok_s, smsg = await self.storage_ring_mgr.store_item(fresh, item_name, 1, silent=True, external_transaction=True)
+                    if ok_s:
+                        results.append(f"🎉 金光四射！切出了【{item_name}】！")
+                    else:
+                        results.append(f"🎉 金光四射！切出了【{item_name}】，但无法存入储物戒（{smsg}）")
                 else:
                     # 0.1% 极其稀有的彩蛋
-                    results.append("🌌 天地异象！你切出了传说中的【护府令】x3！")
-                    await self.storage_ring_mgr.store_item(fresh, "护府令", 3, silent=True, external_transaction=True)
+                    ok_s, smsg = await self.storage_ring_mgr.store_item(fresh, "护府令", 3, silent=True, external_transaction=True)
+                    if ok_s:
+                        results.append("🌌 天地异象！你切出了传说中的【护府令】x3！")
+                    else:
+                        results.append(f"🌌 天地异象！但【护府令】无法存入储物戒（{smsg}）")
 
             await self.db.update_player_fields(
                 fresh.user_id, storage_ring_items=fresh.storage_ring_items, commit=False

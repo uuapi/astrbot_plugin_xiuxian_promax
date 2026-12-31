@@ -156,6 +156,10 @@ class PlayerBountyManager:
             target = next((b for b in pool if b["id"] == bounty_id), None)
             if target is None:
                 return False, "❌ 未找到该编号的悬赏（可能已被完成或过期）。"
+            if not target.get("taken_by") and int(time.time()) - int(target.get("created_at", 0)) > self.EXPIRE_SECONDS:
+                # v3.57.2：过期悬赏不可再接，顺手触发清理退款
+                await self._cleanup_expired()
+                return False, "❌ 该悬赏已超过 72 小时有效期，赏金已退回发布者。"
             if target["poster_id"] == player.user_id:
                 return False, "❌ 不能接自己发布的悬赏。"
             if target.get("taken_by"):
@@ -187,6 +191,21 @@ class PlayerBountyManager:
             if target.get("taken_by") != taker.user_id:
                 return False, "❌ 该悬赏不是由你接下的。"
             elapsed = int(time.time()) - target["taken_at"]
+            if elapsed > 24 * 3600:
+                # v3.57.2：接单后超过 24 小时未提交，按规则摘除并退回发布者
+                new_pool = [b for b in pool if b["id"] != bounty_id]
+                if await self._save_pool_cas(raw, new_pool):
+                    await self.db.add_player_gold(target["poster_id"], target["reward"])
+                    try:
+                        from .enhance_systems import MailboxManager
+                        await MailboxManager(self.db).send(
+                            target["poster_id"], "悬赏行会通知",
+                            f"你的悬赏（#{bounty_id}「{target['desc']}」）被接单后 24 小时未完成，赏金 {target['reward']:,} 灵石已退回。"
+                        )
+                    except Exception:
+                        pass
+                    return False, "❌ 该悬赏接单已超过 24 小时，已自动退回发布者赏金。"
+                continue
             if elapsed < self.MIN_RUN_MINUTES * 60:
                 remain = self.MIN_RUN_MINUTES * 60 - elapsed
                 return False, f"❌ 接单尚未满 {self.MIN_RUN_MINUTES} 分钟（还需 {remain // 60} 分），再等等。"

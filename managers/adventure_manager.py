@@ -324,6 +324,14 @@ class AdventureManager:
 
             # 处理物品掉落，传递 external_transaction=True
             dropped_items, item_msg = await self._handle_drops(player, route, event, external_transaction=True)
+            # v3.57.2 修复：掉落物品在事务内挂账写回（原实现 external_transaction 只改内存对象，
+            # 提交事务时从未 UPDATE storage_ring_items，掉落提示获得物品实际未入库）
+            if dropped_items:
+                await self.db.update_player_fields(
+                    player.user_id,
+                    storage_ring_items=player.storage_ring_items,
+                    commit=False,
+                )
 
             # 修改玩家属性
             # v6.21 境界压制衰减：超出路线需求10级以上，每级-5%（下限40%）
@@ -398,6 +406,14 @@ class AdventureManager:
                         rewards["exp"] = int(rewards["exp"] * (1 + tech_exp))
                     if tech_gold > 0:
                         rewards["gold"] = int(rewards["gold"] * (1 + tech_gold))
+            except Exception:
+                pass
+            # v3.57.2：灵兽（噬金鼠）灵石加成
+            try:
+                from .pet_manager import PetManager
+                pet_gold = await PetManager(self.db, self.storage_ring_manager).get_gold_bonus(player.user_id)
+                if pet_gold > 0:
+                    rewards["gold"] = int(rewards["gold"] * (1 + pet_gold))
             except Exception:
                 pass
             # v3.32.0 灵潮：全服随机增益窗口，历练修为 +30%（只读 SELECT，不影响事务）

@@ -41,7 +41,7 @@ class TournamentManager:
     # ===== 存取 =====
 
     def _week_key(self) -> str:
-        return f"tnm_week_{time.strftime('%Y%W')}"
+        return f"tnm_week_{time.strftime('%G%V')}"
 
     async def _load_state(self) -> dict:
         raw = await self.db.ext.get_system_config(self._week_key())

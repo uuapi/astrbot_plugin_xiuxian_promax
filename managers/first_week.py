@@ -171,12 +171,9 @@ class FirstWeekManager:
             # 第7日全领 → 称号（仙途新星已注册在 title_data.TITLES 中）
             title_note = ""
             if len(claimed) >= 7:
-                from .title_manager import TitleManager
-                tm = TitleManager(self.db)
-                ok, _ = tm.grant(player, "仙途新星")
-                if ok:
-                    # v3.25.5：只落 permanent_bonus，不再整行覆写
-                    await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
+                from .title_hooks import TitleHooks
+                tmsg = await TitleHooks(self.db).grant_manual(player, "仙途新星")
+                if tmsg:
                     title_note = "\n🏅 七日圆满！获得称号【仙途新星】（灵品·物伤+40 修为+5%）"
 
             return True, (

@@ -27,7 +27,7 @@ class BankHandlers:
             "━━━━━━━━━━━━━━━",
             f"💰 存款余额：{info['balance']:,} 灵石",
             f"📈 待领利息：{info['pending_interest']:,} 灵石",
-            "📊 日利率：0.1%（复利）",
+            f"📊 日利率：{self.bank_mgr.daily_interest_rate:.1%}（复利）",
             "━━━━━━━━━━━━━━━",
             f"💎 持有灵石：{player.gold:,}",
         ]
@@ -67,7 +67,7 @@ class BankHandlers:
                     {"name": "存款", "rows": [
                         ("存款余额", f"{info['balance']:,} 灵石"),
                         ("待领利息", f"{info['pending_interest']:,} 灵石"),
-                        ("日利率", "0.1%（复利）"),
+                        ("日利率", f"{self.bank_mgr.daily_interest_rate:.1%}（复利）"),
                     ]},
                     {"name": "持有", "rows": [
                         ("持有灵石", f"{player.gold:,}"),

@@ -74,8 +74,14 @@ class AuctionManager:
         except Exception:
             pass
 
+        title_msg = ""
+        try:
+            from .title_hooks import TitleHooks
+            title_msg = await TitleHooks(self.db).bump(player, "market_sell")
+        except Exception:
+            pass
         total = price * count
-        return True, f"✅ 上架成功！\n物品：【{item_name}】x{count}\n单价：{price:,} 灵石\n总价：{total:,} 灵石"
+        return True, f"✅ 上架成功！\n物品：【{item_name}】x{count}\n单价：{price:,} 灵石\n总价：{total:,} 灵石{title_msg}"
 
     async def get_market_list(self) -> str:
         """查看坊市列表"""

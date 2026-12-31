@@ -3,6 +3,7 @@
 扩展数据库操作类，包含宗门、Boss、秘境等新系统的CRUD方法
 """
 
+import asyncio
 import aiosqlite
 from typing import List, Optional
 from ..models_extended import (
@@ -526,8 +527,8 @@ class DatabaseExtended:
     
     # ===== Phase 2: 悬赏令系统 CRUD =====
     
-    async def ensure_bounty_tables(self):
-        """确保悬赏系统表存在（运行时检查）"""
+    async def ensure_bounty_tables(self, commit: bool = True):
+        """确保悬赏系统表存在（运行时检查；事务内调用不会提前 commit）"""
         await self.conn.execute("""
             CREATE TABLE IF NOT EXISTS bounty_tasks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -544,12 +545,16 @@ class DatabaseExtended:
             )
         """)
         await self.conn.execute("CREATE INDEX IF NOT EXISTS idx_bounty_user ON bounty_tasks(user_id)")
-        await self.conn.commit()
-    
+        if commit:
+            gate = getattr(self.conn, "_gate", None)
+            in_tx = getattr(gate, "_owner", None) is asyncio.current_task()
+            if not in_tx:
+                await self.conn.commit()
+
     async def get_active_bounty(self, user_id: str) -> Optional[dict]:
         """获取用户当前进行中的悬赏任务"""
         if not self._bounty_tables_ensured:
-            await self.ensure_bounty_tables()  # 仅首次确保表存在
+            await self.ensure_bounty_tables(commit=False)  # 仅首次确保表存在（不破坏外层事务）
             self._bounty_tables_ensured = True
         async with self.conn.execute(
             "SELECT * FROM bounty_tasks WHERE user_id = ? AND status = 1",
@@ -753,18 +758,30 @@ class DatabaseExtended:
             return 0
 
     async def purge_dated_config_keys(self, days: int = 8) -> int:
-        """清理 key 以 _YYYYMMDD 结尾且早于 N 天前的 system_config（防日键无限膨胀）"""
+        """按前缀白名单清理过期日键/限购键（防日键无限膨胀，且绝不误删玩家状态键）"""
         try:
             import time as _t
             cutoff = _t.strftime("%Y%m%d", _t.localtime(_t.time() - days * 86400))
+            suffix_prefixes = (
+                "weather_today_", "weather_bc_", "almanac_", "almanac_bc_", "rift_affix_",
+                "chronicle_bc_", "tide_auto_", "purge_done_", "stats_cmd_", "task_accept_",
+                "tower_sweep_", "tower_cnt_", "xinmo_cnt_", "chukao_cnt_", "sectboss_cnt_",
+                "quiz_cnt_", "mentor_cnt_", "mentored_", "marrigift_", "wheel_free_",
+                "wheel_paid_", "hunt_cnt_", "wudao_", "brotherhood_daily_", "garden_tend_",
+                "loan_grace_mail_", "fortune_",
+            )
+            glob_clause = " OR ".join(
+                "key GLOB ?" for _ in suffix_prefixes
+            )
+            params = [p + "*_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]" for p in suffix_prefixes]
             cursor = await self.conn.execute(
-                """
+                f"""
                 DELETE FROM system_config
-                WHERE key GLOB '*_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
-                  AND SUBSTR(key, -8) < ?
+                WHERE ({glob_clause})
                   AND SUBSTR(key, -8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+                  AND SUBSTR(key, -8) < ?
                 """,
-                (cutoff,)
+                (*params, cutoff),
             )
             n = cursor.rowcount
             # v3.25.1：月度键（_YYYYMM 后缀，如 ckms_claimed_）定向清理
@@ -779,6 +796,36 @@ class DatabaseExtended:
                 (month_cutoff,)
             )
             n += cursor.rowcount
+            # v3.57.2：清理日期在中间的键：秘境扫荡 sweep_{uid}_{YYYYMMDD}_{rift_id}
+            # 与结义同心 brotherhood_tx_{bh_id}_{YYYYMMDD}_{uid}
+            try:
+                async with self.conn.execute(
+                    "SELECT key FROM system_config WHERE key GLOB 'sweep_*' OR key GLOB 'brotherhood_tx_*'"
+                ) as cur:
+                    mid_rows = await cur.fetchall()
+                for (skey,) in mid_rows:
+                    parts = str(skey).split("_")
+                    day_part = next((p for p in parts if len(p) == 8 and p.isdigit()), "")
+                    if day_part and day_part < cutoff:
+                        await self.conn.execute("DELETE FROM system_config WHERE key = ?", (skey,))
+                        n += 1
+            except Exception:
+                pass
+            # v3.57.2：清理云游商人旧期限购键 wmerch_{seed}_{uid}_{idx}（seed = unix//7200）
+            try:
+                now_ts = _t.time()
+                async with self.conn.execute(
+                    "SELECT key FROM system_config WHERE key GLOB 'wmerch_*'"
+                ) as cur:
+                    wm_rows = await cur.fetchall()
+                for (wkey,) in wm_rows:
+                    parts = str(wkey).split("_")
+                    if len(parts) >= 4 and parts[1].isdigit():
+                        if int(parts[1]) * 7200 < now_ts - max(days, 1) * 86400:
+                            await self.conn.execute("DELETE FROM system_config WHERE key = ?", (wkey,))
+                            n += 1
+            except Exception:
+                pass
             await self.conn.commit()
             return n
         except Exception as e:
@@ -972,7 +1019,8 @@ class DatabaseExtended:
         """获取用户当前活跃的贷款"""
         async with self.conn.execute(
             """SELECT id, user_id, principal, interest_rate, borrowed_at, due_at, status, loan_type
-               FROM bank_loans WHERE user_id = ? AND status = 'active'""",
+               FROM bank_loans WHERE user_id = ? AND status IN ('active', 'overdue')
+               ORDER BY id DESC LIMIT 1""",
             (user_id,)
         ) as cursor:
             row = await cursor.fetchone()
@@ -1022,7 +1070,7 @@ class DatabaseExtended:
         loans = []
         async with self.conn.execute(
             """SELECT id, user_id, principal, interest_rate, borrowed_at, due_at, loan_type
-               FROM bank_loans WHERE status = 'active' AND due_at < ?""",
+               FROM bank_loans WHERE status IN ('active', 'overdue') AND due_at < ?""",
             (current_time,)
         ) as cursor:
             async for row in cursor:

@@ -268,10 +268,8 @@ class BreakthroughHandler:
             player,
             pill_name,
             modifiers["temp_bonus"],
-            modifiers["permanent_death_multiplier"]
+            modifiers["permanent_death_multiplier"],
+            consume_temp_effects=bool(modifiers["has_temp_effects"]),
         )
-
-        if modifiers["has_temp_effects"]:
-            await self.pill_manager.consume_breakthrough_effects(player)
 
         yield event.plain_result(message)

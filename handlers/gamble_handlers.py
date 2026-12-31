@@ -18,6 +18,13 @@ class GambleHandlers:
             yield event.plain_result("❌ 请输入正确的数字！")
             return
         success, msg = await self.gamble_mgr.cut_stone(player, count_int)
+        if success:
+            try:
+                from ..managers.title_hooks import TitleHooks
+                tmsg = await TitleHooks(self.db).bump(player, "gamble_count")
+                if tmsg: msg += tmsg
+            except Exception:
+                pass
         yield event.plain_result(msg)
 
     async def handle_market(self, event: AstrMessageEvent):
@@ -32,4 +39,11 @@ class GambleHandlers:
             yield event.plain_result("❌ 请输入正确的编号！")
             return
         success, msg = await self.gamble_mgr.buy_black_market(player, idx_int)
+        if success:
+            try:
+                from ..managers.title_hooks import TitleHooks
+                tmsg = await TitleHooks(self.db).bump(player, "blackmarket_buy")
+                if tmsg: msg += tmsg
+            except Exception:
+                pass
         yield event.plain_result(msg)

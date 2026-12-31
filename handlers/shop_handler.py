@@ -224,7 +224,7 @@ class ShopHandler:
         if quantity == 1:
             try:
                 raw_msg = event.get_message_str().strip()
-                raw_msg = raw_msg.lstrip('/').strip()  # 兼容 /购买 斜杠前缀，防止物品名带上命令前缀
+                raw_msg = raw_msg.lstrip('/#').strip()  # 兼容 / 与 # 指令前缀，防止物品名带上命令前缀
                 # v3.25.5 修复：先剥离长前缀"购买物品"，否则 compact 入口"购买物品玄铁"
                 # 会被剥成"物品玄铁"导致必然查无此物
                 if raw_msg.startswith("购买物品"):
@@ -422,6 +422,13 @@ class ShopHandler:
             
             result_lines.append(f"花费灵石: {total_price}，剩余: {player.gold}")
             result_lines.append(f"剩余库存: {remaining}" if remaining > 0 else "该物品已售罄！")
+            try:
+                from ..managers.title_hooks import TitleHooks
+                tmsg = await TitleHooks(self.db).bump(player, "buy_count")
+                if tmsg:
+                    result_lines.append(tmsg.strip())
+            except Exception:
+                pass
             yield event.plain_result("\n".join(result_lines))
         except Exception as e:
             await self.db.conn.rollback()

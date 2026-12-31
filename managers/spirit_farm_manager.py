@@ -89,6 +89,10 @@ class SpiritFarmManager:
         self.db = db
         self.storage_ring_manager = storage_ring_manager
     
+    def get_current_season(self) -> dict:
+        """当前季节（供卡片渲染等外部调用）"""
+        return get_current_season()
+
     async def get_user_farm(self, user_id: str) -> Optional[Dict]:
         """获取用户灵田信息"""
         async with self.db.conn.execute(
@@ -294,6 +298,22 @@ class SpiritFarmManager:
                 await self.db.conn.rollback()
                 return False, "❌ 没有成熟的灵草可以收获。"
 
+            # v3.57.2：只有枯萎作物时仅清理枯萎，不扣肥力、不返回成功
+            # （避免 /收获 被任务/称号计数为一次有效收获）
+            if not mature_crops:
+                await self.db.conn.execute(
+                    "UPDATE spirit_farms SET crops = ? WHERE user_id = ?",
+                    (json.dumps(remaining_crops), player.user_id)
+                )
+                await self.db.conn.commit()
+                withered_names = [c["name"] for c in withered_crops]
+                return False, (
+                    "🌾 收获结果\n━━━━━━━━━━━━━━━\n"
+                    f"💀 灵田中的 {', '.join(withered_names)}（共{len(withered_crops)}株）已枯萎清除。\n"
+                    "本次没有可收获的成熟灵草，未消耗土壤肥力。\n"
+                    f"剩余种植：{len(remaining_crops)} 株"
+                )
+
             # 计算奖励（只有成熟未枯萎的才有收益；产量受土壤肥力与季节影响）
             fertility = farm.get("fertility", 100)
             fertility_mult = fertility / 100.0
@@ -319,7 +339,7 @@ class SpiritFarmManager:
                 total_gold = int(total_gold * 0.8)
 
             # 先更新灵田（收获消耗肥力，每株-8，最低20）——事务内占位
-            new_fertility = max(20, fertility - 8 * max(1, len(mature_crops)))
+            new_fertility = max(20, fertility - 8 * len(mature_crops))
             await self.db.conn.execute(
                 "UPDATE spirit_farms SET crops = ?, fertility = ? WHERE user_id = ?",
                 (json.dumps(remaining_crops), new_fertility, player.user_id)

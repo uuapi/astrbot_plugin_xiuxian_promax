@@ -4,7 +4,7 @@ from astrbot.api.all import At
 from ..data import DataBase
 from ..managers.robbery_manager import RobberyManager
 from ..models import Player
-from .utils import player_required
+from .utils import player_required, extract_at_target
 
 class RobberyHandlers:
     def __init__(self, db: DataBase, robbery_mgr: RobberyManager):
@@ -18,16 +18,8 @@ class RobberyHandlers:
 
     @player_required
     async def handle_rob(self, player: Player, event: AstrMessageEvent, target: str = ""):
-        # 解析目标（从 At 中提取）
-        target_id = None
-        if hasattr(event, 'message_obj') and event.message_obj:
-            for comp in event.message_obj.message:
-                if isinstance(comp, At):
-                    target_id = str(comp.qq)
-                    break
-                    
-        if not target_id and target.strip().lstrip("@").isdigit():
-            target_id = target.strip().lstrip("@")
+        # 解析目标（从 At 中提取，跳过机器人与发送者自身）
+        target_id = extract_at_target(event, target)
 
         if not target_id:
             yield event.plain_result("❌ 请使用 @某人 指定你要潜入的洞府对象。")

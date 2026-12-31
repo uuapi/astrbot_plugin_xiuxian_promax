@@ -369,9 +369,20 @@ class RankingManager:
                 return None
             rows = []
             for p in players:
-                combat = self.combat_mgr.calculate_atk(
-                    p.experience, p.atkpractice, 0.0, p.physical_damage, p.magic_damage, p.cultivation_type
-                )
+                try:
+                    equipped_items = self.equipment_manager.get_equipped_items(
+                        p, self.config_manager.items_data, self.config_manager.weapons_data
+                    )
+                    total_attrs = p.get_total_attributes(equipped_items, None)
+                    combat = (
+                        int(total_attrs['physical_damage']) + int(total_attrs['magic_damage']) +
+                        int(total_attrs['physical_defense']) + int(total_attrs['magic_defense']) +
+                        int(total_attrs['mental_power']) // 10
+                    )
+                except Exception:
+                    combat = self.combat_mgr.calculate_atk(
+                        p.experience, p.atkpractice, 0.0, p.physical_damage, p.magic_damage, p.cultivation_type
+                    )
                 rows.append((combat, p))
             top = sorted(rows, key=lambda x: x[0], reverse=True)[:limit]
             return [(i, _safe_name(p, p.user_id), f"战力：{int(c):,}")

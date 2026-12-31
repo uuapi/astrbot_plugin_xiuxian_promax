@@ -28,32 +28,59 @@ class EquipmentManager:
             "counter_damage": 0,            # 反伤百分比
             "combo_rate": 0,                # 连击/追加伤害概率
             "physical_damage_multiplier": 1.0,
-            "magic_damage_multiplier": 1.0
+            "magic_damage_multiplier": 1.0,
+            "physical_defense_multiplier": 1.0,
+            "magic_defense_multiplier": 1.0,
+            "defense_bonus": 0,             # 功法/装备提供的固定防御加成
         }
+        item_configs = self.config_manager.items_data if self.config_manager else {}
+        tech_configs = self.config_manager.techniques_data if self.config_manager else {}
         
-        # 1. 遍历已装备的功法
+        # 1. 遍历已装备的功法（items.json 功法与 techniques.json 功法均兼容）
         techniques_list = player.get_techniques_list()
         for tech_name in techniques_list:
-            tech_config = self.config_manager.techniques_data.get(tech_name)
-            if tech_config and "effects" in tech_config:
-                for k, v in tech_config["effects"].items():
-                    if k in effects: effects[k] += v
+            tech_config = tech_configs.get(tech_name) or item_configs.get(tech_name)
+            if tech_config:
+                if "effects" in tech_config:
+                    for k, v in tech_config["effects"].items():
+                        if k in effects: effects[k] += v
+                if "defense_bonus" in tech_config:
+                    effects["defense_bonus"] += tech_config.get("defense_bonus", 0) or 0
                         
         # 2. 主修心法特效
         if player.main_technique:
-            main_config = self.config_manager.techniques_data.get(player.main_technique)
-            if main_config and "effects" in main_config:
-                for k, v in main_config["effects"].items():
-                    if k in effects: effects[k] += v
+            main_config = tech_configs.get(player.main_technique) or item_configs.get(player.main_technique)
+            if main_config:
+                if "effects" in main_config:
+                    for k, v in main_config["effects"].items():
+                        if k in effects: effects[k] += v
+                if "defense_bonus" in main_config:
+                    effects["defense_bonus"] += main_config.get("defense_bonus", 0) or 0
 
         # 3. 读取永久炼器与洗练词条特效
         try:
-            bonus_data = json.loads(player.permanent_bonus)
+            bonus_data = json.loads(player.permanent_bonus) if player.permanent_bonus else {}
+            if not isinstance(bonus_data, dict):
+                bonus_data = {}
             affixes = bonus_data.get("affixes", [])
-            for affix in affixes:
-                k = affix.get("key")
-                v = affix.get("value", 0)
-                if k in effects: effects[k] += v
+            if isinstance(affixes, list):
+                for affix in affixes:
+                    if not isinstance(affix, dict):
+                        continue
+                    k = affix.get("key")
+                    v = affix.get("value", 0)
+                    if k in effects: effects[k] += v
+            # v3.57.2：炼器强化等级（+15 上限）此前只写不读，现按每级 +2% 全属性攻防生效
+            try:
+                forge_level = max(0, int(bonus_data.get("forge_level", 0) or 0))
+            except (TypeError, ValueError):
+                forge_level = 0
+            if forge_level > 0:
+                forge_bonus = forge_level * 0.02
+                effects["physical_damage_multiplier"] += forge_bonus
+                effects["magic_damage_multiplier"] += forge_bonus
+                effects["physical_defense_multiplier"] += forge_bonus
+                effects["magic_defense_multiplier"] += forge_bonus
         except Exception:
             pass
 
@@ -70,6 +97,24 @@ class EquipmentManager:
             if armor_config and "effects" in armor_config:
                 for k, v in armor_config["effects"].items():
                     if k in effects: effects[k] += v
+
+        # v3.57.2：装备套装特效（会心/吸血）生效
+        try:
+            from ..managers.enhance_systems import EquipSetManager
+            for entry in EquipSetManager(None).match_sets(player):
+                st = entry.get("stats") or {}
+                effects["crit_rate"] += st.get("crit", 0) or 0
+                effects["lifesteal"] += st.get("lifesteal", 0) or 0
+        except Exception:
+            pass
+
+        # 按修炼类型归一出最终伤害/防御倍率（体修看物伤物防，灵修看法伤法防）
+        if getattr(player, "cultivation_type", "灵修") == "体修":
+            effects["damage_multiplier"] = effects.get("physical_damage_multiplier", 1.0)
+            effects["defense_multiplier"] = effects.get("physical_defense_multiplier", 1.0)
+        else:
+            effects["damage_multiplier"] = effects.get("magic_damage_multiplier", 1.0)
+            effects["defense_multiplier"] = effects.get("magic_defense_multiplier", 1.0)
         return effects
 
     def parse_item_from_name(self, item_name: str, items_data: dict, weapons_data: dict = None) -> Optional[Item]:

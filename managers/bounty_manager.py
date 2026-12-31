@@ -138,12 +138,17 @@ class BountyManager:
         return bounties
 
     def _get_difficulty_plan(self, level_index: int) -> List[str]:
-        plan = ["easy", "normal"]
-        if level_index >= 7:
-            plan.append("hard")
-        if level_index >= 12:
-            plan.append("elite")
-        return [diff for diff in plan if diff in self.difficulties]
+        # v3.57.2：读取配置 difficulties[*].min_level，不再写死 0/3/7/12
+        plan = []
+        for diff, cfg in self.difficulties.items():
+            try:
+                req = int(cfg.get("min_level", 0) or 0)
+            except (TypeError, ValueError):
+                req = 0
+            if level_index >= req:
+                plan.append((req, diff))
+        plan.sort(key=lambda x: (x[0], x[1]))
+        return [diff for _, diff in plan]
 
     def _pick_template(self, difficulty: str) -> Optional[dict]:
         templates = self.templates_by_diff.get(difficulty)

@@ -52,44 +52,54 @@ class PillSynthManager:
         return "\n".join(lines)
 
     async def synth(self, player: Player, product: str) -> Tuple[bool, str]:
-        """合成：扣 3 颗原料 + 炉费 → 得 1 颗产物"""
+        """合成：扣 3 颗原料 + 炉费 → 得 1 颗产物（单事务原子，防并发复制/重复扣费）"""
         product = (product or "").strip()
         if product not in self.CHAINS:
             return False, "❌ 未知合成配方。发 /丹药合成 查看全部配方。"
 
         material, need = self.CHAINS[product]
-        inventory = player.get_pills_inventory()
-        have = int(inventory.get(material, 0))
-        if have < need:
-            return False, (
-                f"❌ 原料不足！合成【{product}】需要 {material}×{need}（你只有 {have}）。\n"
-                f"💡 /丹药合成 查看全部配方"
-            )
-
-        # 条件原子扣炉费
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (self.SYNTH_FEE, player.user_id, self.SYNTH_FEE)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 灵石不足！合成需炉费 {self.SYNTH_FEE:,} 灵石。"
-
-        # 扣原料 + 加产物（丹药背包定向落库）
-        inventory[material] = have - need
-        if inventory[material] <= 0:
-            del inventory[material]
-        inventory[product] = int(inventory.get(product, 0)) + 1
-        player.set_pills_inventory(inventory)
+        await self.db.begin_immediate()
         try:
-            await self.db.update_player_fields(
-                player.user_id, pills_inventory=player.pills_inventory
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            inventory = fresh.get_pills_inventory()
+            have = int(inventory.get(material, 0) or 0)
+            if have < need:
+                await self.db.conn.rollback()
+                return False, (
+                    f"❌ 原料不足！合成【{product}】需要 {material}×{need}（你只有 {have}）。\n"
+                    f"💡 /丹药合成 查看全部配方"
+                )
+
+            # 条件原子扣炉费（与库存改动同事务）
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (self.SYNTH_FEE, fresh.user_id, self.SYNTH_FEE)
             )
-        except Exception as e:
-            # 回滚炉费
-            logger.error(f"[丹药合成] 落库失败，退还炉费: {e}")
-            await self.db.add_player_gold(player.user_id, self.SYNTH_FEE)
-            return False, "❌ 合成落库异常，炉费已退还。"
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！合成需炉费 {self.SYNTH_FEE:,} 灵石。"
+
+            inventory[material] = have - need
+            if inventory[material] <= 0:
+                del inventory[material]
+            inventory[product] = int(inventory.get(product, 0) or 0) + 1
+            fresh.set_pills_inventory(inventory)
+            await self.db.update_player_fields(
+                fresh.user_id, pills_inventory=fresh.pills_inventory, commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        player.gold = max(0, int(getattr(player, "gold", 0) or 0) - self.SYNTH_FEE)
+        try:
+            player.set_pills_inventory(fresh.get_pills_inventory())
+        except Exception:
+            pass
 
         return True, (
             f"⚗️ 合成成功！{material}×{need} → 【{product}】×1\n"

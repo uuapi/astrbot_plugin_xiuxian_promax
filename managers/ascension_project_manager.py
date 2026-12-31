@@ -40,14 +40,23 @@ class AscensionProjectManager:
         return "ascension_project"
 
     async def _load(self) -> dict:
-        raw = await self.db.ext.get_system_config(self._key())
-        if not raw:
-            return {"stage": 0, "funds": 0}
-        try:
-            data = json.loads(raw)
-            return data if isinstance(data, dict) else {"stage": 0, "funds": 0}
-        except (json.JSONDecodeError, TypeError):
-            return {"stage": 0, "funds": 0}
+        """读取登仙台状态：实际存储于 ascension_stage / ascension_funds 数值键，
+        兼容旧版 ascension_project JSON 键。"""
+        stage = await self.db.ext.syscfg_get_number("ascension_stage")
+        funds = await self.db.ext.syscfg_get_number("ascension_funds")
+        if stage == 0 and funds == 0:
+            raw = await self.db.ext.get_system_config(self._key())
+            if raw:
+                try:
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        return {
+                            "stage": int(data.get("stage", 0) or 0),
+                            "funds": int(data.get("funds", 0) or 0),
+                        }
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    pass
+        return {"stage": stage, "funds": funds}
 
     async def get_bonus(self) -> float:
         """全服登仙台修炼加成（供闭关结算；异常安全返回 0.0）"""
@@ -78,9 +87,12 @@ class AscensionProjectManager:
         lines = [f"⛩️ 你为登仙台捐献了 {amount:,} 灵石！（累计 {funds:,}）"]
 
         # 阶段进阶检查（CAS 抢占每一阶的进阶权，抢到者才发全服奖）
+        # v3.57.2：首次进阶时 ascension_stage 键尚未存在，需用 expect=None 抢占插入
         while stage < len(self.STAGES) and funds >= self.STAGES[stage]["need"]:
+            raw_stage = await self.db.ext.get_system_config("ascension_stage")
+            expect = raw_stage if raw_stage not in (None, "") else None
             claimed = await self.db.ext.syscfg_cas(
-                "ascension_stage", str(stage + 1), str(stage)
+                "ascension_stage", str(stage + 1), expect
             )
             if not claimed:
                 break  # 其他并发捐献者已完成本阶进阶

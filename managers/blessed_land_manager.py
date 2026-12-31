@@ -279,7 +279,7 @@ class BlessedLandManager:
         land_type = land["land_type"]
         config = BLESSED_LANDS.get(land_type, BLESSED_LANDS[1])
         max_exp_per_hour = config.get("max_exp_per_hour", 5000)
-        exp_income = int(player.experience * land["exp_bonus"] * hours * 0.01)
+        exp_income = int(player.experience * land["exp_bonus"] * hours)
         exp_income = min(exp_income, max_exp_per_hour * hours)
 
         # v3.57.1：护府大阵文案承诺"洞天福地与灵田产出降低 20%"，此前未实现

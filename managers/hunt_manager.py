@@ -217,7 +217,14 @@ class HuntManager:
             effects = em.get_combat_effects(player)
         except Exception:
             effects = {}
-        element = cm.get_element_from_name(player.main_technique) or cm.get_element_from_name(player.weapon)
+        element = ""
+        try:
+            if self.config_manager and hasattr(self.config_manager, "get_item_element"):
+                element = (self.config_manager.get_item_element(player.main_technique)
+                           or self.config_manager.get_item_element(player.weapon) or "")
+        except Exception:
+            element = ""
+        element = element or cm.get_element_from_name(player.main_technique) or cm.get_element_from_name(player.weapon)
 
         player_stats = CombatStats(
             user_id=uid,
@@ -247,6 +254,14 @@ class HuntManager:
             # 奖励与妖兽强度挂钩（强度本身随境界增长）
             exp_reward = int(m_hp * 0.35)
             gold_reward = int(m_hp * 0.16)
+            # v3.57.2：灵兽（噬金鼠）灵石加成
+            try:
+                from .pet_manager import PetManager
+                pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(uid)
+                if pet_gold > 0:
+                    gold_reward = int(gold_reward * (1 + pet_gold))
+            except Exception:
+                pass
             await self.db.add_player_exp(uid, exp_reward)
             await self.db.add_player_gold(uid, gold_reward)
 

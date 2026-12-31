@@ -62,6 +62,25 @@ async def _ensure_latest_columns(conn: aiosqlite.Connection):
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_master_relations_master ON master_relations(master_id)")
     await conn.commit()
 
+
+async def _seed_initial_spirit_eyes(conn: aiosqlite.Connection):
+    """首次开服/全新安装：写入 3 个初始灵眼（幂等，仅当表为空时）"""
+    try:
+        async with conn.execute("SELECT COUNT(*) FROM spirit_eyes") as cur:
+            row = await cur.fetchone()
+        if row and int(row[0]) > 0:
+            return
+    except Exception:
+        return
+    import time as _t
+    now = int(_t.time())
+    initial_eyes = [(1, "下品灵眼", 500, now), (1, "下品灵眼", 500, now), (2, "中品灵眼", 2000, now)]
+    for eye in initial_eyes:
+        await conn.execute(
+            "INSERT INTO spirit_eyes (eye_type, eye_name, exp_per_hour, spawn_time) VALUES (?, ?, ?, ?)",
+            eye,
+        )
+
 class MigrationManager:
     """数据库迁移管理器"""
 
@@ -80,6 +99,7 @@ class MigrationManager:
                 await _create_all_tables_v2(self.conn)
                 # 先补齐最新增量列再写版本号：若先写版本后崩溃，会留下"声称 v29 却缺列"的坏库
                 await _ensure_latest_columns(self.conn)
+                await _seed_initial_spirit_eyes(self.conn)
                 await self.conn.execute("INSERT INTO db_info (version) VALUES (?)", (LATEST_DB_VERSION,))
                 await self.conn.commit()
                 logger.info(f"数据库已初始化到最新版本: v{LATEST_DB_VERSION}")
@@ -151,10 +171,25 @@ async def _migrate_to_v2(conn: aiosqlite.Connection, config_manager: ConfigManag
     await _create_all_tables_v2(conn)
     # 尽力把能对上的基础字段拷回（列名差异由各列默认值兜底）
     try:
-        await conn.execute("""
-            INSERT OR IGNORE INTO players (user_id, user_name, level_index, experience, gold, hp)
-            SELECT user_id, user_name, level_index, experience, gold, hp FROM players_v1_backup
-        """)
+        async with conn.execute("PRAGMA table_info(players_v1_backup)") as _c:
+            old_cols = [r[1] for r in await _c.fetchall()]
+        async with conn.execute("PRAGMA table_info(players)") as _c:
+            new_cols = {r[1] for r in await _c.fetchall()}
+        insert_cols, select_exprs = [], []
+        for c in old_cols:
+            if c in new_cols:
+                insert_cols.append(c)
+                select_exprs.append(c)
+        # 旧字段映射到 v2 新属性（若目标列存在）
+        for old_c, new_c in (("attack", "atk"), ("defense", "physical_defense"), ("spiritual_power", "magic_damage")):
+            if old_c in old_cols and new_c in new_cols and new_c not in insert_cols:
+                insert_cols.append(new_c)
+                select_exprs.append(old_c)
+        if insert_cols:
+            cols_sql = ", ".join(insert_cols)
+            await conn.execute(
+                f"INSERT OR IGNORE INTO players ({cols_sql}) SELECT {', '.join(select_exprs)} FROM players_v1_backup"
+            )
         logger.warning("v2 迁移：旧版玩家基础数据已尽量拷贝，完整旧表保留在 players_v1_backup 供人工恢复")
     except Exception as e:
         logger.error(f"v2 迁移：旧数据拷贝失败，旧表已保留为 players_v1_backup: {e}")
@@ -220,7 +255,7 @@ async def _migrate_to_v10(conn: aiosqlite.Connection, config_manager: ConfigMana
         columns = {row[1] for row in await cursor.fetchall()}
 
     valid_columns = {
-        'user_id', 'level_index', 'spiritual_root', 'cultivation_type', 'lifespan',
+        'user_id', 'user_name', 'hp', 'level_index', 'spiritual_root', 'cultivation_type', 'lifespan',
         'experience', 'gold', 'state', 'cultivation_start_time', 'last_check_in_date',
         'spiritual_qi', 'max_spiritual_qi', 'blood_qi', 'max_blood_qi',
         'magic_damage', 'physical_damage', 'magic_defense', 'physical_defense', 'mental_power',
@@ -236,6 +271,8 @@ async def _migrate_to_v10(conn: aiosqlite.Connection, config_manager: ConfigMana
         await conn.execute("""
             CREATE TABLE players_new (
                 user_id TEXT PRIMARY KEY,
+                user_name TEXT NOT NULL DEFAULT '',
+                hp INTEGER NOT NULL DEFAULT 0,
                 level_index INTEGER NOT NULL DEFAULT 0,
                 spiritual_root TEXT NOT NULL DEFAULT '未知',
                 cultivation_type TEXT NOT NULL DEFAULT '灵修',
@@ -785,11 +822,7 @@ async def _migrate_to_v16(conn: aiosqlite.Connection, config_manager: ConfigMana
         )
     """)
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_spirit_eyes_owner ON spirit_eyes(owner_id)")
-    import time
-    now = int(time.time())
-    initial_eyes = [(1, "下品灵眼", 500, now), (1, "下品灵眼", 500, now), (2, "中品灵眼", 2000, now)]
-    for eye in initial_eyes:
-        await conn.execute("INSERT INTO spirit_eyes (eye_type, eye_name, exp_per_hour, spawn_time) VALUES (?, ?, ?, ?)", eye)
+    await _seed_initial_spirit_eyes(conn)
 
 @migration(17)
 async def _migrate_to_v17(conn: aiosqlite.Connection, config_manager: ConfigManager):

@@ -108,9 +108,24 @@ class BankManager:
             player.gold -= amount
             await self.db.add_player_gold(player.user_id, -amount, commit=False)
 
-            new_balance = current_balance + amount
             now = int(time.time())
-            interest_time = now if current_balance == 0 else bank_data["last_interest_time"]
+            # v3.57.2 修复：存款前先结转既有存款的待领利息，并把计息起点推进到已结算日，
+            # 避免"存款保留旧 last_interest_time"让新存入资金白嫖历史天数利息（反复存取套利）
+            accrued = 0
+            interest_time = now
+            if current_balance > 0 and bank_data and bank_data.get("last_interest_time", 0) > 0:
+                old_last = int(bank_data["last_interest_time"])
+                accrued = self._calculate_interest(current_balance, old_last)
+                days_passed = max(0, (now - old_last) // 86400)
+                if accrued > 0 and days_passed > 0:
+                    if days_passed > 365:
+                        interest_time = now
+                    else:
+                        interest_time = min(now, old_last + days_passed * 86400)
+                else:
+                    interest_time = old_last
+
+            new_balance = current_balance + accrued + amount
             
             # 直接底层 SQL 更新账户
             await self.db.conn.execute(
@@ -119,13 +134,20 @@ class BankManager:
             )
             
             # 直接底层 SQL 写流水
+            desc = "存入灵石" if accrued <= 0 else f"存入灵石（结转利息 {accrued:,}）"
             await self.db.conn.execute(
                 "INSERT INTO bank_transactions (user_id, trans_type, amount, balance_after, description, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (player.user_id, "deposit", amount, new_balance, "存入灵石", now)
+                (player.user_id, "deposit", amount, new_balance, desc, now)
             )
+            if accrued > 0:
+                await self.db.conn.execute(
+                    "INSERT INTO bank_transactions (user_id, trans_type, amount, balance_after, description, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (player.user_id, "interest", accrued, new_balance, "存款时自动结转利息", now)
+                )
             
             await self.db.conn.commit()
-            return True, f"成功存入 {amount:,} 灵石！\n当前余额：{new_balance:,} 灵石"
+            interest_note = f"\n📈 已结转原存款利息：{accrued:,} 灵石" if accrued > 0 else ""
+            return True, f"成功存入 {amount:,} 灵石！\n当前余额：{new_balance:,} 灵石{interest_note}"
         except Exception:
             await self.db.conn.rollback()
             raise
@@ -409,8 +431,8 @@ class BankManager:
                     "SELECT status FROM bank_loans WHERE id = ?", (loan["id"],)
                 ) as cur:
                     row = await cur.fetchone()
-                if not row or row[0] != "active":
-                    # 已还款/已标记：跳过，绝不误杀
+                if not row or row[0] not in ("active", "overdue"):
+                    # 已还款/已关闭：跳过，绝不误杀
                     await self.db.conn.rollback()
                     continue
 

@@ -20,16 +20,15 @@ class SectCoopManager:
         """成员完成日常行为时为宗门+协作分（按周存）"""
         if not player.sect_id:
             return
+        if points <= 0:
+            return
         week = time.strftime("%G-W%V")
         key = f"sect_coop_{player.sect_id}_{week}"
-        old = await self.db.ext.get_system_config(key)
-        val = (int(old) if old and old.isdigit() else 0) + points
-        await self.db.ext.set_system_config(key, str(val))
+        # v3.57.2：原子数值累加，避免多人并发时读-改-写丢分
+        await self.db.ext.syscfg_adjust_number(key, points)
         # 个人贡献（用于宗门内展示）
         pkey = f"sect_coop_p_{player.sect_id}_{week}_{player.user_id}"
-        pold = await self.db.ext.get_system_config(pkey)
-        pval = (int(pold) if pold and pold.isdigit() else 0) + points
-        await self.db.ext.set_system_config(pkey, str(pval))
+        await self.db.ext.syscfg_adjust_number(pkey, points)
 
     async def weekly_board(self, player: Player) -> str:
         """宗门协作周榜（全服宗门排名 + 本宗成员贡献）"""

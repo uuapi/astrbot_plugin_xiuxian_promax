@@ -1688,7 +1688,7 @@
     },
     {
         "id": "util_128",
-        "name": "混元血容丹",
+        "name": "皇血容量丹",
         "description": "永久增加最大气血+10000（体修专用）",
         "rank": "皇品",
         "subtype": "permanent_attribute",

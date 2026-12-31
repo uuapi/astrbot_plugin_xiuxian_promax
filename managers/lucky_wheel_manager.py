@@ -68,14 +68,12 @@ class LuckyWheelManager:
         if paid:
             if not await self.db.ext.syscfg_claim_slot(self._paid_key(uid), self.PAID_LIMIT):
                 return False, f"❌ 今日付费抽取已达上限（{self.PAID_LIMIT} 次），明日再来！"
-            # 余额用数据库实时值原子扣减（不用命令开始时的快照）
-            fresh = await self.db.get_player_by_id(uid)
-            if not fresh or fresh.gold < self.PAID_COST:
-                # 退回次数占用并提示
+            # v3.57.2：条件原子扣款（原实现先读余额再 add_player_gold，并发下可只扣一次/白嫖）
+            if not await self.db.deduct_player_gold_if(uid, self.PAID_COST):
                 await self.db.ext.syscfg_adjust_number(self._paid_key(uid), -1)
+                fresh = await self.db.get_player_by_id(uid)
                 balance = fresh.gold if fresh else 0
                 return False, f"❌ 灵石不足！付费转动需 {self.PAID_COST:,} 灵石（当前持有 {balance:,}）。"
-            await self.db.add_player_gold(uid, -self.PAID_COST)
         else:
             if not await self.db.ext.syscfg_claim_slot(self._free_key(uid), self.FREE_PER_DAY):
                 return False, (

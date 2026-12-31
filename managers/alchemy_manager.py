@@ -132,32 +132,44 @@ class AlchemyManager:
             lines.append("━━━━━━━━━━━━━━━")
             lines.append(f"🔒 未解锁：{names}{more}")
         lines.append("━━━━━━━━━━━━━━━")
-        lines.append("💡 发送 /炼丹 <ID> 开始炼制，/火候 <1-3> 掌控丹炉")
+        lines.append("💡 发送 /炼制丹药 <ID> 投料，/火候 <1-3> 掌控丹炉，再次 /炼制丹药 <ID> 开炉")
         return True, "\n".join(lines)
 
     async def upgrade_furnace(self, player: Player) -> Tuple[bool, str]:
-        """升级丹炉（消耗灵石，等级越高越贵）"""
-        level = self.get_furnace_level(player)
-        if level >= 5:
-            return False, "❌ 你的丹炉已达最高等级【五品玄天炉】。"
-
-        cost = 20000 * (level + 1)
-        if player.gold < cost:
-            return False, f"❌ 灵石不足！升级丹炉到 {level + 1} 级需要 {cost:,} 灵石。"
-
-        # v3.25.5：条件原子扣款 + 定向落库（不再整行覆写）
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (cost, player.user_id, cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 灵石不足！升级丹炉到 {level + 1} 级需要 {cost:,} 灵石。"
-        player.gold -= cost
-        data = self._get_bonus_data(player)
-        data["alchemy_furnace"] = level + 1
-        player.permanent_bonus = json.dumps(data, ensure_ascii=False)
-        await self.db.update_player_fields(player.user_id, permanent_bonus=player.permanent_bonus)
+        """升级丹炉（消耗灵石，等级越高越贵）—— 事务化防并发重复扣费/覆盖"""
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 未找到你的修仙档案。"
+            level = self.get_furnace_level(fresh)
+            if level >= 5:
+                await self.db.conn.rollback()
+                return False, "❌ 你的丹炉已达最高等级【五品玄天炉】。"
+            cost = 20000 * (level + 1)
+            if fresh.gold < cost:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！升级丹炉到 {level + 1} 级需要 {cost:,} 灵石。"
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (cost, player.user_id, cost)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！升级丹炉到 {level + 1} 级需要 {cost:,} 灵石。"
+            data = self._get_bonus_data(fresh)
+            data["alchemy_furnace"] = level + 1
+            fresh.permanent_bonus = json.dumps(data, ensure_ascii=False)
+            await self.db.update_player_fields(
+                player.user_id, permanent_bonus=fresh.permanent_bonus, commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        player.gold = max(0, int(getattr(player, "gold", 0) or 0) - cost)
+        player.permanent_bonus = fresh.permanent_bonus
 
         furnace_names = ["凡铁炉", "青石炉", "紫金炉", "灵纹炉", "八卦炉", "五品玄天炉"]
         return True, (
@@ -222,22 +234,62 @@ class AlchemyManager:
         import json as _json
         raw = await self.db.ext.get_system_config(self.FIRE_STATE_PREFIX + user_id)
         if not raw:
-            return False, "❌ 你当前没有正在炼制的丹药。先发送 /炼丹 <ID>。"
+            return False, "❌ 你当前没有正在炼制的丹药。先发送 /炼制丹药 <ID>。"
         try:
             state = _json.loads(raw)
         except Exception:
-            return False, "❌ 火候数据异常，请重新 /炼丹。"
+            return False, "❌ 火候数据异常，请重新 /炼制丹药 <ID>。"
         if choice not in self.FIRE_OPTIONS:
             return False, "❌ 请输入 1-3 的编号选择火候。"
         if int(time.time()) > int(state.get("expire", 0)):
             await self.db.ext.set_system_config(self.FIRE_STATE_PREFIX + user_id, "")
-            return False, "⌛ 炉火已熄（超时），请重新 /炼丹。"
+            return False, "⌛ 炉火已熄（超时），请重新 /炼制丹药 <ID>。"
         state["choice"] = choice
         await self.db.ext.set_system_config(
             self.FIRE_STATE_PREFIX + user_id, _json.dumps(state, ensure_ascii=False)
         )
         opt = self.FIRE_OPTIONS[choice]
-        return True, f"🔥 你以「{opt['label']}」掌控丹炉！（{opt['desc']}）\n💡 现在发送 /炼丹 <同一ID> 开炉成丹！"
+        return True, f"🔥 你以「{opt['label']}」掌控丹炉！（{opt['desc']}）\n💡 现在发送 /炼制丹药 <同一ID> 开炉成丹！"
+
+    async def peek_fire_state(self, user_id: str) -> Optional[Dict]:
+        """查看当前火候状态（不消费），过期/不存在返回 None"""
+        import json as _json
+        raw = await self.db.ext.get_system_config(self.FIRE_STATE_PREFIX + user_id)
+        if not raw:
+            return None
+        try:
+            state = _json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(state, dict) or int(time.time()) > int(state.get("expire", 0)):
+            return None
+        return state
+
+    async def precheck_craft(self, user_id: str, pill_id: int) -> Tuple[bool, str]:
+        """投料前校验（不消耗材料）：配方/境界/材料是否满足"""
+        if pill_id not in self.recipes:
+            return False, "❌ 无效的丹药ID！"
+        player = await self.db.get_player_by_id(user_id)
+        if not player:
+            return False, "❌ 你还未踏入修仙之路！"
+        recipe = self.recipes[pill_id]
+        if player.level_index < recipe["level_required"]:
+            return False, f"❌ 炼制{recipe['name']}需要达到境界等级 {recipe['level_required']}！"
+        materials = recipe["materials"]
+        missing = []
+        required_gold = materials.get("灵石", 0)
+        if player.gold < required_gold:
+            missing.append(f"灵石（需要{required_gold}，拥有{player.gold}）")
+        if self.storage_ring_manager:
+            for material_name, required_count in materials.items():
+                if material_name == "灵石":
+                    continue
+                have = self.storage_ring_manager.get_item_count(player, material_name)
+                if have < required_count:
+                    missing.append(f"{material_name}（需要{required_count}，拥有{have}）")
+        if missing:
+            return False, "❌ 材料不足！\n" + "\n".join(f"  · {m}" for m in missing)
+        return True, recipe["name"]
 
     async def craft_pill(self, user_id: str, pill_id: int) -> Tuple[bool, str, Optional[Dict]]:
         """炼制丹药（加入事务防并发；含火候加成与极品判定）"""
@@ -365,8 +417,6 @@ class AlchemyManager:
                     inventory = player.get_pills_inventory()
                     inventory[pill_name] = inventory.get(pill_name, 0) + (5 if perfect else 3)
                     player.set_pills_inventory(inventory)
-                    if perfect:
-                        pill_name = recipe["name"] + "（极品）"
                 else:
                     pill_name = recipe["name"]
 
@@ -411,11 +461,13 @@ class AlchemyManager:
                     perfect_note += flavor("craft_ok")
                 except Exception:
                     pass
+                # v3.57.2 修复：极品提示与背包 key 不一致——背包/服用指令使用基础名
+                display_name = f"{pill_name}（极品）" if perfect else pill_name
                 msg = f"""
 🎉 炼丹成功！
 ━━━━━━━━━━━━━━━
 
-你成功炼制了【{pill_name}】！{perfect_note}
+你成功炼制了【{display_name}】！{perfect_note}
 丹药已存入丹药背包
 
 消耗：{cost_str}
