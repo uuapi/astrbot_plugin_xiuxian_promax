@@ -210,45 +210,8 @@ class SectRaidManager:
             logger.error(f"[宗门秘境] 加载战斗组件失败: {e}")
             return False, "❌ 秘境暂时关闭，请稍后再试。", False
 
-        hp, mp = cm.calculate_hp_mp(player.experience)
-        atk = cm.calculate_atk(
-            player.experience, player.atkpractice, 0,
-            player.physical_damage, player.magic_damage, player.cultivation_type
-        )
-        effects = {}
-        try:
-            effects = EquipmentManager(self.db, self.config_manager).get_combat_effects(player)
-        except Exception:
-            effects = {}
-        element = cm.get_element_from_name(player.main_technique) or cm.get_element_from_name(player.weapon)
-
         # 妖王属性随血池规模成长
         max_hp = int(state.get("max_hp", 100000))
-        boss_stats = CombatStats(
-            user_id=str(sect_id), name=f"秘境妖王·{state['name']}",
-            hp=max_hp, max_hp=max_hp, mp=0, max_mp=0,
-            atk=int(120 * (1 + max_hp / 300000)), defense=60, crit_rate=12,
-        )
-        p_stats = CombatStats(
-            user_id=uid, name=player.user_name or f"道友{uid[:6]}",
-            hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
-            exp=player.experience, effects=effects, element=element,
-        )
-        result = cm.player_vs_boss(p_stats, boss_stats)
-        # v3.56.0 修复：player_vs_boss 返回 boss_final_hp（部分调用/测试桩只给
-        # damage_to_boss），优先按 Boss 血池实际损失计算伤害，兼容两种返回；
-        # 不再用 atk*2 兜底（原实现让五行/装备/暴击/连击全部无效）
-        raw_damage = 0
-        try:
-            if result.get("boss_final_hp") is not None:
-                boss_final_hp = max(0, int(result.get("boss_final_hp") or 0))
-                raw_damage = max(0, max_hp - boss_final_hp)
-            elif result.get("damage_to_boss") is not None:
-                raw_damage = max(0, int(result.get("damage_to_boss") or 0))
-        except (TypeError, ValueError):
-            raw_damage = 0
-
-        # 原子扣血池并记录个人伤害（单事务内完成"校验状态 → 扣血 → 记账"）
         hp_key = self._hp_key(sect_id)
         dmg_key = self._dmg_prefix(sect_id) + uid
         await self.db.ext.ensure_system_config_table()
@@ -288,6 +251,53 @@ class SectRaidManager:
             if slot_cur.rowcount == 0:
                 await self.db.conn.rollback()
                 return False, f"❌ 今日讨伐次数已用尽（每日 {self.DAILY_HUNTS} 次），明日再战。", False
+
+            # v3.94.0：按事务内最新玩家快照计算战斗属性，避免过期对象影响伤害
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。", False
+            hp, mp = cm.calculate_hp_mp(fresh.experience)
+            atk = cm.calculate_atk(
+                fresh.experience, fresh.atkpractice, 0,
+                fresh.physical_damage, fresh.magic_damage, fresh.cultivation_type
+            )
+            effects = {}
+            try:
+                effects = EquipmentManager(self.db, self.config_manager).get_combat_effects(fresh)
+            except Exception:
+                effects = {}
+            element = ""
+            try:
+                if self.config_manager and hasattr(self.config_manager, "get_item_element"):
+                    element = (self.config_manager.get_item_element(fresh.main_technique)
+                               or self.config_manager.get_item_element(fresh.weapon) or "")
+            except Exception:
+                element = ""
+            element = element or cm.get_element_from_name(fresh.main_technique) or cm.get_element_from_name(fresh.weapon)
+            boss_stats = CombatStats(
+                user_id=str(sect_id), name=f"秘境妖王·{state['name']}",
+                hp=max_hp, max_hp=max_hp, mp=0, max_mp=0,
+                atk=int(120 * (1 + max_hp / 300000)), defense=60, crit_rate=12,
+            )
+            p_stats = CombatStats(
+                user_id=uid, name=fresh.user_name or f"道友{uid[:6]}",
+                hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
+                exp=fresh.experience, effects=effects, element=element,
+            )
+            result = cm.player_vs_boss(p_stats, boss_stats)
+            # v3.56.0 修复：player_vs_boss 返回 boss_final_hp（部分调用/测试桩只给
+            # damage_to_boss），优先按 Boss 血池实际损失计算伤害，兼容两种返回；
+            # 不再用 atk*2 兜底（原实现让五行/装备/暴击/连击全部无效）
+            raw_damage = 0
+            try:
+                if result.get("boss_final_hp") is not None:
+                    boss_final_hp = max(0, int(result.get("boss_final_hp") or 0))
+                    raw_damage = max(0, max_hp - boss_final_hp)
+                elif result.get("damage_to_boss") is not None:
+                    raw_damage = max(0, int(result.get("damage_to_boss") or 0))
+            except (TypeError, ValueError):
+                raw_damage = 0
 
             async with self.db.conn.execute(
                 "SELECT value FROM system_config WHERE key = ?", (hp_key,)

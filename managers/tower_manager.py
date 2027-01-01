@@ -115,39 +115,6 @@ class TowerManager:
             logger.error(f"[镇妖塔] 加载战斗组件失败: {e}")
             return False, "❌ 镇妖塔暂时关闭，请稍后再试。", False
 
-        impart_hp = impart_mp = impart_atk = impart_crit = 0.0
-        try:
-            info = await self.db.ext.get_impart_info(uid)
-            if info:
-                impart_hp = info.impart_hp_per
-                impart_mp = info.impart_mp_per
-                impart_atk = info.impart_atk_per
-                impart_crit = info.impart_know_per
-        except Exception:
-            pass
-
-        effects = {}
-        try:
-            em = EquipmentManager(self.db, self.config_manager)
-            effects = em.get_combat_effects(player)
-        except Exception:
-            effects = {}
-        element = ""
-        try:
-            if self.config_manager and hasattr(self.config_manager, "get_item_element"):
-                element = (self.config_manager.get_item_element(player.main_technique)
-                           or self.config_manager.get_item_element(player.weapon) or "")
-        except Exception:
-            element = ""
-        element = element or cm.get_element_from_name(player.main_technique) or cm.get_element_from_name(player.weapon)
-
-        pet_gold = 0.0
-        try:
-            from .pet_manager import PetManager
-            pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(uid)
-        except Exception:
-            pet_gold = 0.0
-
         await self.db.ext.ensure_system_config_table()
         try:
             await self.db.begin_immediate()
@@ -182,6 +149,41 @@ class TowerManager:
             if not fresh:
                 await self.db.conn.rollback()
                 return False, "❌ 玩家数据不存在，请重新踏入仙途。", False
+
+            # v3.94.0：传承/装备特效/五行/灵兽加成全部按事务内最新玩家快照计算，
+            # 避免调用方过期对象导致战斗属性与实际数据不一致。
+            impart_hp = impart_mp = impart_atk = impart_crit = 0.0
+            try:
+                info = await self.db.ext.get_impart_info(uid)
+                if info:
+                    impart_hp = info.impart_hp_per
+                    impart_mp = info.impart_mp_per
+                    impart_atk = info.impart_atk_per
+                    impart_crit = info.impart_know_per
+            except Exception:
+                pass
+
+            effects = {}
+            try:
+                em = EquipmentManager(self.db, self.config_manager)
+                effects = em.get_combat_effects(fresh)
+            except Exception:
+                effects = {}
+            element = ""
+            try:
+                if self.config_manager and hasattr(self.config_manager, "get_item_element"):
+                    element = (self.config_manager.get_item_element(fresh.main_technique)
+                               or self.config_manager.get_item_element(fresh.weapon) or "")
+            except Exception:
+                element = ""
+            element = element or cm.get_element_from_name(fresh.main_technique) or cm.get_element_from_name(fresh.weapon)
+
+            pet_gold = 0.0
+            try:
+                from .pet_manager import PetManager
+                pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(uid)
+            except Exception:
+                pet_gold = 0.0
 
             hp, mp = cm.calculate_hp_mp(fresh.experience, impart_hp, impart_mp)
             atk = cm.calculate_atk(

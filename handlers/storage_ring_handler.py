@@ -2,7 +2,7 @@
 
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api import logger
-from astrbot.api.all import At, Plain
+from astrbot.api.all import Plain
 from ..data import DataBase
 from ..core import StorageRingManager
 from ..config_manager import ConfigManager
@@ -24,9 +24,8 @@ CMD_VIEW_CATEGORY = "查看分类"
 
 # 物品分类定义
 ITEM_CATEGORIES = {
-    "材料": ["灵草", "精铁", "玄铁", "星辰石", "灵石碎片", "灵兽毛皮", "灵兽内丹", 
-             "妖兽精血", "功法残页", "秘境精华", "天材地宝", "混沌精华", "神兽之骨", 
-             "远古秘籍", "仙器碎片"],
+    "材料": ["灵草", "精铁", "玄铁", "星辰石", "灵石碎片", "灵兽毛皮", "灵兽内丹",
+             "妖兽精血", "功法残页", "秘境精华", "天材地宝"],
     "装备": ["武器", "防具", "法器"],
     "功法": ["心法", "技能"],
     "其他": []

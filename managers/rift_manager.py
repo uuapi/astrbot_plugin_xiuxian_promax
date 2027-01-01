@@ -50,15 +50,15 @@ class RiftManager:
             {"name": "星辰石", "weight": 25, "min": 2, "max": 5},
             {"name": "灵兽内丹", "weight": 20, "min": 2, "max": 3},
             {"name": "天材地宝", "weight": 18, "min": 1, "max": 2},
-            {"name": "混沌精华", "weight": 12, "min": 1, "max": 1},
+            {"name": "冰火双生花", "weight": 12, "min": 1, "max": 1},
         ],
         5: [  # 上古遗迹
             {"name": "星辰石", "weight": 25, "min": 3, "max": 6},
             {"name": "天材地宝", "weight": 25, "min": 2, "max": 4},
-            {"name": "混沌精华", "weight": 20, "min": 1, "max": 2},
-            {"name": "神兽之骨", "weight": 15, "min": 1, "max": 1},
-            {"name": "远古秘籍", "weight": 10, "min": 1, "max": 1},
-            {"name": "仙器碎片", "weight": 5, "min": 1, "max": 1},
+            {"name": "冰火双生花", "weight": 20, "min": 1, "max": 2},
+            {"name": "太虚骨", "weight": 15, "min": 1, "max": 1},
+            {"name": "焚天地火功", "weight": 10, "min": 1, "max": 1},
+            {"name": "混元铁", "weight": 5, "min": 1, "max": 1},
         ],
     }
 
