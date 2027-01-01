@@ -49,14 +49,38 @@ class EnlightenManager:
 
     async def roll_enlighten(self, player: Player) -> Tuple[float, str]:
         """出关结算时调用。返回 (倍率, 提示)；未触发返回 (1.0, "")。
-        先掷骰再原子认领每日名额——未掷中不消耗当日机会。"""
+        先掷骰再原子认领每日名额——未掷中不消耗当日机会。
+        v3.83.0：每日名额占用与道心累加合并单事务，失败不吞当日机会。"""
         uid = player.user_id
         if random.random() >= self.CHANCE:
             return 1.0, ""
-        if not await self.db.ext.syscfg_claim_slot(self._daily_key(uid), self.DAILY_LIMIT):
-            return 1.0, ""  # 今日已顿悟过
-        mult = random.choices([1.5, 2.0, 3.0], weights=[60, 30, 10])[0]
-        await self.db.ext.syscfg_adjust_number(self._daoxin_key(uid), 1)
+        await self.db.ext.ensure_system_config_table()
+        try:
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[顿悟] 开启结算事务失败: {e}")
+            return 1.0, ""
+        try:
+            daily_key = self._daily_key(uid)
+            raw_daily = await self.db.ext.get_system_config(daily_key)
+            used = int(raw_daily) if raw_daily and str(raw_daily).lstrip("-").isdigit() else 0
+            if used >= self.DAILY_LIMIT:
+                await self.db.conn.rollback()
+                return 1.0, ""  # 今日已顿悟过
+            mult = random.choices([1.5, 2.0, 3.0], weights=[60, 30, 10])[0]
+            daoxin_key = self._daoxin_key(uid)
+            raw_dx = await self.db.ext.get_system_config(daoxin_key)
+            daoxin = int(raw_dx) if raw_dx and str(raw_dx).lstrip("-").isdigit() else 0
+            await self.db.ext.set_system_config(daily_key, str(used + 1), commit=False)
+            await self.db.ext.set_system_config(daoxin_key, str(daoxin + 1), commit=False)
+            await self.db.conn.commit()
+        except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"[顿悟] 结算落盘失败: {e}")
+            return 1.0, ""
         logger.info(f"[顿悟] {uid} 顿悟成功 ×{mult}")
         return mult, f"\n⚡ 顿悟！道法圆融，本次修炼收益 ×{mult}（道心 +1）"
 

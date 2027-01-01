@@ -100,15 +100,11 @@ class TowerManager:
     # ===== 公开方法 =====
 
     async def challenge(self, player: Player) -> Tuple[bool, str, bool]:
-        """挑战下一层。返回 (成功, 消息, 是否打破全服记录)"""
+        """挑战下一层。返回 (成功, 消息, 是否打破全服记录)
+        v3.83.0：次数占用、层数推进、奖励/里程碑/全服记录与战败扣血全部单事务。"""
         uid = player.user_id
-
-        best = await self.db.ext.syscfg_get_number(self._best_key(uid))
-        target = best + 1
-
-        # 每日限次（原子认领，并发连发不可绕过）
-        if not await self.db.ext.syscfg_claim_slot(self._challenge_key(uid), self.DAILY_CHALLENGES):
-            return False, f"❌ 今日镇妖塔挑战次数已用尽（每日 {self.DAILY_CHALLENGES} 次），明日再战！", False
+        pre_best = await self.db.ext.syscfg_get_number(self._best_key(uid))
+        target = pre_best + 1
 
         # 组装玩家战斗属性（含传承与装备加成，与 Boss 挑战同源）
         try:
@@ -117,8 +113,6 @@ class TowerManager:
             cm = CombatManager()
         except Exception as e:
             logger.error(f"[镇妖塔] 加载战斗组件失败: {e}")
-            # v3.57.1 修复：组件加载失败时退还已扣的挑战次数
-            await self.db.ext.syscfg_adjust_number(self._challenge_key(uid), -1)
             return False, "❌ 镇妖塔暂时关闭，请稍后再试。", False
 
         impart_hp = impart_mp = impart_atk = impart_crit = 0.0
@@ -132,11 +126,6 @@ class TowerManager:
         except Exception:
             pass
 
-        hp, mp = cm.calculate_hp_mp(player.experience, impart_hp, impart_mp)
-        atk = cm.calculate_atk(
-            player.experience, player.atkpractice, impart_atk,
-            player.physical_damage, player.magic_damage, player.cultivation_type
-        )
         effects = {}
         try:
             em = EquipmentManager(self.db, self.config_manager)
@@ -152,64 +141,131 @@ class TowerManager:
             element = ""
         element = element or cm.get_element_from_name(player.main_technique) or cm.get_element_from_name(player.weapon)
 
-        player_stats = CombatStats(
-            user_id=uid,
-            name=player.user_name or f"道友{uid[:6]}",
-            hp=hp, max_hp=hp, mp=mp, max_mp=mp,
-            atk=atk, crit_rate=int(impart_crit * 100),
-            exp=player.experience, effects=effects, element=element,
-        )
+        pet_gold = 0.0
+        try:
+            from .pet_manager import PetManager
+            pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(uid)
+        except Exception:
+            pet_gold = 0.0
 
-        # 妖兽属性：指数递增（1 层约等于炼气后期，20 层需元婴战力）
-        m_hp = int(900 * (1.17 ** (target - 1)))
-        m_atk = int(70 * (1.14 ** (target - 1)))
-        m_def = int(8 * target)
-        boss_stats = CombatStats(
-            user_id=str(target),
-            name=f"第{target}层·{self._monster_name(target)}",
-            hp=m_hp, max_hp=m_hp, mp=0, max_mp=0,
-            atk=m_atk, defense=m_def, crit_rate=10,
-        )
+        await self.db.ext.ensure_system_config_table()
+        try:
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[镇妖塔] 开启挑战事务失败: {e}")
+            return False, "❌ 镇妖塔暂时无法开启，请稍后再试。", False
 
-        result = cm.player_vs_boss(player_stats, boss_stats)
-        win = result.get("winner") == uid
-        exp_reward, gold_reward = self._floor_rewards(target)
-
-        if win:
-            # 通关：层数 CAS 推进（防并发重复拿首通奖励），奖励原子发放
-            claimed = await self.db.ext.syscfg_cas(
-                self._best_key(uid), str(target), str(best) if best else None
-            )
-            if not claimed:
-                # 并发下他人协程已推进层数 → 本次按失败重试提示
-                await self.db.ext.syscfg_adjust_number(self._challenge_key(uid), -1)
+        new_record = False
+        item_lines = []
+        win = False
+        target = pre_best + 1
+        exp_reward = gold_reward = 0
+        lose_exp = 0
+        new_hp = 0
+        result = {}
+        try:
+            best_raw = await self.db.ext.get_system_config(self._best_key(uid))
+            best = int(best_raw) if best_raw and str(best_raw).lstrip("-").isdigit() else 0
+            if best != pre_best:
+                await self.db.conn.rollback()
                 return False, "⚠️ 层数记录刚刚被推进，请稍后再挑战。", False
+            target = best + 1
 
-            try:
-                from .pet_manager import PetManager
-                pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(uid)
+            cnt_key = self._challenge_key(uid)
+            raw_cnt = await self.db.ext.get_system_config(cnt_key)
+            used = int(raw_cnt) if raw_cnt and str(raw_cnt).lstrip("-").isdigit() else 0
+            if used >= self.DAILY_CHALLENGES:
+                await self.db.conn.rollback()
+                return False, f"❌ 今日镇妖塔挑战次数已用尽（每日 {self.DAILY_CHALLENGES} 次），明日再战！", False
+
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。", False
+
+            hp, mp = cm.calculate_hp_mp(fresh.experience, impart_hp, impart_mp)
+            atk = cm.calculate_atk(
+                fresh.experience, fresh.atkpractice, impart_atk,
+                fresh.physical_damage, fresh.magic_damage, fresh.cultivation_type
+            )
+            player_stats = CombatStats(
+                user_id=uid,
+                name=fresh.user_name or f"道友{uid[:6]}",
+                hp=hp, max_hp=hp, mp=mp, max_mp=mp,
+                atk=atk, crit_rate=int(impart_crit * 100),
+                exp=fresh.experience, effects=effects, element=element,
+            )
+
+            m_hp = int(900 * (1.17 ** (target - 1)))
+            m_atk = int(70 * (1.14 ** (target - 1)))
+            m_def = int(8 * target)
+            boss_stats = CombatStats(
+                user_id=str(target),
+                name=f"第{target}层·{self._monster_name(target)}",
+                hp=m_hp, max_hp=m_hp, mp=0, max_mp=0,
+                atk=m_atk, defense=m_def, crit_rate=10,
+            )
+            result = cm.player_vs_boss(player_stats, boss_stats)
+            win = result.get("winner") == uid
+            exp_reward, gold_reward = self._floor_rewards(target)
+
+            await self.db.ext.set_system_config(cnt_key, str(used + 1), commit=False)
+
+            if win:
                 if pet_gold > 0:
                     gold_reward = int(gold_reward * (1 + pet_gold))
+                await self.db.ext.set_system_config(self._best_key(uid), str(target), commit=False)
+                await self.db.add_player_exp(uid, exp_reward, commit=False)
+                await self.db.add_player_gold(uid, gold_reward, commit=False)
+
+                bonus = self._bonus_item(target)
+                if bonus and self.storage_ring_mgr:
+                    ok = False
+                    try:
+                        ok, _ = await self.storage_ring_mgr.store_item(
+                            fresh, bonus, 1, silent=True, external_transaction=True
+                        )
+                        if ok:
+                            await self.db.update_player_fields(
+                                uid, storage_ring_items=fresh.storage_ring_items, commit=False
+                            )
+                    except Exception:
+                        ok = False
+                    item_lines.append(f"📦 里程碑奖励：【{bonus}】x1" + ("" if ok else "（储物戒已满，丢失）"))
+
+                record_raw = await self.db.ext.get_system_config(self.GLOBAL_RECORD_KEY)
+                record = int(record_raw) if record_raw and str(record_raw).lstrip("-").isdigit() else 0
+                if target > record:
+                    await self.db.ext.set_system_config(self.GLOBAL_RECORD_KEY, str(target), commit=False)
+                    new_record = True
+                await self.db.conn.commit()
+            else:
+                lose_exp = int(exp_reward * 0.2)
+                await self.db.add_player_exp(uid, lose_exp, commit=False)
+                await self.db.conn.execute(
+                    "UPDATE players SET hp = MAX(1, CAST(hp / 3 AS INTEGER)) WHERE user_id = ?",
+                    (uid,),
+                )
+                await self.db.conn.commit()
+        except Exception as e:
+            try:
+                await self.db.conn.rollback()
             except Exception:
                 pass
-            await self.db.add_player_exp(uid, exp_reward)
-            await self.db.add_player_gold(uid, gold_reward)
+            logger.error(f"[镇妖塔] 挑战结算异常: {e}")
+            return False, "❌ 镇妖塔挑战失败，已取消本次操作，请稍后再试。", False
 
-            item_lines = []
-            bonus = self._bonus_item(target)
-            if bonus and self.storage_ring_mgr:
-                ok, _ = await self.storage_ring_mgr.store_item(player, bonus, 1, silent=True)
-                item_lines.append(f"📦 里程碑奖励：【{bonus}】x1" + ("" if ok else "（储物戒已满，丢失）"))
+        fresh_after = await self.db.get_player_by_id(uid)
+        if fresh_after:
+            player.gold = fresh_after.gold
+            player.experience = fresh_after.experience
+            player.hp = fresh_after.hp
+            try:
+                player.set_storage_ring_items(fresh_after.get_storage_ring_items())
+            except Exception:
+                pass
 
-            # 全服记录
-            new_record = False
-            record = await self.db.ext.syscfg_get_number(self.GLOBAL_RECORD_KEY)
-            if target > record:
-                if await self.db.ext.syscfg_cas(
-                    self.GLOBAL_RECORD_KEY, str(target), str(record) if record else None
-                ):
-                    new_record = True
-
+        if win:
             lines = [
                 f"🗼【镇妖塔】第 {target} 层通关！",
                 "━━━━━━━━━━━━━━━",
@@ -221,71 +277,77 @@ class TowerManager:
             lines.append(f"🧭 当前最高通关：第 {target} 层")
             if new_record:
                 lines.append("🏆 你刷新了全服最高纪录！镇妖塔为你震荡三日夜！")
-            # v3.49.0 周报记录
             try:
-                await self.db.ext.syscfg_adjust_number(f"weekly_tower_{uid}_{__import__('time').strftime('%G-W%V')}", 1)
+                await self.db.ext.syscfg_adjust_number(
+                    f"weekly_tower_{uid}_{__import__('time').strftime('%G-W%V')}", 1
+                )
             except Exception:
                 pass
-            fresh = await self.db.get_player_by_id(uid)
-            if fresh:
-                player.gold = fresh.gold
-                player.experience = fresh.experience
-                player.hp = fresh.hp
             return True, "\n".join(lines), new_record
 
-        # 挑战失败：保底安慰奖 + 气血受创
-        lose_exp = int(exp_reward * 0.2)
-        await self.db.add_player_exp(uid, lose_exp)
-        await self.db.conn.execute(
-            "UPDATE players SET hp = MAX(1, CAST(hp / 3 AS INTEGER)) WHERE user_id = ?",
-            (uid,),
-        )
-        await self.db.conn.commit()
-        fresh = await self.db.get_player_by_id(uid)
-        new_hp = fresh.hp if fresh else max(1, player.hp // 3)
-        if fresh:
-            player.experience = fresh.experience
-            player.hp = fresh.hp
-
+        new_hp = fresh_after.hp if fresh_after else max(1, int(getattr(player, "hp", 1) or 1) // 3)
         lines = [
             f"🗼【镇妖塔】第 {target} 层挑战失败",
             "━━━━━━━━━━━━━━━",
             f"💀 {self._monster_name(target)} 太过凶悍，你被迫退出塔外",
             f"📈 淬炼心得：修为 +{lose_exp:,}（保底）",
             f"💔 气血大损（剩余 {new_hp}），休息一下再战",
-            f"🧭 当前最高通关：第 {best} 层",
+            f"🧭 当前最高通关：第 {pre_best} 层",
             "💡 提升装备（/强化 /洗练）、服丹、佩戴称号后再来挑战",
         ]
         return True, "\n".join(lines), False
 
     async def sweep(self, player: Player) -> Tuple[bool, str]:
-        """扫荡已通关最高层（每日 2 次，60% 单层收益，不掉落物品）"""
+        """扫荡已通关最高层（每日 2 次，60% 单层收益，不掉落物品）
+        v3.83.0：次数占用与奖励发放合并单事务并同步调用方。"""
         uid = player.user_id
-        best = await self.db.ext.syscfg_get_number(self._best_key(uid))
-        if best < 1:
-            return False, "❌ 你还未通关任何一层，先 /镇妖塔 挑战第 1 层吧！"
-
-        if not await self.db.ext.syscfg_claim_slot(self._sweep_key(uid), self.DAILY_SWEEPS):
-            return False, f"❌ 今日扫荡次数已用尽（每日 {self.DAILY_SWEEPS} 次），明日再来。"
-
-        exp_reward, gold_reward = self._floor_rewards(best)
-        exp_reward = int(exp_reward * self.SWEEP_RATE)
-        gold_reward = int(gold_reward * self.SWEEP_RATE)
+        await self.db.ext.ensure_system_config_table()
         try:
-            from .pet_manager import PetManager
-            pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(uid)
-            if pet_gold > 0:
-                gold_reward = int(gold_reward * (1 + pet_gold))
-        except Exception:
-            pass
-        await self.db.add_player_exp(uid, exp_reward)
-        await self.db.add_player_gold(uid, gold_reward)
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[镇妖塔] 开启扫荡事务失败: {e}")
+            return False, "❌ 镇妖塔扫荡暂时无法开启，请稍后再试。"
+
+        try:
+            best_raw = await self.db.ext.get_system_config(self._best_key(uid))
+            best = int(best_raw) if best_raw and str(best_raw).lstrip("-").isdigit() else 0
+            if best < 1:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未通关任何一层，先 /镇妖塔 挑战第 1 层吧！"
+            sweep_key = self._sweep_key(uid)
+            raw_sw = await self.db.ext.get_system_config(sweep_key)
+            used = int(raw_sw) if raw_sw and str(raw_sw).lstrip("-").isdigit() else 0
+            if used >= self.DAILY_SWEEPS:
+                await self.db.conn.rollback()
+                return False, f"❌ 今日扫荡次数已用尽（每日 {self.DAILY_SWEEPS} 次），明日再来。"
+
+            exp_reward, gold_reward = self._floor_rewards(best)
+            exp_reward = int(exp_reward * self.SWEEP_RATE)
+            gold_reward = int(gold_reward * self.SWEEP_RATE)
+            try:
+                from .pet_manager import PetManager
+                pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(uid)
+                if pet_gold > 0:
+                    gold_reward = int(gold_reward * (1 + pet_gold))
+            except Exception:
+                pass
+            await self.db.add_player_exp(uid, exp_reward, commit=False)
+            await self.db.add_player_gold(uid, gold_reward, commit=False)
+            await self.db.ext.set_system_config(sweep_key, str(used + 1), commit=False)
+            await self.db.conn.commit()
+        except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"[镇妖塔] 扫荡结算异常: {e}")
+            return False, "❌ 镇妖塔扫荡失败，请稍后再试。"
+
         fresh = await self.db.get_player_by_id(uid)
         if fresh:
             player.gold = fresh.gold
             player.experience = fresh.experience
-
-        remain = self.DAILY_SWEEPS - await self.db.ext.syscfg_get_number(self._sweep_key(uid))
+        remain = self.DAILY_SWEEPS - (used + 1)
         return True, (
             f"⚡【镇妖塔·扫荡】第 {best} 层\n"
             f"━━━━━━━━━━━━━━━\n"

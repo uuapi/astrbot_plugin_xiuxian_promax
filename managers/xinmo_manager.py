@@ -84,99 +84,124 @@ class XinmoManager:
     # ================= 挑战 =================
 
     async def challenge(self, player, player_stats: CombatStats) -> Tuple[bool, str]:
-        """发起心魔挑战。返回 (是否成功受理, 战报文本)。"""
+        """发起心魔挑战。返回 (是否成功受理, 战报文本)。
+        v3.83.0：次数占用、修为奖惩与胜场计数合并单事务，异常不吞次数。"""
         uid = player.user_id
-        if not await self._claim_daily(uid):
-            return False, (
-                "🧠 你今日已照见过心魔（每日 1 次）。\n"
-                "💡 心魔无处不在，明日再来；道行越高，心魔越强。"
-            )
+        await self.db.ext.ensure_system_config_table()
+        try:
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[心魔挑战] 开启挑战事务失败: {e}")
+            return False, "❌ 心魔挑战暂时无法开启，请稍后再试。"
 
         try:
-            return await self._do_challenge(player, player_stats)
-        except Exception:
-            # 异常时退还当日次数，避免"次数被吞"（claim 占坑补偿）
-            try:
-                await self.db.ext.syscfg_adjust_number(self._cnt_key(uid), -1)
-            except Exception:
-                pass
-            raise
+            cnt_key = self._cnt_key(uid)
+            raw_cnt = await self.db.ext.get_system_config(cnt_key)
+            used = int(raw_cnt) if raw_cnt and str(raw_cnt).lstrip("-").isdigit() else 0
+            if used >= self.DAILY_LIMIT:
+                await self.db.conn.rollback()
+                return False, (
+                    "🧠 你今日已照见过心魔（每日 1 次）。\n"
+                    "💡 心魔无处不在，明日再来；道行越高，心魔越强。"
+                )
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
 
-    async def _do_challenge(self, player, player_stats: CombatStats) -> Tuple[bool, str]:
-        uid = player.user_id
-        # 道心削弱心魔
-        daoxin = 0
-        try:
-            from .enlighten_manager import EnlightenManager
-            daoxin = await EnlightenManager(self.db).get_daoxin(uid)
-        except Exception:
             daoxin = 0
-
-        demon = self.build_demon_stats(player_stats, player.level_index, daoxin)
-        result = CombatManager.player_vs_boss(player_stats, demon)
-        won = result.get("winner") == player_stats.user_id
-        draw = result.get("winner") == "平局"
-
-        lines = list(result.get("combat_log") or [])
-        # 战报过长时保留头尾（100 回合上限）
-        if len(lines) > 30:
-            lines = lines[:2] + ["……（中略）……"] + lines[-24:]
-
-        discount_pct = min(self.DAOXIN_DISCOUNT_CAP, max(0, daoxin) * self.DAOXIN_DISCOUNT_PER_POINT)
-        head = (
-            "🧠【心魔挑战】\n"
-            "━━━━━━━━━━━━━━━\n"
-            f"心魔强度：HP {demon.max_hp} · ATK {demon.atk}"
-            f"（道心 {daoxin} 削弱 -{discount_pct:.0%}）\n"
-            f"心魔五行：{demon.element or '无'}（与你同源）"
-        )
-
-        if won:
-            reward = int(result.get("reward") or 0)
-            if reward > 0:
-                await self.db.add_player_exp(uid, reward)
-            # 胜场累计 + 称号计数（xinmo_kill 路径）
-            wins = await self.db.ext.syscfg_adjust_number(f"{self.WINS_PREFIX}{uid}", 1)
-            title_msg = ""
             try:
-                from .title_hooks import TitleHooks
-                granted = await TitleHooks(self.db).bump(player, "xinmo_kill")
-                if granted:
-                    title_msg = f"\n🏅 获得称号：【{granted}】"
-            except Exception as e:
-                logger.warning(f"【心魔挑战】称号计数失败: {e}")
+                from .enlighten_manager import EnlightenManager
+                daoxin = await EnlightenManager(self.db).get_daoxin(uid)
+            except Exception:
+                daoxin = 0
+
+            demon = self.build_demon_stats(player_stats, int(fresh.level_index or 0), daoxin)
+            result = CombatManager.player_vs_boss(player_stats, demon)
+            won = result.get("winner") == player_stats.user_id
+            draw = result.get("winner") == "平局"
+
+            lines = list(result.get("combat_log") or [])
+            if len(lines) > 30:
+                lines = lines[:2] + ["……（中略）……"] + lines[-24:]
+
+            discount_pct = min(
+                self.DAOXIN_DISCOUNT_CAP,
+                max(0, daoxin) * self.DAOXIN_DISCOUNT_PER_POINT,
+            )
+            head = (
+                "🧠【心魔挑战】\n"
+                "━━━━━━━━━━━━━━━\n"
+                f"心魔强度：HP {demon.max_hp} · ATK {demon.atk}"
+                f"（道心 {daoxin} 削弱 -{discount_pct:.0%}）\n"
+                f"心魔五行：{demon.element or '无'}（与你同源）"
+            )
+            await self.db.ext.set_system_config(cnt_key, str(used + 1), commit=False)
+
+            if won:
+                reward = int(result.get("reward") or 0)
+                if reward > 0:
+                    await self.db.add_player_exp(uid, reward, commit=False)
+                wins_key = f"{self.WINS_PREFIX}{uid}"
+                raw_wins = await self.db.ext.get_system_config(wins_key)
+                wins_before = int(raw_wins) if raw_wins and str(raw_wins).lstrip("-").isdigit() else 0
+                wins = wins_before + 1
+                await self.db.ext.set_system_config(wins_key, str(wins), commit=False)
+                await self.db.conn.commit()
+
+                fresh_after = await self.db.get_player_by_id(uid)
+                if fresh_after:
+                    player.experience = fresh_after.experience
+                title_msg = ""
+                try:
+                    from .title_hooks import TitleHooks
+                    granted = await TitleHooks(self.db).bump(player, "xinmo_kill")
+                    if granted:
+                        title_msg = f"\n🏅 获得称号：【{granted}】"
+                except Exception as e:
+                    logger.warning(f"【心魔挑战】称号计数失败: {e}")
+                msg = (
+                    f"{head}\n━━━━━━━━━━━━━━━\n" + "\n".join(lines) +
+                    f"\n━━━━━━━━━━━━━━━\n"
+                    f"✅ 心魔被斩落！道心更明。\n"
+                    f"📈 获得修为：{reward:,}（累计降魔 {int(wins)} 次）{title_msg}"
+                )
+                return True, msg
+
+            ratio = self.LOSE_EXP_PENALTY_RATIO * (0.5 if draw else 1.0)
+            exp_now = int(getattr(fresh, "experience", 0) or 0)
+            penalty = int(max(0, exp_now) * ratio)
+            if penalty > 0:
+                await self.db.add_player_exp(uid, -penalty, commit=False)
+            await self.db.conn.commit()
+
+            fresh_after = await self.db.get_player_by_id(uid)
+            if fresh_after:
+                player.experience = fresh_after.experience
+            if draw:
+                tail = (
+                    f"⚖️ 与心魔战至天地俱静，势均力敌。\n"
+                    f"📉 道心微损，修为 -{penalty:,}（{ratio:.0%}）\n"
+                    f"💡 再强一分装备，或再修一分道心，明日再斩。"
+                )
+            else:
+                tail = (
+                    f"💫 不敌心魔，道心蒙尘。\n"
+                    f"📉 道心受挫，修为 -{penalty:,}（{self.LOSE_EXP_PENALTY_RATIO:.0%}）\n"
+                    f"💡 提升装备、修炼道心，或换一日心境再来。"
+                )
             msg = (
                 f"{head}\n━━━━━━━━━━━━━━━\n" + "\n".join(lines) +
-                f"\n━━━━━━━━━━━━━━━\n"
-                f"✅ 心魔被斩落！道心更明。\n"
-                f"📈 获得修为：{reward:,}（累计降魔 {int(wins)} 次）{title_msg}"
+                "\n━━━━━━━━━━━━━━━\n" + tail
             )
             return True, msg
-
-        # 战败/平局：无奖励（胜才得修为），道心受挫损失修为（平局减半）
-        ratio = self.LOSE_EXP_PENALTY_RATIO * (0.5 if draw else 1.0)
-        fresh = await self.db.get_player_by_id(uid)
-        exp_now = int(getattr(fresh, "experience", 0) or 0) if fresh else int(player.experience or 0)
-        penalty = int(max(0, exp_now) * ratio)
-        if penalty > 0:
-            await self.db.add_player_exp(uid, -penalty)
-        if draw:
-            tail = (
-                f"⚖️ 与心魔战至天地俱静，势均力敌。\n"
-                f"📉 道心微损，修为 -{penalty:,}（{ratio:.0%}）\n"
-                f"💡 再强一分装备，或再修一分道心，明日再斩。"
-            )
-        else:
-            tail = (
-                f"💫 不敌心魔，道心蒙尘。\n"
-                f"📉 道心受挫，修为 -{penalty:,}（{self.LOSE_EXP_PENALTY_RATIO:.0%}）\n"
-                f"💡 提升装备、修炼道心，或换一日心境再来。"
-            )
-        msg = (
-            f"{head}\n━━━━━━━━━━━━━━━\n" + "\n".join(lines) +
-            "\n━━━━━━━━━━━━━━━\n" + tail
-        )
-        return True, msg
+        except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"[心魔挑战] 结算异常: {e}")
+            return False, "❌ 心魔挑战异常，请稍后再试。"
 
     # ================= 全服降魔榜 =================
 

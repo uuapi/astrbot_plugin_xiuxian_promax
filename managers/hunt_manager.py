@@ -204,96 +204,187 @@ class HuntManager:
             lines.append(f"💡 /除妖 遭遇新物种即自动收录，集齐 {total} 种奖励 {self.BESTIARY_REWARD:,} 灵石")
         return "\n".join(lines)
 
+    async def _record_species_in_tx(self, uid: str, monster_name: str) -> Tuple[bool, str]:
+        """事务内记录遭遇物种（调用方负责 commit/rollback）"""
+        body = self._body_of(monster_name)
+        raw = await self.db.ext.get_system_config(self._bestiary_key(uid))
+        try:
+            seen = json.loads(raw) if raw else []
+            if not isinstance(seen, list):
+                seen = []
+        except (json.JSONDecodeError, TypeError):
+            seen = []
+        if body in seen:
+            return False, body
+        seen.append(body)
+        await self.db.ext.set_system_config(
+            self._bestiary_key(uid), json.dumps(seen, ensure_ascii=False), commit=False
+        )
+        return True, body
+
     async def hunt(self, player: Player) -> Tuple[bool, str, bool]:
-        """除妖一次。返回 (有战报, 消息, 是否胜利)"""
+        """除妖一次。返回 (有战报, 消息, 是否胜利)
+        v3.83.0：次数占用、战斗结算、修为/灵石/累计/掉落/图鉴记录全部合并单事务。"""
         uid = player.user_id
-
-        # 每日限次（原子认领）
-        if not await self.db.ext.syscfg_claim_slot(self._cnt_key(uid), self.DAILY_HUNTS):
-            return False, f"❌ 今日除妖体力已耗尽（每日 {self.DAILY_HUNTS} 次），明日再来。", False
-
         try:
             from .combat_manager import CombatManager, CombatStats
             from ..core import EquipmentManager
             cm = CombatManager()
         except Exception as e:
             logger.error(f"[除妖] 加载战斗组件失败: {e}")
-            await self.db.ext.syscfg_adjust_number(self._cnt_key(uid), -1)  # 回滚次数
             return False, "❌ 除妖系统暂时关闭，请稍后再试。", False
 
-        # 玩家战斗属性（与镇妖塔同源：传承+装备+五行）
-        impart_hp = impart_mp = impart_atk = impart_crit = 0.0
+        await self.db.ext.ensure_system_config_table()
         try:
-            info = await self.db.ext.get_impart_info(uid)
-            if info:
-                impart_hp = info.impart_hp_per
-                impart_mp = info.impart_mp_per
-                impart_atk = info.impart_atk_per
-                impart_crit = info.impart_know_per
-        except Exception:
-            pass
-        hp, mp = cm.calculate_hp_mp(player.experience, impart_hp, impart_mp)
-        atk = cm.calculate_atk(
-            player.experience, player.atkpractice, impart_atk,
-            player.physical_damage, player.magic_damage, player.cultivation_type
-        )
-        effects = {}
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[除妖] 开启挑战事务失败: {e}")
+            return False, "❌ 除妖系统正忙，请稍后再试。", False
+
+        win = False
+        result = {}
+        name = ""
+        total = 0
+        exp_reward = gold_reward = 0
+        lose_exp = 0
+        drop_name = None
+        drop_ok = False
+        species_new = False
+        species_body = ""
         try:
-            em = EquipmentManager(self.db, self.config_manager)
-            effects = em.get_combat_effects(player)
-        except Exception:
-            effects = {}
-        element = ""
-        try:
-            if self.config_manager and hasattr(self.config_manager, "get_item_element"):
-                element = (self.config_manager.get_item_element(player.main_technique)
-                           or self.config_manager.get_item_element(player.weapon) or "")
-        except Exception:
-            element = ""
-        element = element or cm.get_element_from_name(player.main_technique) or cm.get_element_from_name(player.weapon)
+            cnt_key = self._cnt_key(uid)
+            raw_cnt = await self.db.ext.get_system_config(cnt_key)
+            used = int(raw_cnt) if raw_cnt and str(raw_cnt).lstrip("-").isdigit() else 0
+            if used >= self.DAILY_HUNTS:
+                await self.db.conn.rollback()
+                return False, f"❌ 今日除妖体力已耗尽（每日 {self.DAILY_HUNTS} 次），明日再来。", False
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。", False
 
-        player_stats = CombatStats(
-            user_id=uid,
-            name=player.user_name or f"道友{uid[:6]}",
-            hp=hp, max_hp=hp, mp=mp, max_mp=mp,
-            atk=atk, crit_rate=int(impart_crit * 100),
-            exp=player.experience, effects=effects, element=element,
-        )
-
-        # 妖兽：按境界缩放 + 随机浮动
-        lv = player.level_index
-        name = random.choice(self.PREFIXES) + random.choice(self.BODIES)
-        m_hp = int((500 + 260 * lv) * random.uniform(0.85, 1.25))
-        m_atk = int((60 + 46 * lv) * random.uniform(0.85, 1.20))
-        m_def = 5 + 6 * lv
-        monster = CombatStats(
-            user_id="hunt",
-            name=name,
-            hp=m_hp, max_hp=m_hp, mp=0, max_mp=0,
-            atk=m_atk, defense=m_def, crit_rate=8,
-        )
-
-        result = cm.player_vs_boss(player_stats, monster)
-        win = result.get("winner") == uid
-
-        if win:
-            # 奖励与妖兽强度挂钩（强度本身随境界增长）
-            exp_reward = int(m_hp * 0.35)
-            gold_reward = int(m_hp * 0.16)
-            # v3.57.2：灵兽（噬金鼠）灵石加成
+            impart_hp = impart_mp = impart_atk = impart_crit = 0.0
             try:
-                from .pet_manager import PetManager
-                pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(uid)
-                if pet_gold > 0:
-                    gold_reward = int(gold_reward * (1 + pet_gold))
+                info = await self.db.ext.get_impart_info(uid)
+                if info:
+                    impart_hp = info.impart_hp_per
+                    impart_mp = info.impart_mp_per
+                    impart_atk = info.impart_atk_per
+                    impart_crit = info.impart_know_per
             except Exception:
                 pass
-            await self.db.add_player_exp(uid, exp_reward)
-            await self.db.add_player_gold(uid, gold_reward)
+            hp, mp = cm.calculate_hp_mp(fresh.experience, impart_hp, impart_mp)
+            atk = cm.calculate_atk(
+                fresh.experience, fresh.atkpractice, impart_atk,
+                fresh.physical_damage, fresh.magic_damage, fresh.cultivation_type
+            )
+            effects = {}
+            try:
+                em = EquipmentManager(self.db, self.config_manager)
+                effects = em.get_combat_effects(fresh)
+            except Exception:
+                effects = {}
+            element = ""
+            try:
+                if self.config_manager and hasattr(self.config_manager, "get_item_element"):
+                    element = (self.config_manager.get_item_element(fresh.main_technique)
+                               or self.config_manager.get_item_element(fresh.weapon) or "")
+            except Exception:
+                element = ""
+            element = element or cm.get_element_from_name(fresh.main_technique) or cm.get_element_from_name(fresh.weapon)
 
-            # 累计击杀（称号用）
-            total = await self.db.ext.syscfg_adjust_number(self._total_key(uid), 1)
+            player_stats = CombatStats(
+                user_id=uid,
+                name=fresh.user_name or f"道友{uid[:6]}",
+                hp=hp, max_hp=hp, mp=mp, max_mp=mp,
+                atk=atk, crit_rate=int(impart_crit * 100),
+                exp=fresh.experience, effects=effects, element=element,
+            )
 
+            lv = int(fresh.level_index or 0)
+            name = random.choice(self.PREFIXES) + random.choice(self.BODIES)
+            m_hp = int((500 + 260 * lv) * random.uniform(0.85, 1.25))
+            m_atk = int((60 + 46 * lv) * random.uniform(0.85, 1.20))
+            m_def = 5 + 6 * lv
+            monster = CombatStats(
+                user_id="hunt",
+                name=name,
+                hp=m_hp, max_hp=m_hp, mp=0, max_mp=0,
+                atk=m_atk, defense=m_def, crit_rate=8,
+            )
+
+            result = cm.player_vs_boss(player_stats, monster)
+            win = result.get("winner") == uid
+            await self.db.ext.set_system_config(cnt_key, str(used + 1), commit=False)
+
+            if win:
+                exp_reward = int(m_hp * 0.35)
+                gold_reward = int(m_hp * 0.16)
+                try:
+                    from .pet_manager import PetManager
+                    pet_gold = await PetManager(self.db, self.storage_ring_mgr).get_gold_bonus(uid)
+                    if pet_gold > 0:
+                        gold_reward = int(gold_reward * (1 + pet_gold))
+                except Exception:
+                    pass
+                await self.db.add_player_exp(uid, exp_reward, commit=False)
+                await self.db.add_player_gold(uid, gold_reward, commit=False)
+
+                total_key = self._total_key(uid)
+                raw_total = await self.db.ext.get_system_config(total_key)
+                total_before = int(raw_total) if raw_total and str(raw_total).lstrip("-").isdigit() else 0
+                total = total_before + 1
+                await self.db.ext.set_system_config(total_key, str(total), commit=False)
+
+                roll = random.random()
+                acc = 0.0
+                for item_name, chance in self.DROP_POOL:
+                    acc += chance
+                    if roll < acc:
+                        if self.storage_ring_mgr:
+                            drop_name = item_name
+                            try:
+                                ok, _ = await self.storage_ring_mgr.store_item(
+                                    fresh, item_name, 1, silent=True, external_transaction=True
+                                )
+                                drop_ok = bool(ok)
+                                if drop_ok:
+                                    await self.db.update_player_fields(
+                                        uid, storage_ring_items=fresh.storage_ring_items, commit=False
+                                    )
+                            except Exception:
+                                drop_ok = False
+                        break
+                species_new, species_body = await self._record_species_in_tx(uid, name)
+                await self.db.conn.commit()
+            else:
+                lose_exp = int(m_hp * 0.035)
+                await self.db.add_player_exp(uid, lose_exp, commit=False)
+                await self.db.conn.execute(
+                    "UPDATE players SET hp = MAX(1, CAST(hp / 3 AS INTEGER)) WHERE user_id = ?",
+                    (uid,),
+                )
+                species_new, species_body = await self._record_species_in_tx(uid, name)
+                await self.db.conn.commit()
+        except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"[除妖] 挑战结算异常: {e}")
+            return False, "❌ 除妖失败，已取消本次操作，请稍后再试。", False
+
+        fresh_after = await self.db.get_player_by_id(uid)
+        if fresh_after:
+            player.gold = fresh_after.gold
+            player.experience = fresh_after.experience
+            player.hp = fresh_after.hp
+            try:
+                player.set_storage_ring_items(fresh_after.get_storage_ring_items())
+            except Exception:
+                pass
+
+        if win:
             lines = [
                 f"⚔️【除妖】你斩杀了{name}！",
                 "━━━━━━━━━━━━━━━",
@@ -301,55 +392,27 @@ class HuntManager:
                 f"📈 修为：+{exp_reward:,}",
                 f"💰 灵石：+{gold_reward:,}",
             ]
-            roll = random.random()
-            acc = 0.0
-            for item_name, chance in self.DROP_POOL:
-                acc += chance
-                if roll < acc:
-                    if self.storage_ring_mgr:
-                        ok, _ = await self.storage_ring_mgr.store_item(player, item_name, 1, silent=True)
-                        lines.append(f"🎁 掉落：【{item_name}】x1" + ("" if ok else "（储物戒已满，丢失）"))
-                    break
+            if drop_name:
+                lines.append(f"🎁 掉落：【{drop_name}】x1" + ("" if drop_ok else "（储物戒已满，丢失）"))
             lines.append(f"🗡️ 累计除妖：{total} 只")
-            # v3.43.0 妖兽图鉴：记录物种（无论胜负，遭遇即收录）
-            new_species, body = await self.record_species(uid, name)
-            if new_species:
-                lines.append(f"📚 图鉴收录新物种：【{body}】")
-            # v3.49.0 周报记录
+            if species_new:
+                lines.append(f"📚 图鉴收录新物种：【{species_body}】")
             try:
                 from .weekly_report_manager import WeeklyReportManager
                 wr = WeeklyReportManager(self.db)
                 await wr.record_hunt(uid)
-                if win:
-                    await wr.record_hunt_win(uid)
+                await wr.record_hunt_win(uid)
             except Exception:
                 pass
-            # v3.45.0 藏宝图碎片：胜利 15% 掉落
-            if await self._drop_map_fragment(uid):
-                lines.append("🧩 你在妖兽巢穴中发现了【藏宝图碎片】！（/藏宝图 查看）")
-            fresh = await self.db.get_player_by_id(uid)
-            if fresh:
-                player.gold = fresh.gold
-                player.experience = fresh.experience
-                player.hp = fresh.hp
+            try:
+                if await self._drop_map_fragment(uid):
+                    lines.append("🧩 你在妖兽巢穴中发现了【藏宝图碎片】！（/藏宝图 查看）")
+            except Exception:
+                pass
             return True, "\n".join(lines), True
 
-        # 战败：气血大损 + 保底
-        lose_exp = int(m_hp * 0.035)
-        await self.db.add_player_exp(uid, lose_exp)
-        await self.db.conn.execute(
-            "UPDATE players SET hp = MAX(1, CAST(hp / 3 AS INTEGER)) WHERE user_id = ?",
-            (uid,),
-        )
-        await self.db.conn.commit()
-        fresh = await self.db.get_player_by_id(uid)
-        new_hp = fresh.hp if fresh else max(1, player.hp // 3)
-        if fresh:
-            player.experience = fresh.experience
-            player.hp = fresh.hp
-        # v3.57.1 修复：战败同样收录图鉴（与"无论胜负，遭遇即收录"一致）
-        new_species, body = await self.record_species(uid, name)
-        species_line = f"\n📚 图鉴收录新物种：【{body}】" if new_species else ""
+        new_hp = fresh_after.hp if fresh_after else max(1, int(getattr(player, "hp", 1) or 1) // 3)
+        species_line = f"\n📚 图鉴收录新物种：【{species_body}】" if species_new else ""
         return True, (
             f"💀【除妖】你被{name}击退了！\n"
             f"━━━━━━━━━━━━━━━\n"

@@ -11,6 +11,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent))
@@ -301,7 +302,7 @@ class BugfixV3572Test(unittest.IsolatedAsyncioTestCase):
     # ===== 8. 玩家悬赏过期 =====
 
     async def test_player_bounty_expiry_take_and_verify(self):
-        p1 = await self._mk_player("pb1")
+        await self._mk_player("pb1")
         p2 = await self._mk_player("pb2")
         mgr = PlayerBountyManager(self.db)
         now = int(time.time())
@@ -328,7 +329,9 @@ class BugfixV3572Test(unittest.IsolatedAsyncioTestCase):
     async def test_lucky_wheel_paid_concurrent_single_charge(self):
         p = await self._mk_player("wh1", gold=1000)
         mgr = LuckyWheelManager(self.db)
-        results = await asyncio.gather(mgr.spin(p, True), mgr.spin(p, True))
+        # 固定抽中谢谢参与，避免首抽返现 >=1000 时第二抽合法成功导致断言抖动
+        with patch("random.choices", return_value=[LuckyWheelManager.SLOTS[0]]):
+            results = await asyncio.gather(mgr.spin(p, True), mgr.spin(p, True))
         self.assertEqual(sum(1 for ok, _ in results if ok), 1, "仅一次付费抽取应成功")
         paid_key = mgr._paid_key("wh1")
         self.assertEqual(await self.db.ext.syscfg_get_number(paid_key), 1, "失败方必须释放次数占用")
