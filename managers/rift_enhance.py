@@ -111,26 +111,14 @@ class RiftEnhanceManager:
 
     async def sweep(self, player: Player, rift_id: int) -> Tuple[bool, str]:
         """/扫荡秘境 <编号>：战力碾压的秘境可跳过等待直领 80% 平均收益"""
-        user_cd = await self.db.ext.get_user_cd(player.user_id)
+        user_id = player.user_id
+        user_cd = await self.db.ext.get_user_cd(user_id)
         if user_cd and user_cd.type != UserStatus.IDLE:
             return False, f"❌ 你当前正{UserStatus.get_name(user_cd.type)}，无法扫荡！"
 
         rift = await self.db.ext.get_rift_by_id(rift_id)
         if not rift:
             return False, "❌ 秘境不存在！使用 /秘境列表 查看可用秘境"
-
-        # 战力碾压判定：境界超出需求 10 级以上才可扫荡
-        if player.level_index < rift.required_level + 10:
-            return False, (
-                f"❌ 扫荡需要境界碾压：该秘境需境界 {rift.required_level}，"
-                f"扫荡要求你的境界 ≥ {rift.required_level + 10}（当前 {player.level_index}）。"
-            )
-
-        # 每日限次（v3.23.0 原子认领）
-        key = self._sweep_key(player.user_id, rift_id)
-        if not await self.db.ext.syscfg_claim_slot(key, self.SWEEP_DAILY_LIMIT):
-            return False, f"❌ 今日该秘境已扫荡 {self.SWEEP_DAILY_LIMIT} 次（每种秘境每日 3 次），明日再来。"
-        used = await self.db.ext.syscfg_get_number(key)
 
         rewards_config = rift.get_rewards()
         exp_range = rewards_config.get("exp", [1000, 5000])
@@ -141,15 +129,68 @@ class RiftEnhanceManager:
         exp_reward = int(avg_exp * self.SWEEP_RATE)
         gold_reward = int(avg_gold * self.SWEEP_RATE)
         fee = int(avg_gold * self.SWEEP_FEE_RATE)
+        key = self._sweep_key(user_id, rift_id)
 
-        # v3.23.0：费用与奖励全走原子接口（不再整行覆写 player 快照）
-        fresh = await self.db.get_player_by_id(player.user_id)
-        if not fresh or fresh.gold < fee:
-            # v3.25.5：余额不足时回滚已扣的扫荡场次，不让玩家白扣一次
-            await self.db.ext.syscfg_adjust_number(key, -1)
-            return False, f"❌ 扫荡需缴纳门票 {fee:,} 灵石（当前持有 {fresh.gold if fresh else 0:,}）。"
-        await self.db.add_player_gold(player.user_id, gold_reward - fee)
-        await self.db.add_player_exp(player.user_id, exp_reward)
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+
+            # 战力碾压判定：境界超出需求 10 级以上才可扫荡（按事务内最新境界）
+            if fresh.level_index < rift.required_level + 10:
+                await self.db.conn.rollback()
+                return False, (
+                    f"❌ 扫荡需要境界碾压：该秘境需境界 {rift.required_level}，"
+                    f"扫荡要求你的境界 ≥ {rift.required_level + 10}（当前 {fresh.level_index}）。"
+                )
+
+            fresh_cd = await self.db.ext.get_user_cd(user_id)
+            if fresh_cd and fresh_cd.type != UserStatus.IDLE:
+                await self.db.conn.rollback()
+                return False, f"❌ 你当前正{UserStatus.get_name(fresh_cd.type)}，无法扫荡！"
+
+            now = int(time.time())
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '0', ?) "
+                "ON CONFLICT(key) DO NOTHING",
+                (key, now)
+            )
+            slot_cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = ? "
+                "WHERE key = ? AND CAST(value AS INTEGER) < ?",
+                (now, key, self.SWEEP_DAILY_LIMIT)
+            )
+            if slot_cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 今日该秘境已扫荡 {self.SWEEP_DAILY_LIMIT} 次（每种秘境每日 3 次），明日再来。"
+
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (key,)
+            ) as cur:
+                row = await cur.fetchone()
+            try:
+                used = int(row[0]) if row and row[0] not in (None, "") else 1
+            except (TypeError, ValueError):
+                used = 1
+
+            if int(fresh.gold or 0) < fee:
+                await self.db.conn.rollback()
+                return False, f"❌ 扫荡需缴纳门票 {fee:,} 灵石（当前持有 {int(fresh.gold or 0):,}）。"
+
+            await self.db.add_player_gold(user_id, gold_reward - fee, commit=False)
+            await self.db.add_player_exp(user_id, exp_reward, commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        latest = await self.db.get_player_by_id(user_id)
+        if latest:
+            player.gold = latest.gold
+            player.experience = latest.experience
 
         return True, (
             f"⚡【扫荡】{rift.rift_name}\n"

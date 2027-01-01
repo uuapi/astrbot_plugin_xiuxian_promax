@@ -426,9 +426,10 @@ class DatabaseExtended:
         await self.conn.commit()
         return cursor.rowcount > 0
 
-    async def claim_user_free_if_type(self, user_id: str, expected_type: int) -> bool:
+    async def claim_user_free_if_type(self, user_id: str, expected_type: int, commit: bool = True) -> bool:
         """原子结算门禁（v3.25.5）：仅当当前状态为 expected_type 时置为空闲。
-        用于"完成类"指令先抢占结算权再发奖，防并发双交双拿奖励。返回是否成功。"""
+        用于"完成类"指令先抢占结算权再发奖，防并发双交双拿奖励。返回是否成功。
+        commit=False 供调用方在显式事务内挂账（v3.88.0）。"""
         import time
         cursor = await self.conn.execute(
             """
@@ -438,7 +439,8 @@ class DatabaseExtended:
             """,
             (int(time.time()), user_id, expected_type)
         )
-        await self.conn.commit()
+        if commit:
+            await self.conn.commit()
         return cursor.rowcount > 0
     
     # ===== Player扩展字段更新方法 =====
