@@ -80,47 +80,48 @@ class WeatherManager:
 
     async def ensure_today(self) -> dict:
         """读取今日天象，无则按权重随机生成并写入（跨天自动重生成）。
-        v3.57.1：改用 syscfg_cas 抢占生成权（与黄历同款），并发首掷只产生一份天象。"""
+        v3.77.0：对缺失/过期/腐化值统一走 CAS 重试，并发首掷只产生一份天象。"""
         key = self._today_key()
         today_str = time.strftime("%Y%m%d")
-        try:
-            raw = await self.db.ext.get_system_config(key)
-        except Exception:
-            raw = None
-        today = self._load_weather(raw)
-        if today and today.get("date") == today_str:
-            return today
-
-        weights = [w["weight"] for w in self.WEATHERS]
-        chosen = random.choices(self.WEATHERS, weights=weights, k=1)[0]
-        today = {
-            "key": chosen["key"],
-            "name": chosen["name"],
-            "icon": chosen["icon"],
-            "desc": chosen["desc"],
-            "effects": dict(chosen["effects"]),
-            "date": today_str,
-        }
-        try:
-            import json
-            if await self.db.ext.syscfg_cas(key, json.dumps(today, ensure_ascii=False), None):
+        last_today = None
+        for _ in range(5):
+            try:
+                raw = await self.db.ext.get_system_config(key)
+            except Exception:
+                raw = None
+            today = self._load_weather(raw)
+            if today and today.get("date") == today_str:
                 return today
-        except Exception:
-            pass
-        # 他人已生成：读取现值
+
+            weights = [w["weight"] for w in self.WEATHERS]
+            chosen = random.choices(self.WEATHERS, weights=weights, k=1)[0]
+            new_today = {
+                "key": chosen["key"],
+                "name": chosen["name"],
+                "icon": chosen["icon"],
+                "desc": chosen["desc"],
+                "effects": dict(chosen["effects"]),
+                "date": today_str,
+            }
+            last_today = new_today
+            try:
+                import json
+                expect_old = raw if raw else None
+                if await self.db.ext.syscfg_cas(key, json.dumps(new_today, ensure_ascii=False), expect_old):
+                    return new_today
+            except Exception:
+                break
+        # 极端情况下 CAS 失败/异常：尝试读取现值，仍不可用则返回本次生成结果
         try:
             existing = self._load_weather(await self.db.ext.get_system_config(key))
             if existing and existing.get("date") == today_str:
                 return existing
         except Exception:
             pass
-        # 现值腐化或缺失时自愈重建
-        try:
-            import json
-            await self.db.ext.set_system_config(key, json.dumps(today, ensure_ascii=False))
-        except Exception:
-            pass
-        return today
+        return last_today or {
+            "key": "sunny", "name": "晴", "icon": "🌤️", "desc": "风和日丽，天地清朗，一切如常",
+            "effects": {}, "date": today_str,
+        }
 
     # ================= 核心接口 =================
 

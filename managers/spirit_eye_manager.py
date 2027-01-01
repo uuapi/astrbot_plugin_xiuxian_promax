@@ -155,7 +155,10 @@ class SpiritEyeManager:
         except Exception:
             await self.db.conn.rollback()
             raise
-        if fresh is not None:
+        latest = await self.db.get_player_by_id(player.user_id)
+        if latest is not None:
+            player.experience = latest.experience
+        elif fresh is not None:
             player.experience = int(fresh.experience or 0) + exp_income
         else:
             player.experience = int(player.experience or 0) + exp_income
@@ -169,20 +172,30 @@ class SpiritEyeManager:
         )
     
     async def release_spirit_eye(self, user_id: str) -> Tuple[bool, str]:
-        """释放灵眼"""
-        eye = await self.get_user_spirit_eye(user_id)
-        if not eye:
-            return False, "❌ 你没有占据灵眼。"
-        
-        await self.db.conn.execute(
-            """
-            UPDATE spirit_eyes SET owner_id = NULL, owner_name = NULL, claim_time = NULL
-            WHERE owner_id = ?
-            """,
-            (user_id,)
-        )
-        await self.db.conn.commit()
-        
+        """释放灵眼（事务内条件释放，避免并发重复释放/覆盖新占用）"""
+        await self.db.begin_immediate()
+        try:
+            eye = await self.get_user_spirit_eye(user_id)
+            if not eye:
+                await self.db.conn.rollback()
+                return False, "❌ 你没有占据灵眼。"
+
+            cursor = await self.db.conn.execute(
+                """
+                UPDATE spirit_eyes
+                SET owner_id = NULL, owner_name = NULL, claim_time = NULL, last_collect_time = NULL
+                WHERE owner_id = ?
+                """,
+                (user_id,)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你没有占据灵眼。"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
         return True, f"已释放【{eye['eye_name']}】。"
     
     async def get_spirit_eye_info(self, user_id: str) -> str:

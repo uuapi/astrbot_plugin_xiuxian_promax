@@ -122,8 +122,13 @@ class CollectionManager:
                 await self.db.conn.rollback()
                 raise
 
-            player.permanent_bonus = fresh.permanent_bonus
-            player.gold = int(getattr(player, "gold", 0) or 0) + sum(ms["gold"] for ms in new_claims)
+            latest = await self.db.get_player_by_id(player.user_id)
+            if latest:
+                player.permanent_bonus = latest.permanent_bonus
+                player.gold = latest.gold
+            else:
+                player.permanent_bonus = fresh.permanent_bonus
+                player.gold = int(getattr(player, "gold", 0) or 0) + sum(ms["gold"] for ms in new_claims)
             return "".join(msgs)
         except Exception as e:
             logger.error(f"【图鉴收集】check_and_grant 异常: {e}")

@@ -169,6 +169,11 @@ class FirstWeekManager:
                 raise
 
             # 第7日全领 → 称号（仙途新星已注册在 title_data.TITLES 中）
+            latest = await self.db.get_player_by_id(player.user_id)
+            if latest:
+                player.gold = latest.gold
+                player.experience = latest.experience
+                player.permanent_bonus = latest.permanent_bonus
             title_note = ""
             if len(claimed) >= 7:
                 from .title_hooks import TitleHooks

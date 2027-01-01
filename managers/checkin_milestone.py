@@ -117,6 +117,9 @@ class CheckinMilestoneManager:
                         f"奖励 {ms['gold']:,} 灵石！"
                     )
                 await self.db.conn.commit()
+                latest = await self.db.get_player_by_id(user_id)
+                if latest:
+                    player.gold = latest.gold
                 return "".join(msgs)
             except Exception:
                 await self.db.conn.rollback()
