@@ -201,7 +201,19 @@ ATK：{atk}
         mp_buff = impart_info.impart_mp_per if impart_info else 0.0
         atk_buff = impart_info.impart_atk_per if impart_info else 0.0
         crit_rate_buff = impart_info.impart_know_per if impart_info else 0.0
-        
+
+        # v3.96.0：战斗前重读最新玩家快照，避免并发属性变化后仍用旧快照计算
+        fresh_battle = await self.db.get_player_by_id(user_id)
+        if fresh_battle:
+            player = fresh_battle
+
+        effects = {}
+        try:
+            from ..core import EquipmentManager
+            effects = EquipmentManager(self.db, self.config_manager).get_combat_effects(player)
+        except Exception:
+            effects = {}
+
         hp, mp = 0, 0
         atk = 1
         try:
@@ -234,6 +246,7 @@ ATK：{atk}
             defense=0,
             crit_rate=int(crit_rate_buff * 100),
             exp=player.experience,
+            effects=effects,
             # 玩家五行：优先配置显式标注（主修心法 > 武器），其次名称推断
             element=self._get_element_of(player.main_technique) or self._get_element_of(player.weapon)
         )

@@ -24,10 +24,11 @@ class EscortManager:
     ROB_WIN_CUT = 0.3               # 劫镖成功可抢走镖银的 30%
     ROB_COOLDOWN = 600              # 劫镖冷却（秒）
 
-    def __init__(self, db: DataBase, combat_mgr: CombatManager, storage_ring_mgr):
+    def __init__(self, db: DataBase, combat_mgr: CombatManager, storage_ring_mgr, config_manager=None):
         self.db = db
         self.combat_mgr = combat_mgr
         self.storage_ring_mgr = storage_ring_mgr
+        self.config_manager = config_manager
         self._social = None
 
     async def _companion_bonus(self, user_id: str, perk_type: str) -> float:
@@ -210,12 +211,11 @@ class EscortManager:
         return True, "🏃 你扔下镖车跑路了...镖局震怒，本次押镖无任何收益。（5 分钟内不能再接新镖）"
 
     async def rob_escort(self, attacker: Player, target_id: str) -> Tuple[bool, str]:
-        """劫镖：消耗迷神香，与押镖人强制PVP，胜者抢走部分镖银"""
+        """劫镖：消耗迷神香，与押镖人强制PVP，胜者抢走部分镖银
+        v3.96.0：战斗属性改在事务内按双方最新快照计算（含传承/装备功法特效/配置五行），
+        过期调用方对象或并发属性变化不再影响 PVP 结果。"""
         if attacker.user_id == target_id:
             return False, "❌ 不能劫自己的镖。"
-
-        if attacker.level_index < self.MIN_LEVEL:
-            return False, f"❌ 劫镖需要达到境界等级 {self.MIN_LEVEL}。"
 
         target = await self.db.get_player_by_id(target_id)
         if not target:
@@ -225,9 +225,6 @@ class EscortManager:
         if not target_cd or target_cd.type != UserStatus.DELIVERING:
             return False, "❌ 对方当前没有在押镖！"
 
-        if not self.storage_ring_mgr.has_item(attacker, self.ROB_ITEM, 1):
-            return False, f"❌ 劫镖需要消耗【{self.ROB_ITEM}】x1，你的储物戒里没有。"
-
         # 劫镖冷却（10分钟）：先做只读预检，真正占用在战斗后的单事务内完成
         cd_key = f"escort_rob_cd_{attacker.user_id}"
         cd_value = await self.db.ext.get_system_config(cd_key)
@@ -236,30 +233,60 @@ class EscortManager:
             remain = int(cd_value) - now_ts
             return False, f"❌ 劫镖调息中，请 {remain // 60} 分 {remain % 60} 秒后再来。"
 
-        # 用天道压制引擎快速构建双方战斗属性
-        def build_stats(p: Player) -> CombatStats:
-            hp, mp = self.combat_mgr.calculate_hp_mp(p.experience)
-            atk = self.combat_mgr.calculate_atk(p.experience, p.atkpractice, 0, p.physical_damage, p.magic_damage, p.cultivation_type)
-            return CombatStats(
-                user_id=p.user_id, name=p.user_name or p.user_id[:8],
-                hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
-                element=(self.combat_mgr.get_element_from_name(p.main_technique)
-                         or self.combat_mgr.get_element_from_name(p.weapon)),
-            )
-
-        attacker_stats = build_stats(attacker)
-        target_stats = build_stats(target)
-
-        # v6.12 平衡：公平满血对决，劫镖方不再享有先手压制
-        result = self.combat_mgr.player_vs_player(attacker_stats, target_stats, combat_type=2)
-
         extra = target_cd.get_extra_data() if hasattr(target_cd, "get_extra_data") else {}
         escort_gold = int(extra.get("escort_gold", 2000))
 
-        log = "\n".join(result["combat_log"][-8:])  # 只展示最后8行战报，防刷屏
+        async def build_stats(p: Player) -> CombatStats:
+            hp_buff = mp_buff = atk_buff = crit_buff = 0.0
+            try:
+                info = await self.db.ext.get_impart_info(p.user_id)
+                if info:
+                    hp_buff = info.impart_hp_per
+                    mp_buff = info.impart_mp_per
+                    atk_buff = info.impart_atk_per
+                    crit_buff = info.impart_know_per
+            except Exception:
+                pass
+            try:
+                if hp_buff or mp_buff:
+                    hp, mp = self.combat_mgr.calculate_hp_mp(p.experience, hp_buff, mp_buff)
+                else:
+                    hp, mp = self.combat_mgr.calculate_hp_mp(p.experience)
+            except TypeError:
+                hp, mp = self.combat_mgr.calculate_hp_mp(p.experience)
+            try:
+                atk = self.combat_mgr.calculate_atk(
+                    p.experience, p.atkpractice, atk_buff,
+                    p.physical_damage, p.magic_damage, p.cultivation_type
+                )
+            except TypeError:
+                atk = self.combat_mgr.calculate_atk(
+                    p.experience, p.atkpractice, 0,
+                    p.physical_damage, p.magic_damage, p.cultivation_type
+                )
+            effects = {}
+            try:
+                from ..core import EquipmentManager
+                effects = EquipmentManager(self.db, self.config_manager).get_combat_effects(p)
+            except Exception:
+                effects = {}
+            element = ""
+            try:
+                if self.config_manager and hasattr(self.config_manager, "get_item_element"):
+                    element = (self.config_manager.get_item_element(p.main_technique)
+                               or self.config_manager.get_item_element(p.weapon) or "")
+            except Exception:
+                element = ""
+            element = element or self.combat_mgr.get_element_from_name(p.main_technique) or self.combat_mgr.get_element_from_name(p.weapon)
+            return CombatStats(
+                user_id=p.user_id, name=p.user_name or p.user_id[:8],
+                hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
+                crit_rate=int(crit_buff * 100), exp=p.experience,
+                effects=effects, element=element,
+            )
 
-        # v3.90.0：迷神香扣除、冷却占用、胜负结算合并单事务；事务内复核冷却防并发双劫，
-        # 任一步失败整体回滚（不丢道具/不白占冷却），成功后同步调用方余额/业力/储物戒
+        # v3.96.0：迷神香扣除、冷却占用、双方最新快照战斗与胜负结算合并单事务；
+        # 事务内复核冷却/境界/道具/目标状态，任一步失败整体回滚（不丢道具/不白占冷却）。
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
@@ -274,6 +301,12 @@ class EscortManager:
             if not fresh_attacker:
                 await self.db.conn.rollback()
                 return False, "❌ 劫镖者数据不存在。"
+            if int(fresh_attacker.level_index or 0) < self.MIN_LEVEL:
+                await self.db.conn.rollback()
+                return False, f"❌ 劫镖需要达到境界等级 {self.MIN_LEVEL}。"
+            if not self.storage_ring_mgr.has_item(fresh_attacker, self.ROB_ITEM, 1):
+                await self.db.conn.rollback()
+                return False, f"❌ 劫镖需要消耗【{self.ROB_ITEM}】x1，你的储物戒里没有。"
 
             ok_item, _msg = await self.storage_ring_mgr.retrieve_item(
                 fresh_attacker, self.ROB_ITEM, 1, external_transaction=True
@@ -288,6 +321,18 @@ class EscortManager:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 (cd_key, new_cd, now_ts)
             )
+
+            fresh_target = await self.db.get_player_by_id(target_id)
+            if not fresh_target:
+                await self.db.conn.commit()
+                await self._sync_attacker(attacker)
+                await self._record_rob(attacker.user_id)
+                return False, "❌ 对方已结束押镖，镖车早已抵达（迷神香已消耗，本次劫镖落空）。"
+
+            attacker_stats = await build_stats(fresh_attacker)
+            target_stats = await build_stats(fresh_target)
+            result = self.combat_mgr.player_vs_player(attacker_stats, target_stats, combat_type=2)
+            log = "\n".join(result["combat_log"][-8:])
 
             if result["winner"] == attacker.user_id:
                 fresh_cd = await self.db.ext.get_user_cd(target_id)
@@ -317,7 +362,7 @@ class EscortManager:
                     from .enhance_systems import MailboxManager
                     await MailboxManager(self.db).send(
                         target_id, "镖局急报",
-                        f"你的镖车被【{attacker.user_name or attacker.user_id[:8]}】劫走 {robbed:,} 灵石！"
+                        f"你的镖车被【{fresh_attacker.user_name or fresh_attacker.user_id[:8]}】劫走 {robbed:,} 灵石！"
                         f"（/悬赏助力 或 /押镖 重建家业）"
                     )
                 except Exception:
@@ -326,7 +371,7 @@ class EscortManager:
                     f"{log}\n\n"
                     f"⚔️ 劫镖成功！\n"
                     f"━━━━━━━━━━━━━━━\n"
-                    f"你从【{target.user_name or target_id[:8]}】的镖车上抢走 {robbed:,} 灵石！\n"
+                    f"你从【{fresh_target.user_name or target_id[:8]}】的镖车上抢走 {robbed:,} 灵石！\n"
                     f"🌑 劫镖为恶行，业力 +1；劫镖调息 10 分钟"
                 )
 

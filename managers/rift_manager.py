@@ -414,60 +414,87 @@ class RiftManager:
         return True, msg, reward_data
 
     async def _shadow_encounter(self, user_id: str, player: Player, rift_level: int) -> str:
-        """幽影遭遇：12% 概率，战胜得双倍修为+概率掉宝，战败无损失（保底探索已成）"""
+        """幽影遭遇：12% 概率，战胜得双倍修为+概率掉宝，战败无损失（保底探索已成）
+        v3.96.0：战斗与奖励结算合并单事务，按最新玩家快照计算传承/装备功法特效与配置五行。"""
         import random as _random
         if _random.random() >= 0.12:
             return ""
 
-        latest = await self.db.get_player_by_id(user_id) or player
         from .combat_manager import CombatManager, CombatStats
+        from ..core import EquipmentManager
         cm = CombatManager()
-        hp, mp = cm.calculate_hp_mp(latest.experience)
-        atk = cm.calculate_atk(
-            latest.experience, latest.atkpractice, 0,
-            latest.physical_damage, latest.magic_damage, latest.cultivation_type
-        )
-        p_stats = CombatStats(
-            user_id=user_id, name=latest.user_name or f"道友{user_id[:6]}",
-            hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
-            exp=latest.experience,
-            element=cm.get_element_from_name(latest.main_technique) or cm.get_element_from_name(latest.weapon),
-        )
-        shadow_lv = max(1, rift_level)
-        s_hp = int(600 * (1.2 ** (shadow_lv - 1)))
-        s_atk = int(75 * (1.15 ** (shadow_lv - 1)))
-        shadow = CombatStats(
-            user_id="shadow", name=f"幽影·秘境残念（Lv.{shadow_lv}）",
-            hp=s_hp, max_hp=s_hp, mp=0, max_mp=0, atk=s_atk, defense=10 + 5 * shadow_lv, crit_rate=15,
-        )
-        result = cm.player_vs_boss(p_stats, shadow)
-        if result.get("winner") != user_id:
-            return (
-                "👻【幽影袭来】秘境残念现身偷袭，你仓皇脱离（探索收益不受影响）！"
-            )
-
-        # 幽影奖励：按幽影强度给修为 + 概率掉落引雷符/洗练石（单事务原子发放）
-        bonus_exp = int(s_hp * 0.5)
-        loot_note = ""
-        roll = _random.random()
-        loot_item = None
-        if self.storage_ring_manager and roll < 0.18:
-            loot_item = "引雷符" if roll < 0.10 else "洗练石"
 
         await self.db.begin_immediate()
         try:
+            latest = await self.db.get_player_by_id(user_id)
+            if not latest:
+                await self.db.conn.rollback()
+                return ""
+            impart_hp = impart_mp = impart_atk = impart_crit = 0.0
+            try:
+                info = await self.db.ext.get_impart_info(user_id)
+                if info:
+                    impart_hp = info.impart_hp_per
+                    impart_mp = info.impart_mp_per
+                    impart_atk = info.impart_atk_per
+                    impart_crit = info.impart_know_per
+            except Exception:
+                pass
+            hp, mp = cm.calculate_hp_mp(latest.experience, impart_hp, impart_mp)
+            atk = cm.calculate_atk(
+                latest.experience, latest.atkpractice, impart_atk,
+                latest.physical_damage, latest.magic_damage, latest.cultivation_type
+            )
+            effects = {}
+            try:
+                effects = EquipmentManager(self.db, self.config_manager).get_combat_effects(latest)
+            except Exception:
+                effects = {}
+            element = ""
+            try:
+                if self.config_manager and hasattr(self.config_manager, "get_item_element"):
+                    element = (self.config_manager.get_item_element(latest.main_technique)
+                               or self.config_manager.get_item_element(latest.weapon) or "")
+            except Exception:
+                element = ""
+            element = element or cm.get_element_from_name(latest.main_technique) or cm.get_element_from_name(latest.weapon)
+            p_stats = CombatStats(
+                user_id=user_id, name=latest.user_name or f"道友{user_id[:6]}",
+                hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
+                crit_rate=int(impart_crit * 100),
+                exp=latest.experience, effects=effects, element=element,
+            )
+            shadow_lv = max(1, rift_level)
+            s_hp = int(600 * (1.2 ** (shadow_lv - 1)))
+            s_atk = int(75 * (1.15 ** (shadow_lv - 1)))
+            shadow = CombatStats(
+                user_id="shadow", name=f"幽影·秘境残念（Lv.{shadow_lv}）",
+                hp=s_hp, max_hp=s_hp, mp=0, max_mp=0, atk=s_atk, defense=10 + 5 * shadow_lv, crit_rate=15,
+            )
+            result = cm.player_vs_boss(p_stats, shadow)
+            if result.get("winner") != user_id:
+                await self.db.conn.rollback()
+                return (
+                    "👻【幽影袭来】秘境残念现身偷袭，你仓皇脱离（探索收益不受影响）！"
+                )
+
+            bonus_exp = int(s_hp * 0.5)
+            loot_note = ""
+            roll = _random.random()
+            loot_item = None
+            if self.storage_ring_manager and roll < 0.18:
+                loot_item = "引雷符" if roll < 0.10 else "洗练石"
+
             await self.db.add_player_exp(user_id, bonus_exp, commit=False)
             loot_ok = False
             if loot_item:
-                fresh = await self.db.get_player_by_id(user_id)
-                if fresh:
-                    loot_ok, _ = await self.storage_ring_manager.store_item(
-                        fresh, loot_item, 1, silent=True, external_transaction=True
+                loot_ok, _ = await self.storage_ring_manager.store_item(
+                    latest, loot_item, 1, silent=True, external_transaction=True
+                )
+                if loot_ok:
+                    await self.db.update_player_fields(
+                        user_id, storage_ring_items=latest.storage_ring_items, commit=False
                     )
-                    if loot_ok:
-                        await self.db.update_player_fields(
-                            user_id, storage_ring_items=fresh.storage_ring_items, commit=False
-                        )
             await self.db.conn.commit()
         except Exception:
             await self.db.conn.rollback()

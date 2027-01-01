@@ -486,39 +486,55 @@ class StorageRingHandler:
             yield event.plain_result(f"❌ {message}")
 
     def _categorize_items(self, items: dict) -> dict:
-        """将物品按分类整理"""
+        """将物品按分类整理
+        v3.96.0：优先按配置类型归类（法器/武器/防具→装备，功法→功法，材料→材料，
+        符箓/丹药→其他），未命中配置时再按关键词兜底，避免名称含材料词被误分。"""
         result = {cat: [] for cat in ITEM_CATEGORIES.keys()}
-        
+        type_to_category = {
+            "weapon": "装备", "武器": "装备",
+            "armor": "装备", "防具": "装备",
+            "法器": "装备", "饰品": "装备",
+            "technique": "功法", "功法": "功法", "心法": "功法", "main_technique": "功法",
+            "material": "材料", "材料": "材料",
+            "符箓": "其他", "talisman": "其他",
+            "consumable": "其他", "丹药": "其他",
+        }
+        cm = getattr(self, "config_manager", None)
+
         for item_name, count in items.items():
             categorized = False
-            for category, keywords in ITEM_CATEGORIES.items():
-                if category == "其他":
-                    continue
-                # 检查物品名是否包含分类关键词
-                for keyword in keywords:
-                    if keyword in item_name or item_name in keyword:
-                        result[category].append((item_name, count))
-                        categorized = True
-                        break
-                if categorized:
-                    break
-            
-            # 根据配置判断物品类型
-            if not categorized:
-                item_config = self.config_manager.items_data.get(item_name, {})
+            item_config = {}
+            if cm:
+                item_config = (
+                    cm.items_data.get(item_name)
+                    or cm.weapons_data.get(item_name)
+                    or cm.techniques_data.get(item_name)
+                    or {}
+                )
+            if isinstance(item_config, dict):
                 item_type = item_config.get("type", "")
-                
-                if item_type in ["weapon", "武器"]:
-                    result["装备"].append((item_name, count))
-                elif item_type in ["armor", "防具"]:
-                    result["装备"].append((item_name, count))
-                elif item_type in ["technique", "功法", "main_technique"]:
-                    result["功法"].append((item_name, count))
-                elif item_type in ["material", "材料"]:
-                    result["材料"].append((item_name, count))
-                else:
-                    result["其他"].append((item_name, count))
-        
+                item_subtype = item_config.get("subtype", "")
+                target_cat = type_to_category.get(item_type) or type_to_category.get(item_subtype)
+                if target_cat:
+                    result[target_cat].append((item_name, count))
+                    categorized = True
+
+            # 未命中配置类型时，按名称关键词兜底（兼容未收录/旧数据物品）
+            if not categorized:
+                for category, keywords in ITEM_CATEGORIES.items():
+                    if category == "其他":
+                        continue
+                    for keyword in keywords:
+                        if keyword in item_name or item_name in keyword:
+                            result[category].append((item_name, count))
+                            categorized = True
+                            break
+                    if categorized:
+                        break
+
+            if not categorized:
+                result["其他"].append((item_name, count))
+
         # 移除空分类
         return {k: v for k, v in result.items() if v}
 
@@ -569,7 +585,8 @@ class StorageRingHandler:
 
     @player_required
     async def handle_retrieve_all(self, player: Player, event: AstrMessageEvent, category: str = None):
-        """批量取出指定分类的物品"""
+        """批量取出指定分类的物品
+        v3.96.0：事务内重读最新储物戒并整批原子取出，任一步失败整体回滚。"""
         if not category or category.strip() == "":
             yield event.plain_result(
                 f"请指定要取出的分类\n"
@@ -583,33 +600,44 @@ class StorageRingHandler:
         if category not in ITEM_CATEGORIES:
             yield event.plain_result(f"未知分类：{category}\n可用分类：材料、装备、功法、其他")
             return
-        
-        items = player.get_storage_ring_items()
-        categorized = self._categorize_items(items)
-        cat_items = categorized.get(category, [])
-        
-        if not cat_items:
-            yield event.plain_result(f"储物戒中没有【{category}】类物品")
-            return
-        
-        # 取出所有该分类的物品
-        retrieved = []
-        failed = []
-        for item_name, count in cat_items:
-            success, msg = await self.storage_ring_manager.retrieve_item(player, item_name, count)
-            if success:
+
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                yield event.plain_result("❌ 玩家数据不存在，请重新踏入仙途。")
+                return
+            items = fresh.get_storage_ring_items()
+            categorized = self._categorize_items(items)
+            cat_items = categorized.get(category, [])
+            if not cat_items:
+                await self.db.conn.rollback()
+                yield event.plain_result(f"储物戒中没有【{category}】类物品")
+                return
+
+            retrieved = []
+            for item_name, count in cat_items:
+                success, msg = await self.storage_ring_manager.retrieve_item(
+                    fresh, item_name, count, external_transaction=True
+                )
+                if not success:
+                    await self.db.conn.rollback()
+                    yield event.plain_result(f"❌ 批量取出失败：{item_name}：{msg}")
+                    return
                 retrieved.append(f"{item_name}×{count}")
-            else:
-                failed.append(f"{item_name}：{msg}")
-        
-        lines = [f"=== 批量取出【{category}】 ===\n"]
-        if retrieved:
-            lines.append("✅ 已取出：\n")
-            for item in retrieved:
-                lines.append(f"  · {item}\n")
-        if failed:
-            lines.append("\n❌ 失败：\n")
-            for item in failed:
-                lines.append(f"  · {item}\n")
-        
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        try:
+            latest = await self.db.get_player_by_id(player.user_id) or fresh
+            player.set_storage_ring_items(latest.get_storage_ring_items())
+        except Exception:
+            pass
+
+        lines = [f"=== 批量取出【{category}】 ===\n", "✅ 已取出：\n"]
+        for item in retrieved:
+            lines.append(f"  · {item}\n")
         yield event.plain_result("".join(lines))

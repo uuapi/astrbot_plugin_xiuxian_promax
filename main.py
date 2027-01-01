@@ -383,7 +383,7 @@ class XiuXianPlugin(Star):
         self.buy_order_handlers = BuyOrderHandlers(self.db, self.buy_order_mgr)
 
         # v6.8 押镖劫道 & 奇遇
-        self.escort_mgr = EscortManager(self.db, self.combat_mgr, self.storage_ring_mgr)
+        self.escort_mgr = EscortManager(self.db, self.combat_mgr, self.storage_ring_mgr, self.config_manager)
         self.encounter_mgr = EncounterManager(self.db, self.storage_ring_mgr)
 
         # v6.10 生活职业 & 魔潮天灾
