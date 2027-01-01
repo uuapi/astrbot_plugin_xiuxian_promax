@@ -83,12 +83,17 @@ class TribulationBetManager:
         返回 True 表示奖池已开启；境界不足或已开池返回 False。
         """
         try:
-            if player is None or player.level_index < TRIB_LEVEL:
+            if player is None:
                 return False
             await self.db.ext.ensure_system_config_table()
             key = self._pool_key(player.user_id)
             await self.db.begin_immediate()
             try:
+                # v3.100.0：事务内以最新玩家数据校验存在与境界，防过期快照/幽灵玩家开池
+                fresh = await self.db.get_player_by_id(player.user_id)
+                if not fresh or int(getattr(fresh, "level_index", 0) or 0) < TRIB_LEVEL:
+                    await self.db.conn.rollback()
+                    return False
                 raw = await self.db.ext.get_system_config(key)
                 try:
                     existing = json.loads(raw) if raw else None
@@ -104,7 +109,7 @@ class TribulationBetManager:
                     "open_ts": now,
                     "end_ts": now + 300,   # 5 分钟下注窗口
                     "sealed_success": bool(actual_success) if actual_success is not None else None,
-                    "target_name": player.user_name or player.user_id[:8],
+                    "target_name": fresh.user_name or fresh.user_id[:8],
                     "bets": {},
                 }
                 await self.db.ext.set_system_config(

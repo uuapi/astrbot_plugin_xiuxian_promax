@@ -293,7 +293,12 @@ class StrongholdManager:
                         if not occupant:
                             lines.append(f"⛰️ {spot_name}：无宗门占领")
                             continue
-                        sect_name = await self._sect_name(occupant)
+                        # v3.100.0：占领宗门已解散时不再给残留 sect_id 的幽灵成员发奖
+                        sect = await self.db.ext.get_sect_by_id(int(occupant))
+                        if not sect:
+                            lines.append(f"⛰️ {spot_name}：占领宗门已解散，无人领取奖励")
+                            continue
+                        sect_name = sect.sect_name
                         try:
                             member_count = len(await self.db.ext.get_sect_members(int(occupant)))
                         except Exception as e:
@@ -312,11 +317,12 @@ class StrongholdManager:
                     occupied = sum(1 for s in last_obj.get("spots", {}).values() if s.get("occupant"))
                     if not occupied:
                         lines.append("上一届五脉皆无主。")
-                    # 清理所有旧周数据键（防止历史键无限累积/重复结算）
-                    for old_key in prev_keys:
-                        await self.db.conn.execute(
-                            "DELETE FROM system_config WHERE key = ?", (old_key,)
-                        )
+
+                # 清理所有旧周数据键（含无法解析/无有效据点的旧键，防止无限累积）
+                for old_key in prev_keys:
+                    await self.db.conn.execute(
+                        "DELETE FROM system_config WHERE key = ?", (old_key,)
+                    )
 
                 await self.db.ext.set_system_config(settled_key, "1", commit=False)
                 await self.db.conn.commit()

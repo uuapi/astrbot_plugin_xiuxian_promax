@@ -163,6 +163,7 @@ class SpiritFarmManager:
         # v3.56.0 修复：事务内重读灵田与储物戒，扣种与整段写回同事务完成
         # （原实现旧 crops 快照整段覆盖 + 扣种独立提交，并发丢批次、崩溃丢种子）
         await self.db.begin_immediate()
+        fresh_player = None
         try:
             farm = await self.get_user_farm(player.user_id)
             if not farm:
@@ -187,12 +188,14 @@ class SpiritFarmManager:
                 await self.db.conn.rollback()
                 return False, "❌ 种植数量必须大于0！"
 
+            # v3.100.0：无论是否加载储物戒，都先校验玩家仍存在，防止幽灵玩家占田种药
+            fresh_player = await self.db.get_player_by_id(player.user_id)
+            if not fresh_player:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+
             # 设计意图为"种下的那株就是种子"：种植前从储物戒扣除对应灵草。
             if self.storage_ring_manager is not None:
-                fresh_player = await self.db.get_player_by_id(player.user_id)
-                if not fresh_player:
-                    await self.db.conn.rollback()
-                    return False, "❌ 玩家数据不存在。"
                 have = self.storage_ring_manager.get_item_count(fresh_player, herb_name)
                 if have < plant_count:
                     await self.db.conn.rollback()
@@ -212,7 +215,6 @@ class SpiritFarmManager:
                     storage_ring_items=fresh_player.storage_ring_items,
                     commit=False,
                 )
-                player.set_storage_ring_items(fresh_player.get_storage_ring_items())
 
             # 批量种植（成熟时间受季节影响）
             herb_config = SPIRIT_HERBS[herb_name]
@@ -235,6 +237,9 @@ class SpiritFarmManager:
         except Exception:
             await self.db.conn.rollback()
             raise
+
+        if self.storage_ring_manager is not None and fresh_player is not None:
+            player.set_storage_ring_items(fresh_player.get_storage_ring_items())
 
         season = get_current_season()
         grow_hours = grow_time // 3600
@@ -279,7 +284,10 @@ class SpiritFarmManager:
                 return False, "❌ 灵田里没有种植任何灵草。"
 
             now = int(time.time())
-            fresh_player = await self.db.get_player_by_id(player.user_id) or player
+            fresh_player = await self.db.get_player_by_id(player.user_id)
+            if not fresh_player:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             shield_active = int(getattr(fresh_player, "shield_expire_time", 0) or 0) > now
             mature_crops = []
             withered_crops = []

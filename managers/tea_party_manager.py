@@ -234,6 +234,11 @@ class TeaPartyManager:
             if existing:
                 await self.db.conn.rollback()
                 return False, "❌ 本群已有进行中的灵茶会，请等待结束或由举办者取消。"
+            # v3.100.0：举办者必须真实存在，防幽灵玩家创建茶会占群
+            fresh_host = await self.db.get_player_by_id(uid)
+            if not fresh_host:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，无法举办灵茶会。"
             cfg_check = TEAS.get(tea_name, {})
             need_art = int(cfg_check.get("unlock_art", 1) or 1)
             art_points = self._parse_int(await self._get_raw(self._tea_art_key(uid)))
@@ -252,9 +257,9 @@ class TeaPartyManager:
             party = {
                 "group_id": str(group_id),
                 "host": uid,
-                "host_name": player.user_name or uid[:8],
+                "host_name": fresh_host.user_name or uid[:8],
                 "tea": tea_name,
-                "members": {uid: {"name": player.user_name or uid[:8]}},
+                "members": {uid: {"name": fresh_host.user_name or uid[:8]}},
                 "created": now,
                 "expires": now + self.PARTY_TTL,
             }
@@ -292,6 +297,11 @@ class TeaPartyManager:
             if not party:
                 await self.db.conn.rollback()
                 return False, "❌ 本群当前没有进行中的灵茶会，发送 /灵茶会 举办 <茶名> 发起一场。"
+            # v3.100.0：赴会者必须真实存在，防幽灵玩家占用参会名额/赴会次数
+            fresh_guest = await self.db.get_player_by_id(uid)
+            if not fresh_guest:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，无法加入灵茶会。"
             members = party.setdefault("members", {})
             if uid in members:
                 await self.db.conn.rollback()
@@ -306,7 +316,7 @@ class TeaPartyManager:
                 await self.db.conn.rollback()
                 return False, f"❌ 今日赴会次数已用完（每日 {self.JOIN_DAILY_LIMIT} 次），明日再来。"
             await self._put_raw(join_key, str(count + 1), now)
-            members[uid] = {"name": player.user_name or uid[:8]}
+            members[uid] = {"name": fresh_guest.user_name or uid[:8]}
             party["members"] = members
             await self._put_raw(
                 self._state_key(group_id), json.dumps(party, ensure_ascii=False), now
@@ -364,6 +374,20 @@ class TeaPartyManager:
             if int(fresh_host.gold or 0) < cost:
                 await self.db.conn.rollback()
                 return False, f"❌ 灵石不足！【{tea_name}】开席需支付茶资 {cost:,} 灵石。"
+
+            # v3.100.0：仅按真实存在的参会者计算人数与分红，已删除玩家不再抬高奖励基数
+            present_members = []
+            for member_id in members:
+                if member_id == uid:
+                    fresh = fresh_host
+                else:
+                    fresh = await self.db.get_player_by_id(member_id)
+                if fresh:
+                    present_members.append((member_id, fresh))
+            if len(present_members) < 2:
+                await self.db.conn.rollback()
+                return False, "❌ 至少需要 2 人才能开始灵茶会，请等待群友加入。"
+
             cursor = await self.db.conn.execute(
                 "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                 (cost, uid, cost),
@@ -373,13 +397,10 @@ class TeaPartyManager:
                 return False, f"❌ 灵石不足！【{tea_name}】开席需支付茶资 {cost:,} 灵石。"
             await self._put_raw(host_key, str(host_count + 1), now)
 
-            member_count = len(members)
+            member_count = len(present_members)
             base_gold = 500 + 200 * member_count
             base_exp = 1000 + 400 * member_count
-            for member_id in members:
-                fresh = await self.db.get_player_by_id(member_id)
-                if not fresh:
-                    continue
+            for member_id, fresh in present_members:
                 art_key = self._tea_art_key(member_id)
                 art_points = self._parse_int(await self._get_raw(art_key))
                 art_bonus = self.tea_art_bonus(art_points)
