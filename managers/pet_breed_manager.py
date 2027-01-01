@@ -453,6 +453,10 @@ class PetBreedManager:
         now = int(time.time())
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(from_uid)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             raw = await self._get_raw(self._req_key(target_uid))
             reqs = self._parse_reqs(raw)
             cleaned = self._clean_reqs(reqs, now)
@@ -483,6 +487,10 @@ class PetBreedManager:
         now = int(time.time())
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(target_uid)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             raw = await self._get_raw(self._req_key(target_uid))
             reqs = self._parse_reqs(raw)
             cleaned = self._clean_reqs(reqs, now)

@@ -191,6 +191,7 @@ class CalamityManager:
         """抵御成功结算（v3.57.1：抢占结算权、逐人返还、清理贡献键与写入庇佑同一事务，
         原实现 CAS 提交后逐人独立提交，中途失败会留下已结算但奖励未发/键未清的半成品状态）"""
         import time as _time
+        valid_count = 0
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
@@ -221,25 +222,27 @@ class CalamityManager:
                 ) as pc:
                     exists = await pc.fetchone()
                 if exists:
+                    valid_count += 1
                     refund = int(contrib * 0.15)
                     await self.db.add_player_gold(uid, refund + 3000, commit=False)
                 # v3.25.5：清理键改为 DELETE，不再残留空串行
                 await self.db.conn.execute(
                     "DELETE FROM system_config WHERE key = ?", (key,)
                 )
-                await self.db.conn.execute(
-                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                    (f"tide_bless_{uid}", str(now + 86400), now),
-                )
+                if exists:
+                    await self.db.conn.execute(
+                        "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        (f"tide_bless_{uid}", str(now + 86400), now),
+                    )
             await self.db.conn.commit()
         except Exception:
             await self.db.conn.rollback()
             raise
 
         bonus_note = ""
-        if rows:
-            bonus_note = (f"\n🧧 {len(rows)} 位义士各获 3,000 灵石 + 捐献额15%返还"
+        if valid_count:
+            bonus_note = (f"\n🧧 {valid_count} 位义士各获 3,000 灵石 + 捐献额15%返还"
                           f"\n🌟 义士获得 24 小时【天道庇佑】：闭关收益 +10%")
 
         return True, (

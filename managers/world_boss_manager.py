@@ -314,12 +314,13 @@ class WorldBossManager:
         except Exception:
             pass
 
-        for i, dmg in enumerate(damages):
-            rank = i + 1
+        rank = 0
+        for dmg in damages:
             uid = dmg["user_id"]
             target_player = await self.db.get_player_by_id(uid)
             if not target_player:
                 continue
+            rank += 1
             display_name = target_player.user_name or uid
             gold_reward = 2000
             stones = 0

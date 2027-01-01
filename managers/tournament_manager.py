@@ -145,9 +145,14 @@ class TournamentManager:
             if not isinstance(cur, dict) or cur.get("phase") != "signup":
                 await self.db.conn.rollback()
                 return ""
-            cur_players = [u for u in (cur.get("players") or []) if u]
+            cur_players = []
+            for u in (cur.get("players") or []):
+                if not u:
+                    continue
+                if await self.db.get_player_by_id(u):
+                    cur_players.append(u)
             if len(cur_players) >= 2:
-                # 期间已有两人以上报名：留给开赛逻辑处理
+                # 期间已有两人以上真实报名：留给开赛逻辑处理
                 await self.db.conn.rollback()
                 return ""
             done_state = {**cur, "phase": "done", "players": []}
@@ -174,7 +179,12 @@ class TournamentManager:
             if self._weekday() in self.RUN_DAYS:
                 state = await self._load_state()
                 if state.get("phase") == "signup":
-                    players = list(state.get("players", []))
+                    players = []
+                    for u in state.get("players", []):
+                        if not u:
+                            continue
+                        if await self.db.get_player_by_id(u):
+                            players.append(u)
                     if len(players) >= 2:
                         # v3.25.5 幂等：CAS 先把届次置为 running 抢占开赛权，
                         # 防止并发双 tick 各跑一套 bracket 双发冠军奖
@@ -239,7 +249,12 @@ class TournamentManager:
                         if not (isinstance(old2, dict) and old2.get("phase") == "signup" and old2.get("players")):
                             await self.db.conn.rollback()
                             continue
-                        old_players = [u for u in (old2.get("players") or []) if u]
+                        old_players = []
+                        for u in (old2.get("players") or []):
+                            if not u:
+                                continue
+                            if await self.db.get_player_by_id(u):
+                                old_players.append(u)
                         old_done = {**old2, "phase": "done", "players": []}
                         await self.db.ext.set_system_config(
                             key, json.dumps(old_done, ensure_ascii=False), commit=False

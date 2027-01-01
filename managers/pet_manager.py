@@ -111,6 +111,10 @@ class PetManager:
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             pet = await self.get_pet(player.user_id)
             if not pet:
                 await self.db.conn.rollback()
@@ -137,6 +141,10 @@ class PetManager:
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             pet = await self.get_pet(player.user_id)
             if not pet:
                 await self.db.conn.rollback()
