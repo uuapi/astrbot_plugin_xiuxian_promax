@@ -59,6 +59,7 @@ class PetManager:
             return False, f"❌ 未知的灵兽种类！可用灵兽：{', '.join(self.PET_TYPES.keys())}"
 
         cost = 100000
+        await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
             fresh = await self.db.get_player_by_id(player.user_id)
@@ -82,69 +83,91 @@ class PetManager:
                 "INSERT INTO player_pets (user_id, pet_name, pet_type, level, exp) VALUES (?, ?, ?, 1, 0)",
                 (player.user_id, pet_name, pet_name),
             )
+            await self._clear_pet_keys_in_tx(player.user_id)
             await self.db.conn.commit()
         except Exception:
             await self.db.conn.rollback()
             raise
 
-        player.gold = max(0, int(fresh.gold or 0) - cost)
-        await self._clear_awaken(player.user_id)
-        await self._clear_breed(player.user_id)
+        latest = await self.db.get_player_by_id(player.user_id)
+        if latest:
+            player.gold = latest.gold
+        else:
+            player.gold = max(0, int(fresh.gold or 0) - cost)
         pet_info = self.PET_TYPES[pet_name]
         return True, f"🎉 恭喜！你成功契约了【{pet_name}】！\n特性：{pet_info['desc']}"
 
+    async def _clear_pet_keys_in_tx(self, user_id: str):
+        """事务内清理出战位/觉醒/繁育资质状态键（不提交，由调用方统一提交）"""
+        for key in (
+            f"battle_pet_{user_id}",
+            self.AWAKEN_KEY.format(uid=user_id),
+            self.BREED_KEY.format(uid=user_id),
+        ):
+            await self.db.conn.execute("DELETE FROM system_config WHERE key = ?", (key,))
+
     async def release_pet(self, player: Player) -> Tuple[bool, str]:
-        """放生灵兽"""
-        pet = await self.get_pet(player.user_id)
-        if not pet:
-            return False, "❌ 你当前没有携带灵兽。"
-        
-        pet_name = pet["pet_name"]
-        await self.db.conn.execute("DELETE FROM player_pets WHERE user_id = ?", (player.user_id,))
-        await self.db.conn.commit()
-        # v3.57.2：放生/吞噬后清理出战位，避免已不存在的灵兽继续提供协修加成
+        """放生灵兽（v3.79.0：删除灵兽与清理出战/觉醒/繁育键单事务完成）"""
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
         try:
-            if await self.db.ext.get_system_config(f"battle_pet_{player.user_id}"):
-                await self.db.ext.delete_system_config(f"battle_pet_{player.user_id}")
+            pet = await self.get_pet(player.user_id)
+            if not pet:
+                await self.db.conn.rollback()
+                return False, "❌ 你当前没有携带灵兽。"
+
+            pet_name = pet["pet_name"]
+            cursor = await self.db.conn.execute(
+                "DELETE FROM player_pets WHERE user_id = ? AND pet_name = ? AND level = ?",
+                (player.user_id, pet_name, pet["level"])
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你当前没有携带灵兽。"
+            await self._clear_pet_keys_in_tx(player.user_id)
+            await self.db.conn.commit()
         except Exception:
-            pass
-        await self._clear_awaken(player.user_id)
-        await self._clear_breed(player.user_id)
-        
+            await self.db.conn.rollback()
+            raise
+
         return True, f"🕊️ 你已解开契约，将【{pet_name}】放归山林。\n当前灵兽栏已空，可以契约新灵兽了。"
 
     async def devour_pet(self, player: Player) -> Tuple[bool, str]:
-        """吞噬灵兽（返还少量资源）"""
-        pet = await self.get_pet(player.user_id)
-        if not pet:
-            return False, "❌ 你当前没有携带灵兽。"
-            
-        pet_name = pet["pet_name"]
-        level = pet["level"]
-
-        # 返还公式：每级返还 500 灵石，250 修为（相比10万的契约费，吞噬是巨亏的，防止刷资源）
-        refund_gold = level * 500
-        refund_exp = level * 250
-
-        # v3.56.0 修复：先条件删除并校验 rowcount 抢占"吞噬权"，成功后才发返还
-        # （原实现先发返还最后才删，并发 /吞噬灵兽 可双发返还）
-        cursor = await self.db.conn.execute(
-            "DELETE FROM player_pets WHERE user_id = ? AND pet_name = ? AND level = ?",
-            (player.user_id, pet_name, level)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, "❌ 你当前没有携带灵兽（可能已被吞噬或放生）。"
+        """吞噬灵兽（返还少量资源；v3.79.0：删除/清理状态/返还奖励单事务并同步调用方）"""
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
         try:
-            if await self.db.ext.get_system_config(f"battle_pet_{player.user_id}"):
-                await self.db.ext.delete_system_config(f"battle_pet_{player.user_id}")
-        except Exception:
-            pass
-        await self._clear_awaken(player.user_id)
-        await self._clear_breed(player.user_id)
-        await self.db.add_player_gold(player.user_id, refund_gold)
-        await self.db.add_player_exp(player.user_id, refund_exp)
+            pet = await self.get_pet(player.user_id)
+            if not pet:
+                await self.db.conn.rollback()
+                return False, "❌ 你当前没有携带灵兽。"
 
+            pet_name = pet["pet_name"]
+            level = pet["level"]
+
+            # 返还公式：每级返还 500 灵石，250 修为（相比10万的契约费，吞噬是巨亏的，防止刷资源）
+            refund_gold = level * 500
+            refund_exp = level * 250
+
+            cursor = await self.db.conn.execute(
+                "DELETE FROM player_pets WHERE user_id = ? AND pet_name = ? AND level = ?",
+                (player.user_id, pet_name, level)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你当前没有携带灵兽（可能已被吞噬或放生）。"
+            await self._clear_pet_keys_in_tx(player.user_id)
+            await self.db.add_player_gold(player.user_id, refund_gold, commit=False)
+            await self.db.add_player_exp(player.user_id, refund_exp, commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        latest = await self.db.get_player_by_id(player.user_id)
+        if latest:
+            player.gold = latest.gold
+            player.experience = latest.experience
         return True, f"🩸 你运转魔功，强行吞噬了【{pet_name}】！\n炼化获得：{refund_gold:,} 灵石，{refund_exp:,} 修为。\n（灵兽栏已空，可契约新灵兽）"
 
     async def feed_pet(self, player: Player, cost_mult: float = 1.0) -> Tuple[bool, str]:
@@ -199,7 +222,11 @@ class PetManager:
             await self.db.conn.rollback()
             raise
 
-        if fresh_player is not None:
+        latest = await self.db.get_player_by_id(player.user_id)
+        if latest is not None:
+            player.gold = latest.gold
+            player.experience = latest.experience
+        elif fresh_player is not None:
             player.gold = max(0, int(fresh_player.gold or 0) - cost_gold)
             player.experience = max(0, int(fresh_player.experience or 0) - cost_exp)
         else:
@@ -564,13 +591,20 @@ class PetManager:
             logger.error(f"[灵兽觉醒] 失败: {e}")
             return False, "❌ 灵兽觉醒失败，已取消（材料与灵石未扣除），请稍后再试。"
 
-        if fresh is not None:
+        latest = await self.db.get_player_by_id(uid)
+        if latest is not None:
+            try:
+                player.set_storage_ring_items(latest.get_storage_ring_items())
+            except Exception:
+                pass
+            player.gold = latest.gold
+        elif fresh is not None:
             try:
                 player.set_storage_ring_items(fresh.get_storage_ring_items())
             except Exception:
                 pass
-        if cost is not None and fresh is not None:
-            player.gold = max(0, int(fresh.gold or 0) - int(cost["gold"]))
+            if cost is not None:
+                player.gold = max(0, int(fresh.gold or 0) - int(cost["gold"]))
         item_text = "、".join(f"{k}x{v}" for k, v in (cost or {}).get("items", {}).items())
         return True, (
             f"✨【灵兽血脉觉醒】成功！\n"

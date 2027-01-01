@@ -253,7 +253,11 @@ class DailyTaskManager:
             await self.db.add_player_gold(player.user_id, total_gold, commit=False)
             
             await self.db.conn.commit()
-            
+
+            latest = await self.db.get_player_by_id(player.user_id)
+            if latest:
+                player.gold = latest.gold
+                player.experience = latest.experience
             msg = [
                 "🎁 任务奖励结算成功！",
                 f"获得修为：+{total_exp:,}",

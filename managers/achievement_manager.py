@@ -213,8 +213,12 @@ class AchievementManager:
                     await self.db.conn.rollback()
                     return False, f"✅ 成就【{ach['name']}】的奖励已领取过，不可重复领取。"
 
+                fresh = await self.db.get_player_by_id(uid)
+                if not fresh:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 counters = await self._load_counters(uid)
-                if not ach["check"](player, counters):
+                if not ach["check"](fresh, counters):
                     await self.db.conn.rollback()
                     return False, f"🔒 成就【{ach['name']}】尚未达成：{ach['desc']}"
 
@@ -240,6 +244,10 @@ class AchievementManager:
                 await self.db.conn.rollback()
                 raise
 
+            latest = await self.db.get_player_by_id(uid)
+            if latest:
+                player.gold = latest.gold
+                player.experience = latest.experience
             return True, (
                 f"🏆 成就达成：【{ach['name']}】\n"
                 f"━━━━━━━━━━━━━━━\n"
