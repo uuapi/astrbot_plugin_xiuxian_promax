@@ -392,7 +392,7 @@ class XiuXianPlugin(Star):
 
         # v6.16 NPC道侣 & 师徒
         from .managers.social_manager import SocialManager
-        self.social_mgr = SocialManager(self.db)
+        self.social_mgr = SocialManager(self.db, self.storage_ring_mgr)
         self.player_handler.social_mgr_ref = self.social_mgr
         self.player_handler.sect_coop_ref = None
 

@@ -94,61 +94,80 @@ class MarriageManager:
             if me == other:
                 return False, "❌ 不能与自己结契，道侣岂能是另一个自己？"
 
-            my_marriage = await self._load_marriage(me)
-            if my_marriage:
-                return False, "❌ 你已与一位道侣结契，道途不可三心二意。"
-            other_marriage = await self._load_marriage(other)
-            if other_marriage:
-                return False, (
-                    f"❌ 【{target.user_name or other[:8]}】已与一位道侣结契，姻缘已被斩断。"
-                )
-
-            # v3.25.5：CAS 抢占请求位后再扣礼金（原"检查-扣款-覆写"在并发下可覆盖
-            # 前一位提案人的请求吞其礼金；扣款后若写请求位异常也不退款）。
-            # 请求位为空 → 空位抢占；已有请求但已过期 → 以旧值为期望值覆写。
-            req = {
-                "proposer_id": me,
-                "proposer_name": player.user_name or me[:8],
-                "target_id": other,
-                "ts": int(time.time()),
-            }
-            req_json = json.dumps(req, ensure_ascii=False)
-            raw_req = await self.db.ext.get_system_config(self._req_key(other))
-            if raw_req:
-                try:
-                    pending = json.loads(raw_req)
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    pending = None
-                if isinstance(pending, dict) and int(time.time()) - pending.get("ts", 0) <= REQUEST_EXPIRE:
+            await self.db.ext.ensure_system_config_table()
+            fresh_gold = int(getattr(player, "gold", 0) or 0)
+            proposer_name = player.user_name or me[:8]
+            await self.db.begin_immediate()
+            try:
+                fresh = await self.db.get_player_by_id(me)
+                if not fresh:
+                    await self.db.conn.rollback()
+                    return False, "❌ 道友尚未踏入仙途。"
+                fresh_gold = int(getattr(fresh, "gold", 0) or 0)
+                if fresh.user_name:
+                    proposer_name = fresh.user_name
+                if await self._load_marriage(me):
+                    await self.db.conn.rollback()
+                    return False, "❌ 你已与一位道侣结契，道途不可三心二意。"
+                if await self._load_marriage(other):
+                    await self.db.conn.rollback()
                     return False, (
-                        f"❌ 【{target.user_name or other[:8]}】已有待确认的结契请求，"
-                        f"请稍后再试（请求 5 分钟内有效）。"
+                        f"❌ 【{target.user_name or other[:8]}】已与一位道侣结契，姻缘已被斩断。"
                     )
-                claimed = await self.db.ext.syscfg_cas(self._req_key(other), req_json, raw_req)
-            else:
-                claimed = await self.db.ext.syscfg_cas(self._req_key(other), req_json, None)
-            if not claimed:
-                return False, (
-                    f"❌ 【{target.user_name or other[:8]}】已有待确认的结契请求，"
-                    f"请稍后再试（请求 5 分钟内有效）。"
+
+                req_key = self._req_key(other)
+                raw_req = await self.db.ext.get_system_config(req_key)
+                now = int(time.time())
+                if raw_req:
+                    try:
+                        pending = json.loads(raw_req)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        pending = None
+                    if (
+                        isinstance(pending, dict)
+                        and now - int(pending.get("ts", 0) or 0) <= REQUEST_EXPIRE
+                    ):
+                        await self.db.conn.rollback()
+                        return False, (
+                            f"❌ 【{target.user_name or other[:8]}】已有待确认的结契请求，"
+                            f"请稍后再试（请求 5 分钟内有效）。"
+                        )
+
+                cursor = await self.db.conn.execute(
+                    "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                    (PROPOSAL_COST, me, PROPOSAL_COST)
                 )
+                if cursor.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, (
+                        f"❌ 结契需 {PROPOSAL_COST:,} 灵石礼金，"
+                        f"你当前持有 {fresh_gold:,}，灵石不足。"
+                    )
 
-            # 条件原子扣礼金；不足则释放请求位
-            cursor = await self.db.conn.execute(
-                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-                (PROPOSAL_COST, me, PROPOSAL_COST)
-            )
-            await self.db.conn.commit()
-            if cursor.rowcount == 0:
-                # v3.56.0 修复：按本次写入的请求内容 CAS 清空，避免误清并发写入的新请求
-                await self.db.ext.syscfg_cas(self._req_key(other), "", req_json)
-                return False, f"❌ 结契需 {PROPOSAL_COST:,} 灵石礼金，你当前持有 {player.gold:,}，灵石不足。"
+                req = {
+                    "proposer_id": me,
+                    "proposer_name": proposer_name,
+                    "target_id": other,
+                    "ts": now,
+                }
+                await self.db.ext.set_system_config(
+                    req_key, json.dumps(req, ensure_ascii=False), commit=False
+                )
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
 
+            fresh_after = await self.db.get_player_by_id(me)
+            if fresh_after:
+                player.gold = int(fresh_after.gold or 0)
+            else:
+                player.gold = max(0, fresh_gold - PROPOSAL_COST)
             remain_min = REQUEST_EXPIRE // 60
             return True, (
                 f"💌 结契请求已送达！\n"
                 f"━━━━━━━━━━━━━━━\n"
-                f"【{player.user_name or me[:8]}】愿与【{target.user_name or other[:8]}】"
+                f"【{proposer_name}】愿与【{target.user_name or other[:8]}】"
                 f"结为道侣，同证长生！\n"
                 f"💰 发起者已支付礼金 {PROPOSAL_COST:,} 灵石\n"
                 f"⏳ 有效期 {remain_min} 分钟\n"
@@ -249,6 +268,9 @@ class MarriageManager:
                 await self.db.conn.rollback()
                 raise
 
+            fresh_me = await self.db.get_player_by_id(me)
+            if fresh_me:
+                player.experience = int(fresh_me.experience or 0)
             since_str = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M")
             return True, (
                 f"💞 结契礼成！\n"
