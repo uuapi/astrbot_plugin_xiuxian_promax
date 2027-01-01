@@ -67,95 +67,113 @@ class MeritManager:
         return "\n".join(lines)
 
     async def redeem(self, player: Player, item_id: int) -> Tuple[bool, str]:
-        """功德兑换（功德条件原子扣减，防并发双花）"""
+        """功德兑换（事务内重读最新功德，扣功德与发奖/入库同事务）"""
         goods = self.SHOP.get(item_id)
         if not goods:
             ids = " / ".join(str(k) for k in self.SHOP)
             return False, f"❌ 无效的兑换编号。可选：{ids}"
 
-        karma = int(getattr(player, "karma", 0) or 0)
-        if goods.get("require") and karma < goods["require"]:
-            return False, f"❌ 兑换【{goods['name']}】需当前功德 ≥ {goods['require']}（你 {karma}）。\n💡 /行善 积德后再来。"
-
-        # v3.56.0 修复：称号类先查图鉴是否已拥有再扣功德（原实现先扣后查再退款，
-        # 期间并发/异常窗口可能出现已拥有仍扣款或退款失败）
-        if goods["type"] == "title":
-            try:
-                import json as _json
-                owned = _json.loads(player.permanent_bonus or "{}").get("titles", {}) if player.permanent_bonus else {}
-            except Exception:
-                owned = {}
-            if isinstance(owned, dict) and goods.get("title") in owned:
-                return False, "❌ 你已拥有该称号，无需重复兑换。"
-
-        # 原子扣功德（不可透支为负——善堂只收善功）
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET karma = karma - ? WHERE user_id = ? AND karma >= ?",
-            (goods["cost"], player.user_id, goods["cost"])
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 功德不足！需要 {goods['cost']}，你当前 {karma}。\n💡 /行善 每日积德（+1功德）。"
-        player.karma = karma - goods["cost"]
-
-        if goods["type"] == "item":
-            if not self.storage_ring_mgr:
-                # 退款
-                await self.db.conn.execute(
-                    "UPDATE players SET karma = karma + ? WHERE user_id = ?", (goods["cost"], player.user_id)
+        uid = player.user_id
+        cost = goods["cost"]
+        tmsg = ""
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 未找到你的修仙档案，无法兑换。"
+            karma = int(getattr(fresh, "karma", 0) or 0)
+            if goods.get("require") and karma < goods["require"]:
+                await self.db.conn.rollback()
+                return False, (
+                    f"❌ 兑换【{goods['name']}】需当前功德 ≥ {goods['require']}（你 {karma}）。\n"
+                    f"💡 /行善 积德后再来。"
                 )
-                await self.db.conn.commit()
-                return False, "❌ 储物戒系统未加载，兑换取消。"
-            ok, msg = await self.storage_ring_mgr.store_item(player, goods["item"], goods["count"], silent=True)
-            if not ok:
-                # 退款
-                await self.db.conn.execute(
-                    "UPDATE players SET karma = karma + ? WHERE user_id = ?", (goods["cost"], player.user_id)
-                )
-                await self.db.conn.commit()
-                player.karma = karma
-                return False, f"❌ 兑换失败：储物戒已满（{msg}）\n💰 功德已退还。"
-            return True, (
-                f"🪷 兑换成功！【{goods['item']}】x{goods['count']} 已存入储物戒\n"
-                f"☯ 消耗功德 {goods['cost']}（剩余 {player.karma}）"
+
+            # 称号类在事务内重读图鉴判重，避免并发/旧快照重复兑换
+            if goods["type"] == "title":
+                try:
+                    import json as _json
+                    owned = _json.loads(fresh.permanent_bonus or "{}").get("titles", {}) \
+                        if fresh.permanent_bonus else {}
+                except Exception:
+                    owned = {}
+                if isinstance(owned, dict) and goods.get("title") in owned:
+                    await self.db.conn.rollback()
+                    return False, "❌ 你已拥有该称号，无需重复兑换。"
+
+            # 原子扣功德（不可透支为负——善堂只收善功）
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET karma = karma - ? WHERE user_id = ? AND karma >= ?",
+                (cost, uid, cost)
             )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, (
+                    f"❌ 功德不足！需要 {cost}，你当前 {karma}。\n"
+                    f"💡 /行善 每日积德（+1功德）。"
+                )
 
-        if goods["type"] == "bless":
-            now = int(time.time())
-            base = now
+            if goods["type"] == "item":
+                if not self.storage_ring_mgr:
+                    await self.db.conn.rollback()
+                    return False, "❌ 储物戒系统未加载，兑换取消。"
+                ok, msg = await self.storage_ring_mgr.store_item(
+                    fresh, goods["item"], goods["count"], silent=True, external_transaction=True
+                )
+                if not ok:
+                    await self.db.conn.rollback()
+                    return False, f"❌ 兑换失败：储物戒已满（{msg}）\n💰 功德已退还。"
+                await self.db.update_player_fields(
+                    uid, storage_ring_items=fresh.storage_ring_items, commit=False
+                )
+            elif goods["type"] == "bless":
+                now = int(time.time())
+                base = now
+                try:
+                    raw = await self.db.ext.get_system_config(f"tide_bless_{uid}")
+                    old = int(raw) if raw and raw.isdigit() else 0
+                    base = max(now, old)  # 未过期的庇佑顺延（可叠加续时）
+                except Exception:
+                    pass
+                await self.db.ext.set_system_config(
+                    f"tide_bless_{uid}", str(base + 86400), commit=False
+                )
+            elif goods["type"] == "title":
+                from .title_hooks import TitleHooks
+                tmsg = await TitleHooks(self.db).grant_manual(fresh, goods["title"])
+                if not tmsg:
+                    await self.db.conn.rollback()
+                    return False, "❌ 你已拥有该称号，功德已退还。"
+            else:
+                await self.db.conn.rollback()
+                return False, "❌ 未知兑换类型。"
+
+            await self.db.conn.commit()
+        except Exception as e:
+            await self.db.conn.rollback()
+            logger.error(f"[功德善堂] 兑换异常: {e}")
+            return False, "❌ 兑换异常，功德已退还。"
+
+        fresh_after = await self.db.get_player_by_id(uid)
+        if fresh_after:
+            player.karma = int(getattr(fresh_after, "karma", 0) or 0)
+            player.permanent_bonus = fresh_after.permanent_bonus
             try:
-                raw = await self.db.ext.get_system_config(f"tide_bless_{player.user_id}")
-                old = int(raw) if raw and raw.isdigit() else 0
-                base = max(now, old)  # 未过期的庇佑顺延（可叠加续时）
+                player.set_storage_ring_items(fresh_after.get_storage_ring_items())
             except Exception:
                 pass
-            await self.db.ext.set_system_config(f"tide_bless_{player.user_id}", str(base + 86400))
+        remaining = int(getattr(player, "karma", 0) or 0)
+        if goods["type"] == "item":
+            return True, (
+                f"🪷 兑换成功！【{goods['item']}】x{goods['count']} 已存入储物戒\n"
+                f"☯ 消耗功德 {cost}（剩余 {remaining}）"
+            )
+        if goods["type"] == "bless":
             return True, (
                 f"🌟 天道庇佑降临！24 小时内闭关收益 +10%\n"
-                f"☯ 消耗功德 {goods['cost']}（剩余 {player.karma}）\n"
+                f"☯ 消耗功德 {cost}（剩余 {remaining}）\n"
                 f"💡 若已有庇佑，将顺延 24 小时"
             )
-
-        if goods["type"] == "title":
-            try:
-                from .title_hooks import TitleHooks
-                msg = await TitleHooks(self.db).grant_manual(player, goods["title"])
-                if msg:
-                    return True, f"🪷 {msg.strip()}\n☯ 消耗功德 {goods['cost']}（剩余 {player.karma}）"
-                # 已拥有 → 退款
-                await self.db.conn.execute(
-                    "UPDATE players SET karma = karma + ? WHERE user_id = ?", (goods["cost"], player.user_id)
-                )
-                await self.db.conn.commit()
-                player.karma = karma
-                return False, "❌ 你已拥有该称号，功德已退还。"
-            except Exception as e:
-                logger.error(f"[功德善堂] 称号兑换异常: {e}")
-                await self.db.conn.execute(
-                    "UPDATE players SET karma = karma + ? WHERE user_id = ?", (goods["cost"], player.user_id)
-                )
-                await self.db.conn.commit()
-                player.karma = karma
-                return False, "❌ 兑换异常，功德已退还。"
-
-        return False, "❌ 未知兑换类型。"
+        return True, f"🪷 {tmsg.strip()}\n☯ 消耗功德 {cost}（剩余 {remaining}）"

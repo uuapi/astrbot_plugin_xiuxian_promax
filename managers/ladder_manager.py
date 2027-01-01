@@ -71,14 +71,37 @@ class LadderManager:
         else:
             delta = 0
 
-        old_pts = await self.get_points(uid)
-        new_pts = await self.db.ext.syscfg_adjust_number(self._pts_key(uid), delta)
+        pts_key = self._pts_key(uid)
+        win_key = self._win_key(uid)
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            raw = await self.db.ext.get_system_config(pts_key)
+            old_pts = int(raw) if raw and str(raw).lstrip('-').isdigit() else 0
+            new_pts = max(0, old_pts + delta)
+            now = int(time.time())
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = ?",
+                (pts_key, str(new_pts), now, str(new_pts), now)
+            )
+            if outcome == "win":
+                raw_w = await self.db.ext.get_system_config(win_key)
+                wins = int(raw_w) if raw_w and str(raw_w).lstrip('-').isdigit() else 0
+                new_wins = max(0, wins + 1)
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = ?",
+                    (win_key, str(new_wins), now, str(new_wins), now)
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
         note = ""
         if delta:
             note = f"\n🗡️ 天梯积分 {'+' if delta > 0 else ''}{delta}（当前 {new_pts}）"
-
-        if outcome == "win":
-            await self.db.ext.syscfg_adjust_number(self._win_key(uid), 1)
 
         old_idx, _ = self.tier_of(old_pts)
         new_idx, new_name = self.tier_of(new_pts)
