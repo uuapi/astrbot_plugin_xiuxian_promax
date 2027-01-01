@@ -225,11 +225,6 @@ class TeamRiftManager:
         if not rift:
             return False, "❌ 秘境不存在，请使用 /秘境列表 查看可用秘境ID。"
         required = int(rift.get("required_level") or 0)
-        if int(player.level_index or 0) < required:
-            return False, (
-                f"❌ 境界不足！【{rift['rift_name']}】需要【{self._level_name(required)}】"
-                f"（境界等级 {required}），你当前为 {player.level_index}。"
-            )
 
         uid = player.user_id
         await self.db.ext.ensure_system_config_table()
@@ -493,6 +488,19 @@ class TeamRiftManager:
             await self.db.conn.rollback()
             logger.error(f"[组队秘境] 开始挑战异常: {e}")
             return False, "❌ 组队秘境挑战失败，已取消（未扣除次数与物品），请稍后再试。"
+
+        fresh_after = await self.db.get_player_by_id(uid)
+        if fresh_after:
+            player.gold = int(fresh_after.gold or 0)
+            player.experience = int(fresh_after.experience or 0)
+            try:
+                player.set_storage_ring_items(fresh_after.get_storage_ring_items())
+            except Exception:
+                pass
+            try:
+                player.set_pills_inventory(fresh_after.get_pills_inventory())
+            except Exception:
+                pass
 
         lines = [
             f"🌀【组队秘境】通关 · {rift_name}",

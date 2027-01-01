@@ -21,7 +21,7 @@
 import json
 import random
 import time
-from typing import Dict, Optional, Tuple
+from typing import Optional, Tuple
 
 from astrbot.api import logger
 
@@ -401,12 +401,14 @@ class BrotherhoodRaidManager:
             logger.error(f"[结义副本] 领取奖励异常: {e}")
             return False, "❌ 领取结义副本奖励失败，请稍后再试。"
 
-        player.gold = int(fresh.gold or 0) + gold
-        player.experience = int(fresh.experience or 0) + exp
-        try:
-            player.set_storage_ring_items(fresh.get_storage_ring_items())
-        except Exception:
-            pass
+        fresh_after = await self.db.get_player_by_id(uid)
+        if fresh_after:
+            player.gold = int(fresh_after.gold or 0)
+            player.experience = int(fresh_after.experience or 0)
+            try:
+                player.set_storage_ring_items(fresh_after.get_storage_ring_items())
+            except Exception:
+                pass
         item_text = "、".join(f"{k}x{v}" for k, v in items.items())
         rank_note = "（伤害榜首额外获得洗练石）" if uid == top_uid else ""
         return True, (
@@ -481,10 +483,12 @@ class BrotherhoodRaidManager:
             await self.db.conn.rollback()
             logger.error(f"[结义副本] 兑换异常: {e}")
             return False, "❌ 兑换妖王令奖励失败，请稍后再试。"
-        try:
-            player.set_storage_ring_items(fresh.get_storage_ring_items())
-        except Exception:
-            pass
+        fresh_after = await self.db.get_player_by_id(uid)
+        if fresh_after:
+            try:
+                player.set_storage_ring_items(fresh_after.get_storage_ring_items())
+            except Exception:
+                pass
         return True, (
             f"🎫【结义副本·兑换】成功！\n"
             f"━━━━━━━━━━━━━━━\n"

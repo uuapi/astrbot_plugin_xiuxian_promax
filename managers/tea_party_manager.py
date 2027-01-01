@@ -421,6 +421,15 @@ class TeaPartyManager:
             logger.error(f"[灵茶会] 开席异常: {e}")
             return False, "❌ 灵茶会开席失败，已取消（茶资未扣除），请稍后再试。"
 
+        fresh_after = await self.db.get_player_by_id(uid)
+        if fresh_after:
+            player.gold = int(fresh_after.gold or 0)
+            player.experience = int(fresh_after.experience or 0)
+            try:
+                player.set_storage_ring_items(fresh_after.get_storage_ring_items())
+            except Exception:
+                pass
+
         lines = [
             f"🍵【灵茶会】{tea_name} 开席！茶香四溢，众人论道。",
             "━━━━━━━━━━━━━━━",

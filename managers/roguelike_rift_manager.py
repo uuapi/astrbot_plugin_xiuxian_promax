@@ -353,7 +353,10 @@ class RoguelikeRiftManager:
                 uid, storage_ring_items=fresh.storage_ring_items, commit=False
             )
         await self._del_raw(self._run_key(uid))
-        return fresh, exp_total, gold_total, items_total
+        # v3.81.0：事务内重读玩家，确保返回的 gold/experience 为已入账后的最新值，
+        # 供调用方同步快照（原实现返回更新前的旧快照，导致调用方余额倒退）。
+        updated = await self.db.get_player_by_id(uid)
+        return updated or fresh, exp_total, gold_total, items_total
 
     # ===== 选择 =====
 
@@ -367,6 +370,7 @@ class RoguelikeRiftManager:
         uid = player.user_id
         await self.db.ext.ensure_system_config_table()
         now = int(time.time())
+        today = time.strftime("%Y%m%d", time.localtime(now))
         await self.db.begin_immediate()
         try:
             raw_run = await self._get_raw(self._run_key(uid))
@@ -374,6 +378,11 @@ class RoguelikeRiftManager:
             if not run:
                 await self.db.conn.rollback()
                 return False, "❌ 你当前没有进行中的肉鸽秘境。先 /肉鸽秘境 开始 吧！"
+            run_day = str(run.get("day", "") or "")
+            if run_day and run_day != today:
+                await self._del_raw(self._run_key(uid))
+                await self.db.conn.commit()
+                return False, "❌ 本次肉鸽秘境已跨日过期，已自动清除，请重新 /肉鸽秘境 开始。"
             options = run.get("options") or []
             if idx > len(options):
                 await self.db.conn.rollback()
@@ -441,6 +450,7 @@ class RoguelikeRiftManager:
     async def abandon(self, player: Player) -> Tuple[bool, str]:
         uid = player.user_id
         await self.db.ext.ensure_system_config_table()
+        today = time.strftime("%Y%m%d", time.localtime())
         await self.db.begin_immediate()
         try:
             raw_run = await self._get_raw(self._run_key(uid))
@@ -448,6 +458,11 @@ class RoguelikeRiftManager:
             if not run:
                 await self.db.conn.rollback()
                 return False, "❌ 你当前没有进行中的肉鸽秘境。"
+            run_day = str(run.get("day", "") or "")
+            if run_day and run_day != today:
+                await self._del_raw(self._run_key(uid))
+                await self.db.conn.commit()
+                return False, "❌ 本次肉鸽秘境已跨日过期，已自动清除，请重新 /肉鸽秘境 开始。"
             settled = await self._settle_in_tx(uid, run, False)
             if settled is None:
                 await self.db.conn.rollback()
