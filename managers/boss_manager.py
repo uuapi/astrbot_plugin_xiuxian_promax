@@ -196,35 +196,19 @@ ATK：{atk}
             except Exception:
                 pass
         
-        impart_info = await self.db.ext.get_impart_info(user_id)
-        hp_buff = impart_info.impart_hp_per if impart_info else 0.0
-        mp_buff = impart_info.impart_mp_per if impart_info else 0.0
-        atk_buff = impart_info.impart_atk_per if impart_info else 0.0
-        crit_rate_buff = impart_info.impart_know_per if impart_info else 0.0
-
-        # v3.96.0：战斗前重读最新玩家快照，避免并发属性变化后仍用旧快照计算
+        # v3.97.0：战斗前重读最新玩家快照，统一按完整战斗属性口径计算
         fresh_battle = await self.db.get_player_by_id(user_id)
         if fresh_battle:
             player = fresh_battle
 
-        effects = {}
-        try:
-            from ..core import EquipmentManager
-            effects = EquipmentManager(self.db, self.config_manager).get_combat_effects(player)
-        except Exception:
-            effects = {}
-
-        hp, mp = 0, 0
-        atk = 1
-        try:
-            hp, mp = self.combat_mgr.calculate_hp_mp(player.experience, hp_buff, mp_buff)
-            # 补全了参数，包括 player.cultivation_type
-            atk = self.combat_mgr.calculate_atk(player.experience, player.atkpractice, atk_buff, player.physical_damage, player.magic_damage, player.cultivation_type)
-        except Exception:
-            pass
-        player.hp = hp if hp > 0 else max(1, player.experience // 2)
-        player.mp = mp if mp > 0 else max(1, player.experience)
-        player.atk = atk if atk > 0 else max(1, player.experience // 10)
+        from .combat_snapshot import build_player_combat_stats
+        player_stats = await build_player_combat_stats(
+            self.db, player, self.combat_mgr, self.config_manager,
+            storage_ring_mgr=self.storage_ring_manager,
+        )
+        player.hp = player_stats.hp if player_stats.hp > 0 else max(1, player.experience // 2)
+        player.mp = player_stats.mp if player_stats.mp > 0 else max(1, player.experience)
+        player.atk = player_stats.atk if player_stats.atk > 0 else max(1, player.experience // 10)
         if player.experience < 0: player.experience = 0
         if player.atkpractice < 0: player.atkpractice = 0
         # v3.25.5：只落战前状态字段，不再整行覆写快照（防覆盖并发金币/物品变更）
@@ -234,22 +218,9 @@ ATK：{atk}
         if player.atkpractice == 0:
             fields_to_save["atkpractice"] = 0
         await self.db.update_player_fields(user_id, **fields_to_save)
-
-        player_stats = CombatStats(
-            user_id=user_id,
-            name=player.user_name if player.user_name else f"道友{user_id[:6]}",
-            hp=player.hp,
-            max_hp=hp if hp > 0 else max(1, player.experience // 2),
-            mp=player.mp,
-            max_mp=mp if mp > 0 else max(1, player.experience),
-            atk=player.atk,
-            defense=0,
-            crit_rate=int(crit_rate_buff * 100),
-            exp=player.experience,
-            effects=effects,
-            # 玩家五行：优先配置显式标注（主修心法 > 武器），其次名称推断
-            element=self._get_element_of(player.main_technique) or self._get_element_of(player.weapon)
-        )
+        player_stats.hp = player_stats.max_hp = player.hp
+        player_stats.mp = player_stats.max_mp = player.mp
+        player_stats.atk = player.atk
 
         # Boss 随机获得一种五行属性，构成克制关系
         boss_element = random.choice(["金", "木", "水", "火", "土"])

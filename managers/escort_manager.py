@@ -237,52 +237,10 @@ class EscortManager:
         escort_gold = int(extra.get("escort_gold", 2000))
 
         async def build_stats(p: Player) -> CombatStats:
-            hp_buff = mp_buff = atk_buff = crit_buff = 0.0
-            try:
-                info = await self.db.ext.get_impart_info(p.user_id)
-                if info:
-                    hp_buff = info.impart_hp_per
-                    mp_buff = info.impart_mp_per
-                    atk_buff = info.impart_atk_per
-                    crit_buff = info.impart_know_per
-            except Exception:
-                pass
-            try:
-                if hp_buff or mp_buff:
-                    hp, mp = self.combat_mgr.calculate_hp_mp(p.experience, hp_buff, mp_buff)
-                else:
-                    hp, mp = self.combat_mgr.calculate_hp_mp(p.experience)
-            except TypeError:
-                hp, mp = self.combat_mgr.calculate_hp_mp(p.experience)
-            try:
-                atk = self.combat_mgr.calculate_atk(
-                    p.experience, p.atkpractice, atk_buff,
-                    p.physical_damage, p.magic_damage, p.cultivation_type
-                )
-            except TypeError:
-                atk = self.combat_mgr.calculate_atk(
-                    p.experience, p.atkpractice, 0,
-                    p.physical_damage, p.magic_damage, p.cultivation_type
-                )
-            effects = {}
-            try:
-                from ..core import EquipmentManager
-                effects = EquipmentManager(self.db, self.config_manager).get_combat_effects(p)
-            except Exception:
-                effects = {}
-            element = ""
-            try:
-                if self.config_manager and hasattr(self.config_manager, "get_item_element"):
-                    element = (self.config_manager.get_item_element(p.main_technique)
-                               or self.config_manager.get_item_element(p.weapon) or "")
-            except Exception:
-                element = ""
-            element = element or self.combat_mgr.get_element_from_name(p.main_technique) or self.combat_mgr.get_element_from_name(p.weapon)
-            return CombatStats(
-                user_id=p.user_id, name=p.user_name or p.user_id[:8],
-                hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
-                crit_rate=int(crit_buff * 100), exp=p.experience,
-                effects=effects, element=element,
+            from .combat_snapshot import build_player_combat_stats
+            return await build_player_combat_stats(
+                self.db, p, self.combat_mgr, self.config_manager,
+                storage_ring_mgr=self.storage_ring_mgr,
             )
 
         # v3.96.0：迷神香扣除、冷却占用、双方最新快照战斗与胜负结算合并单事务；

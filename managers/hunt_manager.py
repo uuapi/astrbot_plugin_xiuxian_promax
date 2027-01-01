@@ -228,7 +228,6 @@ class HuntManager:
         uid = player.user_id
         try:
             from .combat_manager import CombatManager, CombatStats
-            from ..core import EquipmentManager
             cm = CombatManager()
         except Exception as e:
             logger.error(f"[除妖] 加载战斗组件失败: {e}")
@@ -263,42 +262,10 @@ class HuntManager:
                 await self.db.conn.rollback()
                 return False, "❌ 玩家数据不存在，请重新踏入仙途。", False
 
-            impart_hp = impart_mp = impart_atk = impart_crit = 0.0
-            try:
-                info = await self.db.ext.get_impart_info(uid)
-                if info:
-                    impart_hp = info.impart_hp_per
-                    impart_mp = info.impart_mp_per
-                    impart_atk = info.impart_atk_per
-                    impart_crit = info.impart_know_per
-            except Exception:
-                pass
-            hp, mp = cm.calculate_hp_mp(fresh.experience, impart_hp, impart_mp)
-            atk = cm.calculate_atk(
-                fresh.experience, fresh.atkpractice, impart_atk,
-                fresh.physical_damage, fresh.magic_damage, fresh.cultivation_type
-            )
-            effects = {}
-            try:
-                em = EquipmentManager(self.db, self.config_manager)
-                effects = em.get_combat_effects(fresh)
-            except Exception:
-                effects = {}
-            element = ""
-            try:
-                if self.config_manager and hasattr(self.config_manager, "get_item_element"):
-                    element = (self.config_manager.get_item_element(fresh.main_technique)
-                               or self.config_manager.get_item_element(fresh.weapon) or "")
-            except Exception:
-                element = ""
-            element = element or cm.get_element_from_name(fresh.main_technique) or cm.get_element_from_name(fresh.weapon)
-
-            player_stats = CombatStats(
-                user_id=uid,
-                name=fresh.user_name or f"道友{uid[:6]}",
-                hp=hp, max_hp=hp, mp=mp, max_mp=mp,
-                atk=atk, crit_rate=int(impart_crit * 100),
-                exp=fresh.experience, effects=effects, element=element,
+            from .combat_snapshot import build_player_combat_stats
+            player_stats = await build_player_combat_stats(
+                self.db, fresh, cm, self.config_manager,
+                storage_ring_mgr=self.storage_ring_mgr,
             )
 
             lv = int(fresh.level_index or 0)

@@ -204,7 +204,6 @@ class SectRaidManager:
         # 战斗（与镇妖塔同源）
         try:
             from .combat_manager import CombatManager, CombatStats
-            from ..core import EquipmentManager
             cm = CombatManager()
         except Exception as e:
             logger.error(f"[宗门秘境] 加载战斗组件失败: {e}")
@@ -252,38 +251,20 @@ class SectRaidManager:
                 await self.db.conn.rollback()
                 return False, f"❌ 今日讨伐次数已用尽（每日 {self.DAILY_HUNTS} 次），明日再战。", False
 
-            # v3.94.0：按事务内最新玩家快照计算战斗属性，避免过期对象影响伤害
+            # v3.97.0：按事务内最新玩家快照计算完整战斗属性
             fresh = await self.db.get_player_by_id(uid)
             if not fresh:
                 await self.db.conn.rollback()
                 return False, "❌ 玩家数据不存在，请重新踏入仙途。", False
-            hp, mp = cm.calculate_hp_mp(fresh.experience)
-            atk = cm.calculate_atk(
-                fresh.experience, fresh.atkpractice, 0,
-                fresh.physical_damage, fresh.magic_damage, fresh.cultivation_type
+            from .combat_snapshot import build_player_combat_stats
+            p_stats = await build_player_combat_stats(
+                self.db, fresh, cm, self.config_manager,
+                storage_ring_mgr=self.storage_ring_mgr,
             )
-            effects = {}
-            try:
-                effects = EquipmentManager(self.db, self.config_manager).get_combat_effects(fresh)
-            except Exception:
-                effects = {}
-            element = ""
-            try:
-                if self.config_manager and hasattr(self.config_manager, "get_item_element"):
-                    element = (self.config_manager.get_item_element(fresh.main_technique)
-                               or self.config_manager.get_item_element(fresh.weapon) or "")
-            except Exception:
-                element = ""
-            element = element or cm.get_element_from_name(fresh.main_technique) or cm.get_element_from_name(fresh.weapon)
             boss_stats = CombatStats(
                 user_id=str(sect_id), name=f"秘境妖王·{state['name']}",
                 hp=max_hp, max_hp=max_hp, mp=0, max_mp=0,
                 atk=int(120 * (1 + max_hp / 300000)), defense=60, crit_rate=12,
-            )
-            p_stats = CombatStats(
-                user_id=uid, name=fresh.user_name or f"道友{uid[:6]}",
-                hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
-                exp=fresh.experience, effects=effects, element=element,
             )
             result = cm.player_vs_boss(p_stats, boss_stats)
             # v3.56.0 修复：player_vs_boss 返回 boss_final_hp（部分调用/测试桩只给

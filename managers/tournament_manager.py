@@ -35,8 +35,9 @@ class TournamentManager:
     RUNNER_UP_GOLD = 30000
     SEMI_GOLD = 10000
 
-    def __init__(self, db: DataBase):
+    def __init__(self, db: DataBase, config_manager=None):
         self.db = db
+        self.config_manager = config_manager
 
     # ===== 存取 =====
 
@@ -257,17 +258,10 @@ class TournamentManager:
             return ""
 
     async def _build_stats(self, player: Player):
-        """按护镖/劫镖同款公式快速构建战斗属性"""
-        from ..managers.combat_manager import CombatManager, CombatStats
-        cm = CombatManager()
-        hp, mp = cm.calculate_hp_mp(player.experience)
-        atk = cm.calculate_atk(
-            player.experience, player.atkpractice, 0,
-            player.physical_damage, player.magic_damage, player.cultivation_type
-        )
-        return CombatStats(
-            user_id=player.user_id, name=player.user_name or player.user_id[:8],
-            hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
+        """构建完整战斗属性（v3.97.0：统一计入传承/装备功法特效/称号/灵兽/配置五行）"""
+        from .combat_snapshot import build_player_combat_stats
+        return await build_player_combat_stats(
+            self.db, player, config_manager=getattr(self, "config_manager", None),
         )
 
     async def _run_bracket(self, state: dict, players: list) -> str:

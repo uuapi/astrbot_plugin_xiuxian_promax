@@ -215,7 +215,8 @@ class NestDefenseManager:
         return await self._settle(state, progress >= int(state.get("target", 1)))
 
     async def contribute(self, player: Player) -> Tuple[bool, str]:
-        """驰援巢穴：迎战浪潮妖兽，胜利的伤害计入镇压值（次数占用与记账单事务）"""
+        """驰援巢穴：迎战浪潮妖兽，胜利的伤害计入镇压值（次数占用与记账单事务）
+        v3.97.0：战斗属性与战斗移入事务，按最新玩家快照计入传承/装备功法特效/称号/灵兽/配置五行。"""
         uid = player.user_id
         state = await self.get_active_state()
         if not state:
@@ -233,37 +234,13 @@ class NestDefenseManager:
         if await self.db.ext.syscfg_get_number(cnt_key) >= self.DAILY_HUNTS:
             return False, f"❌ 今日驰援次数已用尽（每日 {self.DAILY_HUNTS} 次）。"
 
-        # 迎战浪潮妖兽（强度按境界 + 随机）
         try:
             from .combat_manager import CombatManager, CombatStats
+            from .combat_snapshot import build_player_combat_stats
             cm = CombatManager()
         except Exception as e:
             logger.error(f"[巢穴] 加载战斗组件失败: {e}")
             return False, "❌ 战场暂时关闭，请稍后再试。"
-
-        hp, mp = cm.calculate_hp_mp(player.experience)
-        atk = cm.calculate_atk(
-            player.experience, player.atkpractice, 0,
-            player.physical_damage, player.magic_damage, player.cultivation_type
-        )
-        lv = player.level_index
-        wave_hp = int((400 + 200 * lv) * random.uniform(0.9, 1.4))
-        wave_atk = int((50 + 40 * lv) * random.uniform(0.9, 1.3))
-        wave = CombatStats(
-            user_id="wave", name=f"{state['monster']}·浪潮兵",
-            hp=wave_hp, max_hp=wave_hp, mp=0, max_mp=0,
-            atk=wave_atk, defense=4 + 5 * lv, crit_rate=8,
-        )
-        p_stats = CombatStats(
-            user_id=uid, name=player.user_name or f"道友{uid[:6]}",
-            hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
-            exp=player.experience, element=cm.get_element_from_name(player.weapon),
-        )
-        result = cm.player_vs_boss(p_stats, wave)
-        win = result.get("winner") == uid
-        damage = max(1, int(wave_hp * 1.2)) if win else 0
-        dmg_key = self._dmg_prefix(event_id) + uid
-        target = int(state.get("target", 1))
 
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
@@ -295,6 +272,29 @@ class NestDefenseManager:
             if slot_cur.rowcount == 0:
                 await self.db.conn.rollback()
                 return False, f"❌ 今日驰援次数已用尽（每日 {self.DAILY_HUNTS} 次）。"
+
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+
+            p_stats = await build_player_combat_stats(
+                self.db, fresh, cm, self.config_manager,
+                storage_ring_mgr=self.storage_ring_mgr,
+            )
+            lv = int(fresh.level_index or 0)
+            wave_hp = int((400 + 200 * lv) * random.uniform(0.9, 1.4))
+            wave_atk = int((50 + 40 * lv) * random.uniform(0.9, 1.3))
+            wave = CombatStats(
+                user_id="wave", name=f"{state['monster']}·浪潮兵",
+                hp=wave_hp, max_hp=wave_hp, mp=0, max_mp=0,
+                atk=wave_atk, defense=4 + 5 * lv, crit_rate=8,
+            )
+            result = cm.player_vs_boss(p_stats, wave)
+            win = result.get("winner") == uid
+            damage = max(1, int(wave_hp * 1.2)) if win else 0
+            dmg_key = self._dmg_prefix(event_id) + uid
+            target = int(current_state.get("target", state.get("target", 1)) or 1)
 
             if not win:
                 await self.db.conn.commit()

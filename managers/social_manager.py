@@ -57,9 +57,10 @@ MAX_COMPANION_LEVEL = 10
 class SocialManager:
     """NPC道侣 + 师徒管理器"""
 
-    def __init__(self, db: DataBase, storage_ring_mgr=None):
+    def __init__(self, db: DataBase, storage_ring_mgr=None, config_manager=None):
         self.db = db
         self.storage_ring_mgr = storage_ring_mgr
+        self.config_manager = config_manager
 
     # ================= NPC 道侣 =================
 
@@ -479,23 +480,27 @@ class SocialManager:
                 return False, "❌ 心魔试炼需至少达到境界 2（练气后期）——根基太浅，心魔难防。"
 
             # 心魔 = 弟子自身的镜像（攻 ×1.15 / 血 ×1.25）——战胜自己方能出师
+            # v3.97.0：按事务内最新快照计入传承/装备功法特效/称号/灵兽与配置五行；
+            # 心魔镜像同源五行与功法/装备特效（不含灵兽协战）。
             from .combat_manager import CombatManager, CombatStats
+            from .combat_snapshot import build_player_combat_stats
             cm = CombatManager()
-            hp, mp = cm.calculate_hp_mp(fresh.experience)
-            atk = cm.calculate_atk(
-                fresh.experience, fresh.atkpractice, 0,
-                fresh.physical_damage, fresh.magic_damage, fresh.cultivation_type
+            p_stats = await build_player_combat_stats(
+                self.db, fresh, cm, getattr(self, "config_manager", None),
+                storage_ring_mgr=getattr(self, "storage_ring_mgr", None),
             )
-            p_stats = CombatStats(
-                user_id=uid, name=fresh.user_name or f"道友{uid[:6]}",
-                hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
-                exp=fresh.experience,
-                element=cm.get_element_from_name(fresh.main_technique) or cm.get_element_from_name(fresh.weapon),
-            )
+            mirror_effects = {
+                k: v for k, v in (p_stats.effects or {}).items()
+                if k not in ("pet_damage_mult", "pet_coop_rate")
+            }
             mirror = CombatStats(
                 user_id="inner_demon", name="心魔·另一个自己",
-                hp=int(hp * 1.25), max_hp=int(hp * 1.25), mp=mp, max_mp=mp,
-                atk=int(atk * 1.15), defense=10, crit_rate=10,
+                hp=int(p_stats.max_hp * 1.25), max_hp=int(p_stats.max_hp * 1.25),
+                mp=p_stats.mp, max_mp=p_stats.max_mp,
+                atk=int(p_stats.atk * 1.15),
+                defense=p_stats.defense + 10, crit_rate=10,
+                exp=fresh.experience, effects=mirror_effects,
+                element=p_stats.element,
             )
             result = cm.player_vs_boss(p_stats, mirror)
             win = result.get("winner") == uid

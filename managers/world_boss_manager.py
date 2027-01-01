@@ -175,13 +175,20 @@ class WorldBossManager:
                     await self.db.conn.rollback()
                     return False, f"❌ 调息中，请 {300 - (now - last_attack)} 秒后再来。"
 
-            # 实时计算攻击力，防止面板未刷新导致的伤害异常
-            realtime_atk = cm.calculate_atk(
-                fresh_player.experience, fresh_player.atkpractice, 0,
-                fresh_player.physical_damage, fresh_player.magic_damage,
-                fresh_player.cultivation_type
+            # v3.97.0：统一完整战斗属性口径（传承/装备功法特效/称号/套装/配置五行），
+            # 并应用伤害倍率；无装备时与旧公式完全一致。
+            from .combat_snapshot import build_player_combat_stats
+            p_stats = await build_player_combat_stats(
+                self.db, fresh_player, cm, self.config_manager,
+                storage_ring_mgr=self.storage_ring_mgr, include_pet=False,
             )
+            realtime_atk = p_stats.atk
             base_damage = int(realtime_atk * 100 + fresh_player.experience * 0.1)
+            try:
+                dmg_mult = float((p_stats.effects or {}).get("damage_multiplier", 1.0) or 1.0)
+            except (TypeError, ValueError):
+                dmg_mult = 1.0
+            base_damage = max(0, int(base_damage * max(0.0, dmg_mult)))
             max_hp = max(1, int(boss.get("max_hp") or 0))
             damage_percent = min(25.0, (base_damage / max_hp) * 100)
             final_damage = int(max_hp * (damage_percent / 100))
@@ -215,6 +222,14 @@ class WorldBossManager:
                     "INSERT INTO world_boss_damage (boss_id, user_id, total_damage, attack_count, last_attack_time) VALUES (?, ?, ?, 1, ?)",
                     (boss["boss_id"], player.user_id, final_damage, now)
                 )
+            # v3.97.0：尾刀击杀与全服奖励结算并入同一事务，结算失败整体回滚保留可重试
+            settle_base = ""
+            settle_boss_name = "灭世魔神"
+            if is_kill:
+                settled = await self._settle_boss_kill_in_tx(boss["boss_id"], player.user_id)
+                if settled is None:
+                    raise RuntimeError("世界Boss击杀结算状态异常：奖励已被提前标记")
+                settle_base, settle_boss_name = settled
             await self.db.conn.commit()
         except Exception as e:
             await self.db.conn.rollback()
@@ -247,9 +262,11 @@ class WorldBossManager:
             f"❤️ Boss剩余血量：{new_hp:,} / {boss['max_hp']:,}",
         ]
 
-        # 6. 击杀结算
+        # 6. 击杀结算（奖励已与尾刀同事务提交，此处仅开启战利品拍卖并同步调用方）
         if is_kill:
-            settle_msg = await self.settle_boss_kill(boss["boss_id"], player.user_id)
+            settle_msg = await self._finalize_boss_settlement(
+                settle_base, settle_boss_name, player.user_id
+            )
             fresh = await self.db.get_player_by_id(player.user_id)
             if fresh:
                 for field in ("gold", "storage_ring_items", "title", "permanent_bonus"):
@@ -261,137 +278,147 @@ class WorldBossManager:
 
         return True, "\n".join(msg)
 
-    async def settle_boss_kill(self, boss_id: int, killer_id: str) -> str:
-        """结算Boss击杀奖励（单事务认领+发奖，重复调用幂等）"""
-        await self.db.ext.ensure_system_config_table()
+    async def _settle_boss_kill_in_tx(self, boss_id: int, killer_id: str):
+        """事务内世界Boss击杀结算（调用方负责开启/提交事务）。
+        返回 (基础消息, boss_name)；若已结算返回 None。"""
         settle_key = f"world_boss_settled_{boss_id}"
         msg = [
             "🎉 世界Boss已被成功击杀！",
             "━━━━━━━━━━━━━━━",
         ]
         boss_name = "灭世魔神"
-        await self.db.begin_immediate()
+        async with self.db.conn.execute(
+            "SELECT value FROM system_config WHERE key = ?", (settle_key,)
+        ) as cur:
+            claimed_row = await cur.fetchone()
+        if claimed_row:
+            return None
+        now = int(time.time())
+        await self.db.conn.execute(
+            "INSERT INTO system_config (key, value, updated_at) VALUES (?, '1', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+            (settle_key, now),
+        )
+        async with self.db.conn.execute(
+            "SELECT * FROM world_boss_damage WHERE boss_id = ? ORDER BY total_damage DESC",
+            (boss_id,)
+        ) as cursor:
+            damages = [dict(r) for r in await cursor.fetchall()]
         try:
             async with self.db.conn.execute(
-                "SELECT value FROM system_config WHERE key = ?", (settle_key,)
-            ) as cur:
-                claimed_row = await cur.fetchone()
-            if claimed_row:
-                await self.db.conn.rollback()
-                return "⚠️ 该世界Boss奖励已结算，无需重复领取。"
-            now = int(time.time())
-            await self.db.conn.execute(
-                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '1', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
-                (settle_key, now),
-            )
-            async with self.db.conn.execute(
-                "SELECT * FROM world_boss_damage WHERE boss_id = ? ORDER BY total_damage DESC",
-                (boss_id,)
+                "SELECT boss_name FROM world_boss WHERE boss_id = ?", (boss_id,)
             ) as cursor:
-                damages = [dict(r) for r in await cursor.fetchall()]
-            try:
-                async with self.db.conn.execute(
-                    "SELECT boss_name FROM world_boss WHERE boss_id = ?", (boss_id,)
-                ) as cursor:
-                    row = await cursor.fetchone()
-                    if row and row[0]:
-                        boss_name = row[0]
-            except Exception:
-                pass
-
-            for i, dmg in enumerate(damages):
-                rank = i + 1
-                uid = dmg["user_id"]
-                target_player = await self.db.get_player_by_id(uid)
-                if not target_player:
-                    continue
-                display_name = target_player.user_name or uid
-                gold_reward = 2000
-                stones = 0
-                if uid == killer_id:
-                    gold_reward = 20000
-                    stones = 2
-                    if self.storage_ring_mgr:
-                        try:
-                            ok_s, smsg = await self.storage_ring_mgr.store_item(
-                                target_player, "洗练石", stones, silent=True,
-                                external_transaction=True,
-                            )
-                            if ok_s:
-                                await self.db.update_player_fields(
-                                    uid,
-                                    storage_ring_items=target_player.storage_ring_items,
-                                    commit=False,
-                                )
-                            else:
-                                logger.warning(f"世界Boss尾刀洗练石发放失败: {smsg}")
-                        except Exception as e:
-                            logger.warning(f"世界Boss尾刀洗练石发放异常: {e}")
-                    if not target_player.title or target_player.title != "灭世魔神":
-                        target_player.title = "灭世魔神"
-                        try:
-                            from .title_manager import TitleManager
-                            tm = TitleManager(self.db)
-                            tm.grant(target_player, "灭世魔神")
-                        except Exception as e:
-                            logger.warning(f"尾刀称号写入图鉴失败: {e}")
-                        await self.db.update_player_fields(
-                            uid,
-                            title="灭世魔神",
-                            permanent_bonus=target_player.permanent_bonus,
-                            commit=False,
-                        )
-                        msg.append(f"👑 恭喜【{display_name}】斩杀世界Boss，获得唯一称号：【灭世魔神】！")
-                    display_name = f"【灭世魔神】{display_name}"
-                    msg.append(f"🏆 {rank}. {display_name} - 尾刀大奖(洗练石x2, 2万灵石)")
-                elif rank <= 3:
-                    gold_reward = 8000
-                    stones = 1
-                    if self.storage_ring_mgr:
-                        try:
-                            ok_s, smsg = await self.storage_ring_mgr.store_item(
-                                target_player, "洗练石", stones, silent=True,
-                                external_transaction=True,
-                            )
-                            if ok_s:
-                                await self.db.update_player_fields(
-                                    uid,
-                                    storage_ring_items=target_player.storage_ring_items,
-                                    commit=False,
-                                )
-                            else:
-                                logger.warning(f"世界Boss主力洗练石发放失败: {smsg}")
-                        except Exception as e:
-                            logger.warning(f"世界Boss主力洗练石发放异常: {e}")
-                    if target_player.title:
-                        display_name = f"【{target_player.title}】{display_name}"
-                    msg.append(f"🥇 {rank}. {display_name} - 主力输出(洗练石x1, 8千灵石)")
-                else:
-                    if target_player.title:
-                        display_name = f"【{target_player.title}】{display_name}"
-                    msg.append(f"🥉 {rank}. {display_name} - 参与奖(2千灵石)")
-                if gold_reward > 0:
-                    await self.db.conn.execute(
-                        "UPDATE players SET gold = gold + ? WHERE user_id = ?",
-                        (gold_reward, uid),
-                    )
-            await self.db.conn.commit()
+                row = await cursor.fetchone()
+                if row and row[0]:
+                    boss_name = row[0]
         except Exception:
-            await self.db.conn.rollback()
-            raise
+            pass
 
+        for i, dmg in enumerate(damages):
+            rank = i + 1
+            uid = dmg["user_id"]
+            target_player = await self.db.get_player_by_id(uid)
+            if not target_player:
+                continue
+            display_name = target_player.user_name or uid
+            gold_reward = 2000
+            stones = 0
+            if uid == killer_id:
+                gold_reward = 20000
+                stones = 2
+                if self.storage_ring_mgr:
+                    try:
+                        ok_s, smsg = await self.storage_ring_mgr.store_item(
+                            target_player, "洗练石", stones, silent=True,
+                            external_transaction=True,
+                        )
+                        if ok_s:
+                            await self.db.update_player_fields(
+                                uid,
+                                storage_ring_items=target_player.storage_ring_items,
+                                commit=False,
+                            )
+                        else:
+                            logger.warning(f"世界Boss尾刀洗练石发放失败: {smsg}")
+                    except Exception as e:
+                        logger.warning(f"世界Boss尾刀洗练石发放异常: {e}")
+                if not target_player.title or target_player.title != "灭世魔神":
+                    target_player.title = "灭世魔神"
+                    try:
+                        from .title_manager import TitleManager
+                        tm = TitleManager(self.db)
+                        tm.grant(target_player, "灭世魔神")
+                    except Exception as e:
+                        logger.warning(f"尾刀称号写入图鉴失败: {e}")
+                    await self.db.update_player_fields(
+                        uid,
+                        title="灭世魔神",
+                        permanent_bonus=target_player.permanent_bonus,
+                        commit=False,
+                    )
+                    msg.append(f"👑 恭喜【{display_name}】斩杀世界Boss，获得唯一称号：【灭世魔神】！")
+                display_name = f"【灭世魔神】{display_name}"
+                msg.append(f"🏆 {rank}. {display_name} - 尾刀大奖(洗练石x2, 2万灵石)")
+            elif rank <= 3:
+                gold_reward = 8000
+                stones = 1
+                if self.storage_ring_mgr:
+                    try:
+                        ok_s, smsg = await self.storage_ring_mgr.store_item(
+                            target_player, "洗练石", stones, silent=True,
+                            external_transaction=True,
+                        )
+                        if ok_s:
+                            await self.db.update_player_fields(
+                                uid,
+                                storage_ring_items=target_player.storage_ring_items,
+                                commit=False,
+                            )
+                        else:
+                            logger.warning(f"世界Boss主力洗练石发放失败: {smsg}")
+                    except Exception as e:
+                        logger.warning(f"世界Boss主力洗练石发放异常: {e}")
+                if target_player.title:
+                    display_name = f"【{target_player.title}】{display_name}"
+                msg.append(f"🥇 {rank}. {display_name} - 主力输出(洗练石x1, 8千灵石)")
+            else:
+                if target_player.title:
+                    display_name = f"【{target_player.title}】{display_name}"
+                msg.append(f"🥉 {rank}. {display_name} - 参与奖(2千灵石)")
+            if gold_reward > 0:
+                await self.db.conn.execute(
+                    "UPDATE players SET gold = gold + ? WHERE user_id = ?",
+                    (gold_reward, uid),
+                )
         msg.append("━━━━━━━━━━━━━━━")
         msg.append("💡 奖励已发放至各位修士的储物戒/账户！")
+        return "\n".join(msg), boss_name
 
-        # v3.21.0 战利品拍卖：Boss 击杀掉落稀有物进入全服竞拍（大额灵石回收口）
+    async def _finalize_boss_settlement(self, base_msg: str, boss_name: str, killer_id: str) -> str:
+        """结算后置流程：开启战利品拍卖并记录广播文本（异常不影响已发奖励）"""
+        msg = base_msg
         try:
             from .loot_auction_manager import LootAuctionManager
             ok, auction_msg = await LootAuctionManager(self.db).open_auction(boss_name, 1)
             if ok and auction_msg:
-                msg.append("\n" + auction_msg)
+                msg = msg + "\n" + auction_msg
         except Exception as e:
             logger.warning(f"战利品拍卖开启失败: {e}")
+        self.last_settle_msg[killer_id] = msg
+        return msg
 
-        self.last_settle_msg[killer_id] = "\n".join(msg)
-        return "\n".join(msg)
+    async def settle_boss_kill(self, boss_id: int, killer_id: str) -> str:
+        """结算Boss击杀奖励（单事务认领+发奖，重复调用幂等）"""
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            settled = await self._settle_boss_kill_in_tx(boss_id, killer_id)
+            if settled is None:
+                await self.db.conn.rollback()
+                return "⚠️ 该世界Boss奖励已结算，无需重复领取。"
+            base_msg, boss_name = settled
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        return await self._finalize_boss_settlement(base_msg, boss_name, killer_id)

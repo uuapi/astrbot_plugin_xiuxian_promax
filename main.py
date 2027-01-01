@@ -392,7 +392,7 @@ class XiuXianPlugin(Star):
 
         # v6.16 NPC道侣 & 师徒
         from .managers.social_manager import SocialManager
-        self.social_mgr = SocialManager(self.db, self.storage_ring_mgr)
+        self.social_mgr = SocialManager(self.db, self.storage_ring_mgr, self.config_manager)
         self.player_handler.social_mgr_ref = self.social_mgr
         self.player_handler.sect_coop_ref = None
 
@@ -491,7 +491,7 @@ class XiuXianPlugin(Star):
         # v3.62.0 宗门联盟（联盟创建/申请/审批/捐献/每日福利）
         self.sect_alliance_mgr = SectAllianceManager(self.db)
         self.sect_alliance_handlers = SectAllianceHandlers(self.db, self.sect_alliance_mgr)
-        self.tournament_mgr = TournamentManager(self.db)
+        self.tournament_mgr = TournamentManager(self.db, self.config_manager)
         self.loot_auction_mgr = LootAuctionManager(self.db)
         # v3.22.0 第四批新玩法
         from .managers.ascension_project_manager import AscensionProjectManager

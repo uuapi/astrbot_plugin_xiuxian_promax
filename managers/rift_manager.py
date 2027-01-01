@@ -421,7 +421,7 @@ class RiftManager:
             return ""
 
         from .combat_manager import CombatManager, CombatStats
-        from ..core import EquipmentManager
+        from .combat_snapshot import build_player_combat_stats
         cm = CombatManager()
 
         await self.db.begin_immediate()
@@ -430,39 +430,9 @@ class RiftManager:
             if not latest:
                 await self.db.conn.rollback()
                 return ""
-            impart_hp = impart_mp = impart_atk = impart_crit = 0.0
-            try:
-                info = await self.db.ext.get_impart_info(user_id)
-                if info:
-                    impart_hp = info.impart_hp_per
-                    impart_mp = info.impart_mp_per
-                    impart_atk = info.impart_atk_per
-                    impart_crit = info.impart_know_per
-            except Exception:
-                pass
-            hp, mp = cm.calculate_hp_mp(latest.experience, impart_hp, impart_mp)
-            atk = cm.calculate_atk(
-                latest.experience, latest.atkpractice, impart_atk,
-                latest.physical_damage, latest.magic_damage, latest.cultivation_type
-            )
-            effects = {}
-            try:
-                effects = EquipmentManager(self.db, self.config_manager).get_combat_effects(latest)
-            except Exception:
-                effects = {}
-            element = ""
-            try:
-                if self.config_manager and hasattr(self.config_manager, "get_item_element"):
-                    element = (self.config_manager.get_item_element(latest.main_technique)
-                               or self.config_manager.get_item_element(latest.weapon) or "")
-            except Exception:
-                element = ""
-            element = element or cm.get_element_from_name(latest.main_technique) or cm.get_element_from_name(latest.weapon)
-            p_stats = CombatStats(
-                user_id=user_id, name=latest.user_name or f"道友{user_id[:6]}",
-                hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
-                crit_rate=int(impart_crit * 100),
-                exp=latest.experience, effects=effects, element=element,
+            p_stats = await build_player_combat_stats(
+                self.db, latest, cm, self.config_manager,
+                storage_ring_mgr=self.storage_ring_manager,
             )
             shadow_lv = max(1, rift_level)
             s_hp = int(600 * (1.2 ** (shadow_lv - 1)))
