@@ -149,6 +149,12 @@ class AuctionManager:
 
             total_price = item_data["price"] * item_data["count"]
 
+            # 卖家已删号时不得成交：否则买家扣款、商品删除却无人收款
+            seller = await self.db.get_player_by_id(item_data["seller_id"])
+            if not seller:
+                await self.db.conn.rollback()
+                return False, "❌ 卖家已不存在，交易已取消（灵石未扣除）。"
+
             # 2. 尝试存入买家储物戒（事务内重取买家：命令快照可能过期）
             buyer_fresh = await self.db.get_player_by_id(buyer.user_id)
             if not buyer_fresh:
@@ -176,13 +182,11 @@ class AuctionManager:
                 return False, "❌ 灵石不足！"
 
             # 4. 给卖家打款（扣除 5% 交易税；v3.25.5：原子加款，不再整行覆写）
-            seller = await self.db.get_player_by_id(item_data["seller_id"])
-            if seller:
-                seller_income = int(total_price * (1 - self.TAX_RATE))
-                await self.db.conn.execute(
-                    "UPDATE players SET gold = gold + ? WHERE user_id = ?",
-                    (seller_income, item_data["seller_id"])
-                )
+            seller_income = int(total_price * (1 - self.TAX_RATE))
+            await self.db.conn.execute(
+                "UPDATE players SET gold = gold + ? WHERE user_id = ?",
+                (seller_income, item_data["seller_id"])
+            )
 
             # v3.52.7 修复(物品蒸发)：store_item(external_transaction=True) 只改内存对象，
             # 必须在同一事务内把买家背包写回数据库，否则扣款成交后物品凭空消失

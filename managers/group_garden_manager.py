@@ -84,6 +84,11 @@ class GroupGardenManager:
             gkey = self._garden_key(group_id)
             await self.db.begin_immediate()
             try:
+                fresh = await self.db.get_player_by_id(player.user_id)
+                if fresh is None:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+                planted_name = fresh.user_name or fresh.user_id[:8]
                 garden = await self._load_garden(group_id)
                 if garden and not garden.get("ready"):
                     total = self._total_tends(garden)
@@ -104,7 +109,7 @@ class GroupGardenManager:
                     "crop": crop_id,
                     "planted_at": int(time.time()),
                     "planted_by": player.user_id,
-                    "planted_name": player.user_name,
+                    "planted_name": planted_name,
                     "contributors": {},
                     "ready": False,
                 }
@@ -116,7 +121,7 @@ class GroupGardenManager:
                 await self.db.conn.rollback()
                 raise
             return True, (
-                f"🌱 {player.user_name} 在群灵植园种下了【{crop_id}】！\n"
+                f"🌱 {planted_name} 在群灵植园种下了【{crop_id}】！\n"
                 f"━━━━━━━━━━━━━━━\n"
                 f"「{crop['desc']}」\n"
                 f"成熟后产出灵石池：{crop['pool']:,} 灵石（按贡献人次分配）\n"
@@ -138,6 +143,11 @@ class GroupGardenManager:
             now = int(time.time())
             await self.db.begin_immediate()
             try:
+                fresh = await self.db.get_player_by_id(player.user_id)
+                if fresh is None:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+                display_name = fresh.user_name or fresh.user_id[:8]
                 garden = await self._load_garden(group_id)
                 if not garden:
                     await self.db.conn.rollback()
@@ -172,9 +182,9 @@ class GroupGardenManager:
                     garden["contributors"] = contributors
                 contributors[player.user_id] = contributors.get(player.user_id, 0) + 1
                 total = self._total_tends(garden)
-                garden["last_tend_name"] = player.user_name
+                garden["last_tend_name"] = display_name
 
-                msg = f"💧 {player.user_name} 为【{garden.get('crop')}】灵植浇灌灵泉（今日第 {used} 次）。\n农事进度：{total}/{crop['need']} 人次"
+                msg = f"💧 {display_name} 为【{garden.get('crop')}】灵植浇灌灵泉（今日第 {used} 次）。\n农事进度：{total}/{crop['need']} 人次"
 
                 if total >= crop["need"]:
                     garden["ready"] = True
@@ -208,6 +218,10 @@ class GroupGardenManager:
             gkey = f"garden_{group_id}"
             await self.db.begin_immediate()
             try:
+                fresh_caller = await self.db.get_player_by_id(player.user_id)
+                if fresh_caller is None:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 raw = await self.db.ext.get_system_config(gkey)
                 garden = None
                 if raw:
@@ -228,10 +242,29 @@ class GroupGardenManager:
                 contributors: Dict[str, int] = garden.get("contributors", {})
                 if not isinstance(contributors, dict):
                     contributors = {}
-                my_tends = contributors.get(player.user_id, 0)
+                # 只统计仍真实存在的照料者，幽灵贡献不占份额/不分走灵石池
+                valid_contributors: Dict[str, int] = {}
+                contributor_names: Dict[str, str] = {}
+                for uid, tends in contributors.items():
+                    try:
+                        tends_int = int(tends)
+                    except (TypeError, ValueError):
+                        continue
+                    if tends_int < 1:
+                        continue
+                    p = await self.db.get_player_by_id(uid)
+                    if not p:
+                        continue
+                    valid_contributors[uid] = tends_int
+                    contributor_names[uid] = p.user_name or uid[-4:]
+                my_tends = valid_contributors.get(player.user_id, 0)
                 if my_tends < 1:
                     await self.db.conn.rollback()
                     return False, "🚫 你未参与过本轮照料（至少照料 1 次），无权收取。快去 /照料灵园 出一份力！"
+                total = sum(valid_contributors.values())
+                if total <= 0:
+                    await self.db.conn.rollback()
+                    return False, "🌰 灵园没有有效的照料记录。"
 
                 # CAS 抢占：以原 JSON 为期望值清空园地，成功者才分账
                 cleared = await self.db.conn.execute(
@@ -243,27 +276,15 @@ class GroupGardenManager:
                     return False, "🌾 手慢了！灵园刚被其他道友收取完毕。"
 
                 pool = crop["pool"]
-                total = self._total_tends(garden)
-                if total <= 0:
-                    await self.db.conn.rollback()
-                    return False, "🌰 灵园没有有效的照料记录。"
                 lines = [f"🌾 【{garden.get('crop')}】丰收！灵石池 {pool:,} 灵石按贡献分配：", "━━━━━━━━━━━━━━━"]
 
                 # 逐人发放（贡献人次 / 总人次 × 池子），事务内挂账
-                for uid, tends in contributors.items():
-                    if tends < 1:
-                        continue
+                for uid, tends in valid_contributors.items():
                     share = int(pool * tends / total)
                     await self.db.add_player_gold(uid, share, commit=False)
-                    # 尽量显示道号，查不到就用 UID 尾号
-                    name = uid[-4:]
-                    try:
-                        p = await self.db.get_player_by_id(uid)
-                        if p:
-                            name = p.user_name
-                    except Exception:
-                        pass
-                    lines.append(f"💧 {name}（贡献 {tends} 次）→ {share:,} 灵石")
+                    lines.append(
+                        f"💧 {contributor_names[uid]}（贡献 {tends} 次）→ {share:,} 灵石"
+                    )
                 await self.db.conn.commit()
             except Exception:
                 await self.db.conn.rollback()

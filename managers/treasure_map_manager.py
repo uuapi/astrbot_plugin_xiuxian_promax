@@ -85,6 +85,10 @@ class TreasureMapManager:
         map_key = self._map_key(uid)
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             raw = await self.db.ext.get_system_config(frag_key)
             frags = int(raw) if raw and str(raw).lstrip('-').isdigit() else 0
             if frags < self.FRAG_PER_MAP:
@@ -127,6 +131,10 @@ class TreasureMapManager:
         map_key = self._map_key(uid)
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             raw = await self.db.ext.get_system_config(map_key)
             maps_now = int(raw) if raw and str(raw).lstrip('-').isdigit() else 0
             if maps_now < 1:
@@ -166,16 +174,14 @@ class TreasureMapManager:
             else:
                 stored = False
                 if self.storage_ring_mgr:
-                    fresh = await self.db.get_player_by_id(uid)
-                    if fresh:
-                        ok, msg = await self.storage_ring_mgr.store_item(
-                            fresh, label, value, silent=True, external_transaction=True
+                    ok, msg = await self.storage_ring_mgr.store_item(
+                        fresh, label, value, silent=True, external_transaction=True
+                    )
+                    if ok:
+                        await self.db.update_player_fields(
+                            uid, storage_ring_items=fresh.storage_ring_items, commit=False
                         )
-                        if ok:
-                            await self.db.update_player_fields(
-                                uid, storage_ring_items=fresh.storage_ring_items, commit=False
-                            )
-                            stored = True
+                        stored = True
                 if not stored:
                     await self.db.add_player_gold(uid, value * 3000, commit=False)
                     if self.storage_ring_mgr:

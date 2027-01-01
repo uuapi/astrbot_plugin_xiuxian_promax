@@ -76,6 +76,10 @@ class SpiritEyeManager:
         # 并发抢占两个不同灵眼时两次检查都通过，同一玩家可同时占据多个灵眼）
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             existing = await self.get_user_spirit_eye(player.user_id)
             if existing:
                 await self.db.conn.rollback()
@@ -102,7 +106,7 @@ class SpiritEyeManager:
             cursor = await self.db.conn.execute(
                 """UPDATE spirit_eyes SET owner_id = ?, owner_name = ?, claim_time = ?, last_collect_time = ?
                    WHERE eye_id = ? AND (owner_id IS NULL OR owner_id = '')""",
-                (player.user_id, player.user_name or player.user_id[:8], now, now, eye_id)
+                (player.user_id, fresh.user_name or player.user_id[:8], now, now, eye_id)
             )
             if cursor.rowcount == 0:
                 await self.db.conn.rollback()
