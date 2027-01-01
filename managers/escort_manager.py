@@ -188,15 +188,25 @@ class EscortManager:
         )
 
     async def quit_escort(self, player: Player) -> Tuple[bool, str]:
-        """放弃押镖（无收益）"""
-        user_cd = await self.db.ext.get_user_cd(player.user_id)
-        if not user_cd or user_cd.type != UserStatus.DELIVERING:
-            return False, "❌ 你当前没有在押镖！"
-        # v3.25.5：原子置空闲（防并发双触发），且放弃也进入接单冷却
-        #（防反复接/弃重掷镖银随机数）
-        if not await self.db.ext.claim_user_free_if_type(player.user_id, UserStatus.DELIVERING):
-            return False, "❌ 你当前没有在押镖！"
-        await self.db.ext.set_system_config(f"escort_cd_{player.user_id}", str(int(time.time()) + 300))
+        """放弃押镖（无收益；状态清空与接单冷却单事务）"""
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            user_cd = await self.db.ext.get_user_cd(player.user_id)
+            if not user_cd or user_cd.type != UserStatus.DELIVERING:
+                await self.db.conn.rollback()
+                return False, "❌ 你当前没有在押镖！"
+            # 原子置空闲（防并发双触发），放弃也进入接单冷却（防反复接/弃重掷镖银随机数）
+            if not await self.db.ext.claim_user_free_if_type(player.user_id, UserStatus.DELIVERING, commit=False):
+                await self.db.conn.rollback()
+                return False, "❌ 你当前没有在押镖！"
+            await self.db.ext.set_system_config(
+                f"escort_cd_{player.user_id}", str(int(time.time()) + 300), commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, "🏃 你扔下镖车跑路了...镖局震怒，本次押镖无任何收益。（5 分钟内不能再接新镖）"
 
     async def rob_escort(self, attacker: Player, target_id: str) -> Tuple[bool, str]:
@@ -218,34 +228,13 @@ class EscortManager:
         if not self.storage_ring_mgr.has_item(attacker, self.ROB_ITEM, 1):
             return False, f"❌ 劫镖需要消耗【{self.ROB_ITEM}】x1，你的储物戒里没有。"
 
-        # 劫镖冷却（10分钟）：CAS 原子占位，防止并发两次 /劫镖 同时穿过冷却校验
+        # 劫镖冷却（10分钟）：先做只读预检，真正占用在战斗后的单事务内完成
         cd_key = f"escort_rob_cd_{attacker.user_id}"
         cd_value = await self.db.ext.get_system_config(cd_key)
         now_ts = int(time.time())
-        if cd_value and cd_value.isdigit() and now_ts < int(cd_value):
+        if cd_value and str(cd_value).isdigit() and now_ts < int(cd_value):
             remain = int(cd_value) - now_ts
             return False, f"❌ 劫镖调息中，请 {remain // 60} 分 {remain % 60} 秒后再来。"
-
-        new_cd = str(now_ts + self.ROB_COOLDOWN)
-        expect = cd_value if cd_value not in (None, "") else None
-        if not await self.db.ext.syscfg_cas(cd_key, new_cd, expect):
-            cur_cd = await self.db.ext.get_system_config(cd_key)
-            remain = max(0, int(cur_cd) - now_ts) if cur_cd and cur_cd.isdigit() else 0
-            return False, f"❌ 劫镖调息中，请 {remain // 60} 分 {remain % 60} 秒后再来。"
-
-        success, _ = await self.storage_ring_mgr.retrieve_item(attacker, self.ROB_ITEM, 1)
-        if not success:
-            # 扣除失败：释放刚占用的冷却位（仅删除仍是本次写入的值）
-            await self.db.conn.execute(
-                "DELETE FROM system_config WHERE key = ? AND value = ?", (cd_key, new_cd)
-            )
-            await self.db.conn.commit()
-            return False, "❌ 消耗迷神香失败。"
-        try:
-            from .weekly_report_manager import WeeklyReportManager
-            await WeeklyReportManager(self.db).record_rob(attacker.user_id)
-        except Exception:
-            pass
 
         # 用天道压制引擎快速构建双方战斗属性
         def build_stats(p: Player) -> CombatStats:
@@ -269,21 +258,50 @@ class EscortManager:
 
         log = "\n".join(result["combat_log"][-8:])  # 只展示最后8行战报，防刷屏
 
-        if result["winner"] == attacker.user_id:
-            # 事务内重读镖银并原子扣减 + 劫镖方入账/业力，单事务防半结算
-            robbed = 0
-            await self.db.begin_immediate()
-            try:
+        # v3.90.0：迷神香扣除、冷却占用、胜负结算合并单事务；事务内复核冷却防并发双劫，
+        # 任一步失败整体回滚（不丢道具/不白占冷却），成功后同步调用方余额/业力/储物戒
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            raw_cd = await self.db.ext.get_system_config(cd_key)
+            now_ts = int(time.time())
+            if raw_cd and str(raw_cd).isdigit() and now_ts < int(raw_cd):
+                await self.db.conn.rollback()
+                remain = int(raw_cd) - now_ts
+                return False, f"❌ 劫镖调息中，请 {remain // 60} 分 {remain % 60} 秒后再来。"
+
+            fresh_attacker = await self.db.get_player_by_id(attacker.user_id)
+            if not fresh_attacker:
+                await self.db.conn.rollback()
+                return False, "❌ 劫镖者数据不存在。"
+
+            ok_item, _msg = await self.storage_ring_mgr.retrieve_item(
+                fresh_attacker, self.ROB_ITEM, 1, external_transaction=True
+            )
+            if not ok_item:
+                await self.db.conn.rollback()
+                return False, "❌ 消耗迷神香失败。"
+
+            new_cd = str(now_ts + self.ROB_COOLDOWN)
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (cd_key, new_cd, now_ts)
+            )
+
+            if result["winner"] == attacker.user_id:
                 fresh_cd = await self.db.ext.get_user_cd(target_id)
                 if not fresh_cd or fresh_cd.type != UserStatus.DELIVERING:
-                    await self.db.conn.rollback()
+                    await self.db.conn.commit()
+                    await self._sync_attacker(attacker)
+                    await self._record_rob(attacker.user_id)
                     return False, "❌ 对方已结束押镖，镖车早已抵达（迷神香已消耗，本次劫镖落空）。"
                 fresh_extra = fresh_cd.get_extra_data() if hasattr(fresh_cd, "get_extra_data") else {}
                 fresh_gold = max(0, int(fresh_extra.get("escort_gold", 0) or 0))
                 robbed = min(int(fresh_gold * self.ROB_WIN_CUT), fresh_gold)
                 fresh_extra["escort_gold"] = fresh_gold - robbed
                 fresh_cd.extra_data = json.dumps(fresh_extra, ensure_ascii=False)
-                # 裸 SQL 而非 ext.update_user_cd()：后者内部 commit 会击穿本事务，导致并发劫镖丢更新
+                # 裸 SQL 而非 ext.update_user_cd()：后者内部 commit 会击穿本事务
                 await self.db.conn.execute(
                     "UPDATE user_cd SET extra_data = ? WHERE user_id = ? AND type = ?",
                     (fresh_cd.extra_data, target_id, UserStatus.DELIVERING)
@@ -293,79 +311,53 @@ class EscortManager:
                     (robbed, attacker.user_id),
                 )
                 await self.db.conn.commit()
-            except Exception:
-                await self.db.conn.rollback()
-                raise
-
-            fresh_attacker = await self.db.get_player_by_id(attacker.user_id)
-            if fresh_attacker:
-                attacker.gold = fresh_attacker.gold
-                attacker.karma = fresh_attacker.karma
-
-            # 信箱：通知受害者
-            try:
-                from .enhance_systems import MailboxManager
-                await MailboxManager(self.db).send(
-                    target_id, "镖局急报",
-                    f"你的镖车被【{attacker.user_name or attacker.user_id[:8]}】劫走 {robbed:,} 灵石！"
-                    f"（/悬赏助力 或 /押镖 重建家业）"
+                await self._sync_attacker(attacker)
+                await self._record_rob(attacker.user_id)
+                try:
+                    from .enhance_systems import MailboxManager
+                    await MailboxManager(self.db).send(
+                        target_id, "镖局急报",
+                        f"你的镖车被【{attacker.user_name or attacker.user_id[:8]}】劫走 {robbed:,} 灵石！"
+                        f"（/悬赏助力 或 /押镖 重建家业）"
+                    )
+                except Exception:
+                    pass
+                return True, (
+                    f"{log}\n\n"
+                    f"⚔️ 劫镖成功！\n"
+                    f"━━━━━━━━━━━━━━━\n"
+                    f"你从【{target.user_name or target_id[:8]}】的镖车上抢走 {robbed:,} 灵石！\n"
+                    f"🌑 劫镖为恶行，业力 +1；劫镖调息 10 分钟"
                 )
-            except Exception:
-                pass
 
-            return True, (
-                f"{log}\n\n"
-                f"⚔️ 劫镖成功！\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"你从【{target.user_name or target_id[:8]}】的镖车上抢走 {robbed:,} 灵石！\n"
-                f"🌑 劫镖为恶行，业力 +1；劫镖调息 10 分钟"
-            )
-        else:
             # 劫镖失败：赔偿押镖人。取"境界标准赔偿"与"镖银 60%"的较高者，
             # 事务内重读双方最新余额/镖银，扣多少赔多少
-            compensation = 0
-            paid = 0
-            await self.db.begin_immediate()
-            try:
-                fresh_cd = await self.db.ext.get_user_cd(target_id)
-                fresh_extra = (
-                    fresh_cd.get_extra_data()
-                    if fresh_cd and hasattr(fresh_cd, "get_extra_data")
-                    else {}
+            fresh_cd = await self.db.ext.get_user_cd(target_id)
+            fresh_extra = (
+                fresh_cd.get_extra_data()
+                if fresh_cd and hasattr(fresh_cd, "get_extra_data")
+                else {}
+            )
+            base_gold = int(fresh_extra.get("escort_gold", escort_gold) or 0)
+            level = int(fresh_attacker.level_index or 0)
+            compensation = max(2000 + level * 200, int(base_gold * 0.6))
+            avail = max(0, int(fresh_attacker.gold or 0))
+            paid = min(compensation, avail)
+            if paid > 0:
+                changed = await self.db.conn.execute(
+                    "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                    (paid, attacker.user_id, paid)
                 )
-                base_gold = int(fresh_extra.get("escort_gold", escort_gold) or 0)
-                fresh_attacker = await self.db.get_player_by_id(attacker.user_id)
-                if not fresh_attacker:
-                    await self.db.conn.rollback()
-                    return False, "❌ 劫镖者数据不存在。"
-                level = int(fresh_attacker.level_index or 0)
-                compensation = max(2000 + level * 200, int(base_gold * 0.6))
-                avail = max(0, int(fresh_attacker.gold or 0))
-                paid = min(compensation, avail)
-                if paid > 0:
-                    changed = await self.db.conn.execute(
-                        "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-                        (paid, attacker.user_id, paid)
+                if changed.rowcount > 0:
+                    await self.db.conn.execute(
+                        "UPDATE players SET gold = gold + ? WHERE user_id = ?",
+                        (paid, target_id)
                     )
-                    if changed.rowcount > 0:
-                        await self.db.conn.execute(
-                            "UPDATE players SET gold = gold + ? WHERE user_id = ?",
-                            (paid, target_id)
-                        )
-                    else:
-                        paid = 0
-                await self.db.conn.commit()
-            except Exception:
-                await self.db.conn.rollback()
-                raise
-
-            fresh_after = await self.db.get_player_by_id(attacker.user_id)
-            if fresh_after:
-                attacker.gold = fresh_after.gold
-                attacker.karma = fresh_after.karma
-            else:
-                attacker.gold = max(0, int(attacker.gold or 0) - paid)
-
+                else:
+                    paid = 0
+            await self.db.conn.commit()
+            await self._sync_attacker(attacker)
+            await self._record_rob(attacker.user_id)
             short_note = f"\n💸 灵石不足，实际赔付 {paid:,}（应赔 {compensation:,}）。" if paid < compensation else ""
             return True, (
                 f"{log}\n\n"
@@ -374,3 +366,24 @@ class EscortManager:
                 f"你被护镖人反杀，赔偿 {paid:,} 灵石给对方。{short_note}\n"
                 f"❗ 劫镖调息 10 分钟"
             )
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+    async def _sync_attacker(self, attacker: Player):
+        latest = await self.db.get_player_by_id(attacker.user_id)
+        if latest:
+            attacker.gold = latest.gold
+            attacker.experience = latest.experience
+            attacker.karma = latest.karma
+            try:
+                attacker.set_storage_ring_items(latest.get_storage_ring_items())
+            except Exception:
+                pass
+
+    async def _record_rob(self, user_id: str):
+        try:
+            from .weekly_report_manager import WeeklyReportManager
+            await WeeklyReportManager(self.db).record_rob(user_id)
+        except Exception:
+            pass

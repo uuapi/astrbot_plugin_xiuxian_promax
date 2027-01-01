@@ -107,24 +107,30 @@ class PetBreedManager:
             await self._del_raw(key)
 
     async def _load_requests_clean(self, target_uid: str) -> Dict[str, dict]:
-        """非事务读取并清理过期请求（空键删除）"""
+        """非事务读取并清理过期请求（CAS 重试，避免覆盖并发新到的请求）"""
+        key = self._req_key(target_uid)
         try:
             await self.db.ext.ensure_system_config_table()
-            raw = await self.db.ext.get_system_config(self._req_key(target_uid))
         except Exception:
             return {}
-        reqs = self._parse_reqs(raw)
-        cleaned = self._clean_reqs(reqs, int(time.time()))
-        if len(cleaned) != len(reqs) or (raw and not cleaned):
+        cleaned = {}
+        for _ in range(5):
             try:
-                if cleaned:
-                    await self.db.ext.set_system_config(
-                        self._req_key(target_uid), json.dumps(cleaned, ensure_ascii=False)
-                    )
-                else:
-                    await self.db.ext.delete_system_config(self._req_key(target_uid))
+                raw = await self.db.ext.get_system_config(key)
             except Exception:
-                pass
+                return {}
+            reqs = self._parse_reqs(raw)
+            cleaned = self._clean_reqs(reqs, int(time.time()))
+            if len(cleaned) == len(reqs):
+                return cleaned
+            if not raw:
+                return cleaned
+            new_raw = json.dumps(cleaned, ensure_ascii=False) if cleaned else ""
+            try:
+                if await self.db.ext.syscfg_cas(key, new_raw, raw):
+                    return cleaned
+            except Exception:
+                return cleaned
         return cleaned
 
     async def _load_outgoing_clean(self, uid: str) -> list:

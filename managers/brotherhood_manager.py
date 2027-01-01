@@ -315,6 +315,12 @@ class BrotherhoodManager:
                 await self.db.conn.rollback()
                 raise
 
+            # v3.90.0：同心奖励（含升级礼）落库后同步调用方余额，避免命令回复/后续逻辑使用旧快照
+            latest = await self.db.get_player_by_id(uid)
+            if latest:
+                player.gold = latest.gold
+                player.experience = latest.experience
+
             title_msg = ""
             if level_up:
                 # v3.57.1 修复：升级时给全体成员同步称号进度（原实现只给触发者判定，
@@ -431,7 +437,6 @@ class BrotherhoodManager:
         try:
             uid = player.user_id
             await self.db.ext.ensure_system_config_table()
-            now = int(time.time())
 
             bh_id, data = await self._load_mine(uid)
             if not bh_id or not data:
