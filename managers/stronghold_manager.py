@@ -199,7 +199,11 @@ class StrongholdManager:
             except Exception:
                 await self.db.conn.rollback()
                 raise
-            player.gold = max(0, int(fresh_player.gold or 0) - amount) if fresh_player else max(0, int(getattr(player, "gold", 0) or 0) - amount)
+            latest = await self.db.get_player_by_id(player.user_id)
+            if latest:
+                player.gold = latest.gold
+            else:
+                player.gold = max(0, int(fresh_player.gold or 0) - amount) if fresh_player else max(0, int(getattr(player, "gold", 0) or 0) - amount)
 
             old_name = await self._sect_name(old_occupant)
             my_name = await self._sect_name(sect_id)

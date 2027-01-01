@@ -182,8 +182,6 @@ class SectIndustryManager:
             return False, "❌ 投资灵石须为整数。"
         if amount <= 0:
             return False, "❌ 投资灵石须为正整数。"
-        if not getattr(player, "sect_id", 0):
-            return False, "🚫 散修无宗可投产业。先 /创建宗门 或 /加入宗门 吧！"
 
         uid = player.user_id
         await self.db.ext.ensure_system_config_table()
@@ -193,7 +191,7 @@ class SectIndustryManager:
             fresh = await self.db.get_player_by_id(uid)
             if not fresh or not fresh.sect_id:
                 await self.db.conn.rollback()
-                return False, "🚫 你已不在宗门中，无法投资产业。"
+                return False, "🚫 散修无宗可投产业（或已不在宗门中）。先 /创建宗门 或 /加入宗门 吧！"
             sect = await self.db.ext.get_sect_by_id(int(fresh.sect_id))
             if not sect:
                 await self.db.conn.rollback()
@@ -234,7 +232,11 @@ class SectIndustryManager:
             logger.error(f"[宗门产业] 投资异常: {e}")
             return False, "❌ 投资失败，已取消（灵石未扣除），请稍后再试。"
 
-        player.gold = max(0, int(fresh.gold or 0) - cost)
+        latest = await self.db.get_player_by_id(uid)
+        if latest:
+            player.gold = latest.gold
+        else:
+            player.gold = max(0, int(fresh.gold or 0) - cost)
         per_text = ""
         if industry == "灵矿场":
             per_text = f"\n每日灵石：{self._mine_gold(cur_lv + 1):,}"
@@ -256,8 +258,6 @@ class SectIndustryManager:
 
     async def claim(self, player: Player) -> Tuple[bool, str]:
         uid = player.user_id
-        if not getattr(player, "sect_id", 0):
-            return False, "🚫 你尚未加入宗门，无法领取宗门产业分红。"
         await self.db.ext.ensure_system_config_table()
         now = int(time.time())
         day = time.strftime("%Y%m%d", time.localtime(now))
@@ -317,14 +317,21 @@ class SectIndustryManager:
             logger.error(f"[宗门产业] 领取分红异常: {e}")
             return False, "❌ 领取产业分红失败，请稍后再试。"
 
-        player.gold = int(fresh.gold or 0) + gold_gain
-        player.experience = int(fresh.experience or 0) + exp_gain
-        player.sect_contribution = int(fresh.sect_contribution or 0) + contrib_gain
-        if item_gains:
-            try:
-                player.set_storage_ring_items(fresh.get_storage_ring_items())
-            except Exception:
-                pass
+        latest = await self.db.get_player_by_id(uid)
+        if latest:
+            player.gold = latest.gold
+            player.experience = latest.experience
+            player.sect_contribution = latest.sect_contribution
+            player.set_storage_ring_items(latest.get_storage_ring_items())
+        else:
+            player.gold = int(fresh.gold or 0) + gold_gain
+            player.experience = int(fresh.experience or 0) + exp_gain
+            player.sect_contribution = int(fresh.sect_contribution or 0) + contrib_gain
+            if item_gains:
+                try:
+                    player.set_storage_ring_items(fresh.get_storage_ring_items())
+                except Exception:
+                    pass
         lines = [
             f"🏭【宗门产业】{sect.sect_name} 分红已领取！",
             "━━━━━━━━━━━━━━━",

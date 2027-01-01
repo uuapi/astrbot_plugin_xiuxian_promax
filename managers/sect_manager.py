@@ -314,7 +314,6 @@ class SectManager:
         player = await self.db.get_player_by_id(user_id)
         if not player or player.sect_id == 0: return False, "❌ 你还未加入宗门！"
         if stone_amount <= 0: return False, "❌ 捐献数量必须大于0！"
-        if player.gold < stone_amount: return False, f"❌ 你的灵石不足！当前拥有 {player.gold} 灵石。"
 
         # v3.56.0 修复：个人扣款/加贡献与宗门入账放进同一事务，任一步失败整体回滚
         # （原实现两段独立提交，宗门入账失败或中途崩溃时灵石已扣而宗门没收到）
@@ -355,9 +354,14 @@ class SectManager:
         except Exception:
             pass
 
-        # 同步内存对象，供后续消息展示（使用事务内最新快照，避免过期余额）
-        player.gold = max(0, int(fresh.gold or 0) - stone_amount)
-        player.sect_contribution = int(fresh.sect_contribution or 0) + stone_amount
+        # 同步内存对象，供后续消息展示（按提交后最新落库结果同步）
+        latest = await self.db.get_player_by_id(user_id)
+        if latest:
+            player.gold = latest.gold
+            player.sect_contribution = latest.sect_contribution
+        else:
+            player.gold = max(0, int(fresh.gold or 0) - stone_amount)
+            player.sect_contribution = int(fresh.sect_contribution or 0) + stone_amount
         
         return True, f"✨ 捐献成功！消耗 {stone_amount} 灵石，宗门获得 {stone_amount * 10} 建设度！\n你的宗门贡献度：{player.sect_contribution}"
 
@@ -519,109 +523,166 @@ class SectManager:
         return True, f"✨ 已将 {target.user_name or target_id} 踢出宗门！"
 
     async def perform_sect_task(self, user_id: str) -> Tuple[bool, str]:
-        """执行宗门任务"""
-        player = await self.db.get_player_by_id(user_id)
-        if not player or player.sect_id == 0: return False, "❌ 你还未加入宗门！"
-        
-        user_cd = await self.db.ext.get_user_cd(user_id)
-        if not user_cd:
-            await self.db.ext.create_user_cd(user_id)
-            user_cd = await self.db.ext.get_user_cd(user_id)
-            
+        """执行宗门任务（v3.78.0：状态校验与占位单事务原子完成）"""
+        await self.db.ext.ensure_system_config_table()
         current_time = int(time.time())
-        if user_cd.type == UserStatus.SECT_TASK and user_cd.scheduled_time and current_time < user_cd.scheduled_time:
-            return False, f"❌ 宗门任务冷却中！还需 {(user_cd.scheduled_time - current_time)//60} 分钟。"
-        elif user_cd.type == UserStatus.SECT_TASK:
-            await self.db.ext.set_user_free(user_id)
-        elif user_cd.type != UserStatus.IDLE:
-            # 状态覆盖漏洞封堵：闭关/历练/秘境/押镖中不允许接宗门任务，否则原状态及进度被覆盖丢失
-            return False, f"❌ 你当前正{UserStatus.get_name(user_cd.type)}，无法接取宗门任务！"
-
-        await self.db.ext.set_user_busy(user_id, UserStatus.SECT_TASK, current_time + 3600)
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(user_id)
+            if not fresh or fresh.sect_id == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未加入宗门！"
+            user_cd = await self.db.ext.get_user_cd(user_id)
+            if user_cd:
+                if user_cd.type == UserStatus.SECT_TASK and user_cd.scheduled_time and current_time < user_cd.scheduled_time:
+                    await self.db.conn.rollback()
+                    return False, f"❌ 宗门任务冷却中！还需 {(user_cd.scheduled_time - current_time)//60} 分钟。"
+                if user_cd.type not in (UserStatus.IDLE, UserStatus.SECT_TASK):
+                    # 状态覆盖漏洞封堵：闭关/历练/秘境/押镖中不允许接宗门任务，否则原状态及进度被覆盖丢失
+                    await self.db.conn.rollback()
+                    return False, f"❌ 你当前正{UserStatus.get_name(user_cd.type)}，无法接取宗门任务！"
+            await self.db.conn.execute(
+                "INSERT INTO user_cd (user_id, type, create_time, scheduled_time, extra_data) "
+                "VALUES (?, ?, ?, ?, '{}') "
+                "ON CONFLICT(user_id) DO UPDATE SET type = excluded.type, create_time = excluded.create_time, "
+                "scheduled_time = excluded.scheduled_time, extra_data = '{}'",
+                (user_id, UserStatus.SECT_TASK, current_time, current_time + 3600)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, "✨ 你开始执行宗门任务！任务需要1小时完成，请在完成后使用 /完成宗门任务 领取奖励。"
 
     async def finish_sect_task(self, user_id: str) -> Tuple[bool, str]:
-        """完成宗门任务"""
-        player = await self.db.get_player_by_id(user_id)
-        if not player or player.sect_id == 0: return False, "❌ 你还未加入宗门！"
+        """完成宗门任务（v3.78.0：状态清空/贡献/资材单事务原子结算）"""
+        await self.db.begin_immediate()
+        try:
+            player = await self.db.get_player_by_id(user_id)
+            if not player or player.sect_id == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未加入宗门！"
 
-        user_cd = await self.db.ext.get_user_cd(user_id)
-        if not user_cd: return False, "❌ 你当前不在宗门任务中！"
+            user_cd = await self.db.ext.get_user_cd(user_id)
+            if not user_cd:
+                await self.db.conn.rollback()
+                return False, "❌ 你当前不在宗门任务中！"
+            if user_cd.type != UserStatus.SECT_TASK:
+                # 旁路封堵：此前任何非宗门任务状态调用完成指令都会被"顺手"置为空闲，
+                # 成为清除闭关/历练等状态的漏洞。现在只提示，不动状态。
+                await self.db.conn.rollback()
+                return False, f"❌ 你当前不在宗门任务中（当前状态：{UserStatus.get_name(user_cd.type)}）。"
 
-        if user_cd.type == UserStatus.SECT_TASK:
             now = int(time.time())
             if user_cd.scheduled_time and now < user_cd.scheduled_time:
+                await self.db.conn.rollback()
                 return False, f"❌ 宗门任务尚未完成！还需 {(user_cd.scheduled_time - now)//60} 分。"
 
-            # v3.25.5：先原子抢占结算权（原门禁先查后清，并发双交可双拿贡献与资材）
-            if not await self.db.ext.claim_user_free_if_type(user_id, UserStatus.SECT_TASK):
+            cursor = await self.db.conn.execute(
+                "UPDATE user_cd SET type = 0, create_time = ?, scheduled_time = 0, extra_data = '{}' "
+                "WHERE user_id = ? AND type = ?",
+                (now, user_id, UserStatus.SECT_TASK)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
                 return False, "❌ 你当前不在宗门任务中！"
 
             contribution_gain = random.randint(10, 30)
 
             # 演武场：宗门建筑，宗门任务奖励+10%/级
             arena_note = ""
-            try:
-                levels = self.get_buildings(sect) if (sect := await self.db.ext.get_sect_by_id(player.sect_id)) else {}
-                arena_lv = int(levels.get("演武场", 0))
-                if arena_lv > 0:
-                    contribution_gain = int(contribution_gain * (1 + 0.10 * arena_lv))
-                    arena_note = f"\n🏟️ 演武场 Lv.{arena_lv} 生效：奖励+{10 * arena_lv}%"
-            except Exception:
-                pass
+            sect = await self.db.ext.get_sect_by_id(player.sect_id)
+            if sect:
+                try:
+                    levels = self.get_buildings(sect)
+                    arena_lv = int(levels.get("演武场", 0))
+                    if arena_lv > 0:
+                        contribution_gain = int(contribution_gain * (1 + 0.10 * arena_lv))
+                        arena_note = f"\n🏟️ 演武场 Lv.{arena_lv} 生效：奖励+{10 * arena_lv}%"
+                except Exception:
+                    pass
 
-            # v3.25.5：贡献与资材改原子累加，不再整行覆写
             await self.db.conn.execute(
                 "UPDATE players SET sect_contribution = sect_contribution + ? WHERE user_id = ?",
                 (contribution_gain, user_id)
             )
-            await self.db.conn.commit()
-
             if sect:
-                await self.db.ext.update_sect_materials(player.sect_id, contribution_gain * 10, 1)
+                await self.db.conn.execute(
+                    "UPDATE sects SET sect_materials = sect_materials + ? WHERE sect_id = ?",
+                    (contribution_gain * 10, player.sect_id)
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
-            return True, f"✨ 宗门任务完成！\n获得贡献：{contribution_gain}\n宗门资材：+{contribution_gain * 10}{arena_note}"
-        else:
-            # 旁路封堵：此前任何非宗门任务状态调用完成指令都会被"顺手"置为空闲，
-            # 成为清除闭关/历练等状态的漏洞。现在只提示，不动状态。
-            return False, f"❌ 你当前不在宗门任务中（当前状态：{UserStatus.get_name(user_cd.type)}）。"
+        return True, f"✨ 宗门任务完成！\n获得贡献：{contribution_gain}\n宗门资材：+{contribution_gain * 10}{arena_note}"
 
     async def handle_owner_death(self, sect_id: int, dead_owner_id: str) -> Tuple[bool, str]:
-        """处理宗主死亡，自动传位或解散宗门"""
-        members = await self.db.ext.get_sect_members(sect_id)
-        remaining = [m for m in members if m.user_id != dead_owner_id]
-        
-        if not remaining:
-            await self.db.ext.delete_sect(sect_id)
-            return True, "宗门已解散"
-        
-        remaining.sort(key=lambda m: (m.sect_position, -m.sect_contribution))
-        new_owner = remaining[0]
-        
-        sect = await self.db.ext.get_sect_by_id(sect_id)
-        if sect:
-            sect.sect_owner = new_owner.user_id
-            await self.db.ext.update_sect(sect)
-            await self.db.ext.update_player_sect_info(new_owner.user_id, sect_id, 0)
-        
+        """处理宗主死亡，自动传位或解散宗门（v3.78.0：单事务原子完成）"""
+        await self.db.begin_immediate()
+        try:
+            members = await self.db.ext.get_sect_members(sect_id)
+            remaining = [m for m in members if m.user_id != dead_owner_id]
+
+            if not remaining:
+                await self.db.conn.execute("DELETE FROM sects WHERE sect_id = ?", (sect_id,))
+                await self.db.conn.commit()
+                return True, "宗门已解散"
+
+            remaining.sort(key=lambda m: (m.sect_position, -m.sect_contribution))
+            new_owner = remaining[0]
+
+            sect = await self.db.ext.get_sect_by_id(sect_id)
+            if sect:
+                await self.db.conn.execute(
+                    "UPDATE sects SET sect_owner = ? WHERE sect_id = ?",
+                    (new_owner.user_id, sect_id)
+                )
+                await self.db.conn.execute(
+                    "UPDATE players SET sect_position = 0 WHERE user_id = ? AND sect_id = ?",
+                    (new_owner.user_id, sect_id)
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
         return True, f"宗主之位已传给{new_owner.user_name or new_owner.user_id}"
 
     # ===== v6.6 宗门大比 =====
     async def start_sect_battle(self) -> Tuple[bool, str]:
-        """开启宗门大比"""
-        is_active = await self.db.ext.get_system_config("sect_battle_active")
-        if is_active == "1":
-            return False, "❌ 宗门大比正在进行中。"
-        await self.db.ext.set_system_config("sect_battle_active", "1")
+        """开启宗门大比（事务内检查并写入，防并发重复开启）"""
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            is_active = await self.db.ext.get_system_config("sect_battle_active")
+            if is_active == "1":
+                await self.db.conn.rollback()
+                return False, "❌ 宗门大比正在进行中。"
+            await self.db.ext.set_system_config("sect_battle_active", "1", commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, "⚔️ 宗门大比正式开启！所有修士可通过 /大比切磋 @某人 争夺荣誉！"
 
     async def end_sect_battle(self) -> Tuple[bool, str]:
-        """结束宗门大比并结算"""
-        is_active = await self.db.ext.get_system_config("sect_battle_active")
-        if is_active != "1":
-            return False, "❌ 当前没有进行中的大比。"
-        await self.db.ext.set_system_config("sect_battle_active", "0")
+        """结束宗门大比并结算（事务内检查并写入，防并发重复结束）"""
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            is_active = await self.db.ext.get_system_config("sect_battle_active")
+            if is_active != "1":
+                await self.db.conn.rollback()
+                return False, "❌ 当前没有进行中的大比。"
+            await self.db.ext.set_system_config("sect_battle_active", "0", commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, "🏁 宗门大比结束！天道压制解除，全服已恢复正常状态。"
+
 
     async def get_donate_ranking(self, player) -> str:
         """/宗门捐献榜 全服宗门周捐献排行"""
@@ -667,49 +728,68 @@ class SectManager:
         return "\n".join(lines)
 
     async def record_battle_result(self, user_id: str, is_winner: bool = True) -> str:
-        """记录大比结果，胜利者发称号，失败/平局发保底"""
-        player = await self.db.get_player_by_id(user_id)
-        if not player or player.sect_id == 0:
-            return ""
-        
+        """记录大比结果，胜利者发称号，失败/平局发保底（v3.78.0：胜场/称号/贡献/积分单事务）"""
+        await self.db.ext.ensure_system_config_table()
+        now = int(time.time())
         title_msg = ""
-        
-        if is_winner:
-            # ===== 胜者逻辑 =====
-            # v3.25.5：胜场计数改原子累加（原读-改-写并发丢计数）
-            win_key = f"sect_battle_wins_{user_id}"
-            current_wins = await self.db.ext.syscfg_adjust_number(win_key, 1)
+        await self.db.begin_immediate()
+        try:
+            player = await self.db.get_player_by_id(user_id)
+            if not player or player.sect_id == 0:
+                await self.db.conn.rollback()
+                return ""
 
-            # v3.57.2：统一走称号系统（事务内重读+落库），移除手写展示位称号与重复提示
-            try:
-                from .title_hooks import TitleHooks
-                grant_msg = await TitleHooks(self.db).bump_value(player, "sect_battle_win", current_wins)
-                if grant_msg:
-                    title_msg += grant_msg
-            except Exception as e:
-                logger.warning(f"大比称号写入图鉴失败: {e}")
-
-            # v3.25.5：贡献/宗门积分改原子累加（原读-改-写并发丢计数），不再整行覆写
-            await self.db.conn.execute(
-                "UPDATE players SET sect_contribution = sect_contribution + 100 WHERE user_id = ?",
-                (player.user_id,)
-            )
-            await self.db.conn.commit()
-            # 给宗门加积分
             score_key = f"sect_score_{player.sect_id}"
-            await self.db.ext.syscfg_adjust_number(score_key, 10)
+            if is_winner:
+                # ===== 胜者逻辑 =====
+                win_key = f"sect_battle_wins_{user_id}"
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, '1', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "value = CAST(CAST(system_config.value AS INTEGER) + 1 AS TEXT), updated_at = ?",
+                    (win_key, now, now)
+                )
+                async with self.db.conn.execute(
+                    "SELECT value FROM system_config WHERE key = ?", (win_key,)
+                ) as cur:
+                    row = await cur.fetchone()
+                current_wins = int(row[0]) if row and str(row[0]).lstrip('-').isdigit() else 1
 
-            return f"\n🏅 你为大比赢得一场胜利！宗门贡献+100，宗门积分+10。{title_msg}"
+                # v3.57.2：统一走称号系统（事务内重读+落库），移除手写展示位称号与重复提示
+                try:
+                    from .title_hooks import TitleHooks
+                    grant_msg = await TitleHooks(self.db).bump_value(player, "sect_battle_win", current_wins)
+                    if grant_msg:
+                        title_msg += grant_msg
+                except Exception as e:
+                    logger.warning(f"大比称号写入图鉴失败: {e}")
 
-        else:
+                await self.db.conn.execute(
+                    "UPDATE players SET sect_contribution = sect_contribution + 100 WHERE user_id = ?",
+                    (user_id,)
+                )
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, '10', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "value = CAST(CAST(system_config.value AS INTEGER) + 10 AS TEXT), updated_at = ?",
+                    (score_key, now, now)
+                )
+                await self.db.conn.commit()
+                return f"\n🏅 你为大比赢得一场胜利！宗门贡献+100，宗门积分+10。{title_msg}"
+
             # ===== 败者/平局保底逻辑 =====
-            # v3.25.5：贡献/宗门积分改原子累加，不再整行覆写
             await self.db.conn.execute(
                 "UPDATE players SET sect_contribution = sect_contribution + 20 WHERE user_id = ?",
-                (player.user_id,)
+                (user_id,)
+            )
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '2', ?) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value = CAST(CAST(system_config.value AS INTEGER) + 2 AS TEXT), updated_at = ?",
+                (score_key, now, now)
             )
             await self.db.conn.commit()
-            score_key = f"sect_score_{player.sect_id}"
-            await self.db.ext.syscfg_adjust_number(score_key, 2)
-
-            return "" # 败者不弹额外提示，避免刷屏
+            return ""  # 败者不弹额外提示，避免刷屏
+        except Exception:
+            await self.db.conn.rollback()
+            raise

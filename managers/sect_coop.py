@@ -24,11 +24,23 @@ class SectCoopManager:
             return
         week = time.strftime("%G-W%V")
         key = f"sect_coop_{player.sect_id}_{week}"
-        # v3.57.2：原子数值累加，避免多人并发时读-改-写丢分
-        await self.db.ext.syscfg_adjust_number(key, points)
-        # 个人贡献（用于宗门内展示）
         pkey = f"sect_coop_p_{player.sect_id}_{week}_{player.user_id}"
-        await self.db.ext.syscfg_adjust_number(pkey, points)
+        # v3.78.0：宗门分与个人分合并为单事务原子累加
+        await self.db.ext.ensure_system_config_table()
+        now = int(time.time())
+        await self.db.begin_immediate()
+        try:
+            for cfg_key in (key, pkey):
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "value = CAST(CAST(system_config.value AS INTEGER) + ? AS TEXT), updated_at = ?",
+                    (cfg_key, str(points), now, points, now)
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
     async def weekly_board(self, player: Player) -> str:
         """宗门协作周榜（全服宗门排名 + 本宗成员贡献）"""

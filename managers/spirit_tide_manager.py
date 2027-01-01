@@ -44,18 +44,34 @@ class SpiritTideManager:
             return 0
 
     async def maybe_start(self) -> str:
-        """主控定时调用：判定是否开启灵潮。返回广播文案（空=无事发生）"""
+        """主控定时调用：判定是否开启灵潮。返回广播文案（空=无事发生）
+        v3.78.0：时段判定占位与灵潮开启写入合并为单事务，避免占位成功但开启失败的窗口。"""
         now = int(time.time())
-        if await self.is_active():
-            return ""
         slot = now // self.SLOT_SECONDS
-        # CAS 抢占本时段判定权（多实例/重复触发只掷一次）
-        claimed = await self.db.ext.syscfg_cas(f"{self.ROLL_PREFIX}{slot}", "1", None)
-        if not claimed:
-            return ""
-        if random.random() >= self.CHANCE:
-            return ""
-        await self.db.ext.set_system_config(self.UNTIL_KEY, str(now + self.DURATION))
+        roll_key = f"{self.ROLL_PREFIX}{slot}"
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            until = await self.db.ext.get_system_config(self.UNTIL_KEY)
+            try:
+                if until and int(time.time()) < int(until):
+                    await self.db.conn.rollback()
+                    return ""
+            except (TypeError, ValueError):
+                pass
+            if await self.db.ext.get_system_config(roll_key):
+                await self.db.conn.rollback()
+                return ""
+            if random.random() >= self.CHANCE:
+                await self.db.ext.set_system_config(roll_key, "1", commit=False)
+                await self.db.conn.commit()
+                return ""
+            await self.db.ext.set_system_config(roll_key, "1", commit=False)
+            await self.db.ext.set_system_config(self.UNTIL_KEY, str(now + self.DURATION), commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         logger.info(f"[灵潮] 灵潮开启，持续 {self.DURATION // 60} 分钟")
         return (
             "🌌【天地异象】灵潮汹涌而至！\n"
