@@ -84,7 +84,8 @@ class RobberyManager:
         )
 
     async def _consume_item_in_tx(self, attacker: Player, item_name: str, count: int = 1) -> bool:
-        """事务内扣除储物戒物品并校验返回值（兼容测试用简化储物戒桩）"""
+        """事务内扣除储物戒物品并校验返回值（兼容测试用简化储物戒桩）
+        v3.92.0：只写 DB，不修改调用方对象；事务提交成功后再由调用方同步。"""
         fresh = await self.db.get_player_by_id(attacker.user_id)
         if not fresh:
             return False
@@ -99,8 +100,19 @@ class RobberyManager:
         await self.db.update_player_fields(
             fresh.user_id, storage_ring_items=fresh.storage_ring_items, commit=False
         )
-        attacker.set_storage_ring_items(fresh.get_storage_ring_items())
         return True
+
+    async def _sync_attacker(self, attacker: Player):
+        """提交成功后把最新余额/功德/储物戒同步回调用方对象"""
+        fresh = await self.db.get_player_by_id(attacker.user_id)
+        if not fresh:
+            return
+        attacker.gold = fresh.gold
+        attacker.karma = fresh.karma
+        try:
+            attacker.set_storage_ring_items(fresh.get_storage_ring_items())
+        except Exception:
+            pass
 
     async def rob_player(self, attacker: Player, target_id: str) -> Tuple[bool, str, bool]:
         """发起掠夺"""
@@ -109,28 +121,36 @@ class RobberyManager:
         if attacker.user_id == target_id:
             return False, "❌ 不能偷自己。", False
 
-        target = await self.db.get_player_by_id(target_id)
-        if not target:
-            return False, "❌ 对方不存在或未踏入修仙之路。", False
-
-        # 检查防守方护盾
-        if target.shield_expire_time > now:
-            remain_h = (target.shield_expire_time - now) // 3600
-            return False, f"❌ 对方开启了护府大阵，你被阵法反噬弹飞了！（剩余 {remain_h} 小时）", False
-
-        # 检查进攻方道具（事务内还会再次校验实际扣除结果）
-        if not self.storage_ring_mgr.has_item(attacker, "迷神香", 1):
-            return False, "❌ 潜入失败：你的储物戒里没有【迷神香】。", False
-
-        # 成功率判定：受双方境界差影响
-        success_rate = 0.6
-        if target.level_index > attacker.level_index:
-            success_rate -= (target.level_index - attacker.level_index) * 0.05
-        success_rate = max(0.1, min(0.9, success_rate))
-
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            # v3.92.0：事务内重读双方最新数据（护盾/境界/道具），防并发护盾与过期快照绕过
+            fresh_attacker = await self.db.get_player_by_id(attacker.user_id)
+            if not fresh_attacker:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。", False
+            target = await self.db.get_player_by_id(target_id)
+            if not target:
+                await self.db.conn.rollback()
+                return False, "❌ 对方不存在或未踏入修仙之路。", False
+
+            # 检查防守方最新护盾
+            if target.shield_expire_time > now:
+                remain_h = (target.shield_expire_time - now) // 3600
+                await self.db.conn.rollback()
+                return False, f"❌ 对方开启了护府大阵，你被阵法反噬弹飞了！（剩余 {remain_h} 小时）", False
+
+            # 检查进攻方最新道具（事务内还会再次校验实际扣除结果）
+            if not self.storage_ring_mgr.has_item(fresh_attacker, "迷神香", 1):
+                await self.db.conn.rollback()
+                return False, "❌ 潜入失败：你的储物戒里没有【迷神香】。", False
+
+            # 成功率判定：受双方最新境界差影响
+            success_rate = 0.6
+            if target.level_index > fresh_attacker.level_index:
+                success_rate -= (target.level_index - fresh_attacker.level_index) * 0.05
+            success_rate = max(0.1, min(0.9, success_rate))
+
             # 事务内重读目标洞天，确保并发偷窃基于同一最新时间戳结算
             async with self.db.conn.execute(
                 "SELECT gold_per_hour, last_collect_time FROM blessed_lands WHERE user_id = ?",
@@ -183,10 +203,7 @@ class RobberyManager:
                     (rob_amount, attacker.user_id),
                 )
                 await self.db.conn.commit()
-                fresh_attacker = await self.db.get_player_by_id(attacker.user_id)
-                if fresh_attacker:
-                    attacker.gold = fresh_attacker.gold
-                    attacker.karma = fresh_attacker.karma
+                await self._sync_attacker(attacker)
                 try:
                     from .weekly_report_manager import WeeklyReportManager
                     await WeeklyReportManager(self.db).record_rob(attacker.user_id)
@@ -199,6 +216,7 @@ class RobberyManager:
             else:
                 # 偷窃失败（挂树上）：迷神香照常消耗并提交
                 await self.db.conn.commit()
+                await self._sync_attacker(attacker)
                 try:
                     from .weekly_report_manager import WeeklyReportManager
                     await WeeklyReportManager(self.db).record_rob(attacker.user_id)

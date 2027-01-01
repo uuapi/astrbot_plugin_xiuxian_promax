@@ -79,25 +79,42 @@ class TribulationBetManager:
 
         v3.23.0 重设计（密封信封模型）：突破结果在开池时**封存**进奖池（不下发给任何玩家），
         下注窗口 5 分钟，到期由主控定时 tick() 揭晓开奖——保证玩家下注时结果未公开。
+        v3.92.0：开池改为单事务读-判-写，防并发突破互相覆盖奖池/重复开池。
         返回 True 表示奖池已开启；境界不足或已开池返回 False。
         """
         try:
             if player is None or player.level_index < TRIB_LEVEL:
                 return False
-            existing = await self._load_pool(player.user_id)
-            if existing and existing.get("open"):
-                return False
-            pool = {
-                "open": True,
-                "success_rate": float(success_rate),
-                "open_ts": time.time(),
-                "end_ts": time.time() + 300,   # 5 分钟下注窗口
-                "sealed_success": bool(actual_success) if actual_success is not None else None,
-                "target_name": player.user_name or player.user_id[:8],
-                "bets": {},
-            }
-            await self._save_pool(player.user_id, pool)
-            return True
+            await self.db.ext.ensure_system_config_table()
+            key = self._pool_key(player.user_id)
+            await self.db.begin_immediate()
+            try:
+                raw = await self.db.ext.get_system_config(key)
+                try:
+                    existing = json.loads(raw) if raw else None
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    existing = None
+                if isinstance(existing, dict) and existing.get("open"):
+                    await self.db.conn.rollback()
+                    return False
+                now = time.time()
+                pool = {
+                    "open": True,
+                    "success_rate": float(success_rate),
+                    "open_ts": now,
+                    "end_ts": now + 300,   # 5 分钟下注窗口
+                    "sealed_success": bool(actual_success) if actual_success is not None else None,
+                    "target_name": player.user_name or player.user_id[:8],
+                    "bets": {},
+                }
+                await self.db.ext.set_system_config(
+                    key, json.dumps(pool, ensure_ascii=False), commit=False
+                )
+                await self.db.conn.commit()
+                return True
+            except Exception:
+                await self.db.conn.rollback()
+                raise
         except Exception as e:
             logger.warning(f"[tribbet] open_pool 异常: {e}")
             return False

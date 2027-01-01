@@ -241,6 +241,7 @@ class BountyManager:
         now = int(time.time())
         time_limit = cached.get("time_limit", template.get("time_limit", 3600))
 
+        await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
             active = await self.db.ext.get_active_bounty(player.user_id)

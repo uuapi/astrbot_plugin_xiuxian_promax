@@ -115,14 +115,6 @@ class WorldBossManager:
 
         # 0. 境界门槛：境界3（炼气四层）以上才能参与，防小号白嫖全服奖励
         MIN_BOSS_LEVEL = 3
-        if player.level_index < MIN_BOSS_LEVEL:
-            return False, (
-                f"❌ 境界不足，无法参与讨伐！\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"挑战世界Boss需要达到境界等级 {MIN_BOSS_LEVEL}\n"
-                f"你当前境界等级：{player.level_index}（还差 {MIN_BOSS_LEVEL - player.level_index} 级）\n"
-                f"💡 通过 /闭关 /历练 提升修为后 /突破 提高境界"
-            )
 
         # 1-4. 事务内完成 Boss 状态校验、次数/冷却检查、扣血与伤害记录
         # （原实现在事务外读取 Boss 与个人记录：并发首击会各自 INSERT 同一玩家记录，
@@ -133,6 +125,21 @@ class WorldBossManager:
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            # v3.92.0：事务内重读玩家最新境界/属性，防止过期快照绕过门槛或算错伤害
+            fresh_player = await self.db.get_player_by_id(player.user_id)
+            if not fresh_player:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            if fresh_player.level_index < MIN_BOSS_LEVEL:
+                await self.db.conn.rollback()
+                return False, (
+                    f"❌ 境界不足，无法参与讨伐！\n"
+                    f"━━━━━━━━━━━━━━━\n"
+                    f"挑战世界Boss需要达到境界等级 {MIN_BOSS_LEVEL}\n"
+                    f"你当前境界等级：{fresh_player.level_index}（还差 {MIN_BOSS_LEVEL - fresh_player.level_index} 级）\n"
+                    f"💡 通过 /闭关 /历练 提升修为后 /突破 提高境界"
+                )
+
             async with self.db.conn.execute(
                 "SELECT * FROM world_boss WHERE status = 1"
             ) as cursor:
@@ -170,10 +177,11 @@ class WorldBossManager:
 
             # 实时计算攻击力，防止面板未刷新导致的伤害异常
             realtime_atk = cm.calculate_atk(
-                player.experience, player.atkpractice, 0,
-                player.physical_damage, player.magic_damage, player.cultivation_type
+                fresh_player.experience, fresh_player.atkpractice, 0,
+                fresh_player.physical_damage, fresh_player.magic_damage,
+                fresh_player.cultivation_type
             )
-            base_damage = int(realtime_atk * 100 + player.experience * 0.1)
+            base_damage = int(realtime_atk * 100 + fresh_player.experience * 0.1)
             max_hp = max(1, int(boss.get("max_hp") or 0))
             damage_percent = min(25.0, (base_damage / max_hp) * 100)
             final_damage = int(max_hp * (damage_percent / 100))
