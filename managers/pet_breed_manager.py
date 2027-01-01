@@ -333,6 +333,10 @@ class PetBreedManager:
         day = time.strftime("%Y%m%d", time.localtime(now))
         await self.db.begin_immediate()
         try:
+            target_fresh = await self.db.get_player_by_id(target_uid)
+            if target_fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             raw = await self._get_raw(self._req_key(target_uid))
             reqs = self._parse_reqs(raw)
             cleaned = self._clean_reqs(reqs, now)

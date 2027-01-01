@@ -44,6 +44,9 @@ class EscortManager:
     async def start_escort(self, player: Player) -> Tuple[bool, str, Dict]:
         """接镖：进入押镖状态，期间奖励随时间增长，但可被劫"""
         user_id = player.user_id
+        fresh_player = await self.db.get_player_by_id(user_id)
+        if fresh_player is None:
+            return False, "❌ 玩家数据不存在，请重新踏入仙途。", {}
 
         # 接单冷却（10分钟）：防止完成即接无限刷
         cd_key = f"escort_cd_{user_id}"
@@ -53,11 +56,11 @@ class EscortManager:
             remain = int(cd_val) - now0
             return False, f"❌ 镖行趟次刚结束，请 {remain // 60} 分 {remain % 60} 秒后再接新镖。", {}
 
-        if player.level_index < self.MIN_LEVEL:
+        if int(fresh_player.level_index or 0) < self.MIN_LEVEL:
             return False, f"❌ 押镖需要达到境界等级 {self.MIN_LEVEL}（练气后期）。", {}
 
         # 镖银与修为按境界浮动（v3.18.4 数值平衡：押镖收益对历练的风险溢价压缩到合理区间）
-        base = 2000 + player.level_index * 500
+        base = 2000 + int(fresh_player.level_index or 0) * 500
         escort_bonus = await self._companion_bonus(user_id, "escort")
         if escort_bonus > 0:
             base = int(base * (1 + escort_bonus))
@@ -193,6 +196,10 @@ class EscortManager:
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             user_cd = await self.db.ext.get_user_cd(player.user_id)
             if not user_cd or user_cd.type != UserStatus.DELIVERING:
                 await self.db.conn.rollback()

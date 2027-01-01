@@ -527,6 +527,10 @@ class TeamRiftManager:
         now = int(time.time())
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             team_id = await self._get_raw(self._of_key(uid))
             if not team_id:
                 await self.db.conn.rollback()
@@ -579,6 +583,10 @@ class TeamRiftManager:
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             team_id = await self._get_raw(self._of_key(uid))
             if not team_id:
                 await self.db.conn.rollback()

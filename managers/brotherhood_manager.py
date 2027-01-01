@@ -376,6 +376,10 @@ class BrotherhoodManager:
 
             await self.db.begin_immediate()
             try:
+                fresh_player = await self.db.get_player_by_id(uid)
+                if fresh_player is None:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 bh_id = await self._get(f"{self.OF_PREFIX}{uid}")
                 if not bh_id:
                     await self.db.conn.rollback()
@@ -451,6 +455,10 @@ class BrotherhoodManager:
 
             await self.db.begin_immediate()
             try:
+                fresh_player = await self.db.get_player_by_id(uid)
+                if fresh_player is None:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 fresh = self._parse(await self._get(f"{self.DATA_PREFIX}{bh_id}"))
                 if not fresh:
                     await self.db.conn.rollback()

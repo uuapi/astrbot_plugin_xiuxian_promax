@@ -70,12 +70,19 @@ class DemonInvasionManager:
 
             demon_list_str = await self.db.ext.get_system_config("demon_invasion_list")
             try:
-                demon_ids = json.loads(demon_list_str) if demon_list_str else []
-                if not isinstance(demon_ids, list):
-                    demon_ids = []
+                raw_demon_ids = json.loads(demon_list_str) if demon_list_str else []
+                if not isinstance(raw_demon_ids, list):
+                    raw_demon_ids = []
             except (json.JSONDecodeError, TypeError):
-                demon_ids = []
+                raw_demon_ids = []
             await self.db.ext.set_system_config("demon_invasion_list", "[]", commit=False)
+
+            demon_ids = []
+            for uid in raw_demon_ids:
+                if not uid:
+                    continue
+                if await self.db.get_player_by_id(uid):
+                    demon_ids.append(uid)
 
             if demon_ids:
                 # v3.25.5：批量原子发放（原逐玩家整行回写，并发下会覆盖且性能差）
@@ -88,13 +95,17 @@ class DemonInvasionManager:
                     f"UPDATE players SET gold = gold + 5000 WHERE user_id NOT IN ({placeholders})",
                     tuple(demon_ids)
                 )
+            elif raw_demon_ids:
+                await self.db.conn.execute("UPDATE players SET gold = gold + 5000")
             await self.db.conn.commit()
         except Exception:
             await self.db.conn.rollback()
             raise
 
-        if not demon_ids:
+        if not raw_demon_ids:
             return True, "天魔入侵已结束。"
+        if not demon_ids:
+            return True, "🌑 天魔入侵结束！天魔已不在，全服正道修士获得 5000 灵石安慰奖。"
         return True, f"🌑 天魔入侵结束！天魔潜伏成功（共 {len(demon_ids)} 人），每人获得丰厚奖励。\n全服正道修士获得 5000 灵石安慰奖。"
 
     async def _sync_caller(self, player: Player) -> None:
