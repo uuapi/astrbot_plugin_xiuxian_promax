@@ -8,16 +8,16 @@
 
 <br>
 
-<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/releases"><img src="https://img.shields.io/badge/Version-v3.66.0-D4AF37?style=flat-square&labelColor=1a1a2e" alt="Version"/></a>
+<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/releases"><img src="https://img.shields.io/badge/Version-v3.67.0-D4AF37?style=flat-square&labelColor=1a1a2e" alt="Version"/></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python"/></a>
 <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-3.4+-FF6B35?style=flat-square" alt="AstrBot"/></a>
-<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/actions"><img src="https://img.shields.io/badge/Tests-356%20Passing-2EA043?style=flat-square&logo=githubactions&logoColor=white" alt="Tests"/></a>
+<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/actions"><img src="https://img.shields.io/badge/Tests-361%20Passing-2EA043?style=flat-square&logo=githubactions&logoColor=white" alt="Tests"/></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-1F6FEB?style=flat-square" alt="License"/></a>
 <a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/stargazers"><img src="https://img.shields.io/github/stars/uuapi/astrbot_plugin_xiuxian_promax?style=flat-square&color=gold" alt="Stars"/></a>
 
 <br>
 
-**292 指令** · **52 管理器** · **35+ 玩法系统** · **356 项自动化测试** · **并发加固**
+**292 指令** · **52 管理器** · **35+ 玩法系统** · **361 项自动化测试** · **并发加固**
 
 [功能特色](#-功能特色) · [快速上手](#-快速上手) · [指令大全](#-指令大全) · [架构设计](#-架构设计) · [测试](#-测试) · [版本历程](#-版本历程) · [配置](#%EF%B8%8F-配置) · [贡献](#-贡献)
 
@@ -385,7 +385,7 @@ astrbot_plugin_xiuxian_promax/
 │
 ├── config/                        # 游戏数值配置（17 个 JSON）
 ├── resources/                     # 图片资源（字体+背景）
-├── tests/                         # 测试套件（356 项，含指令 E2E）
+├── tests/                         # 测试套件（361 项，含指令 E2E）
 └── scripts/                       # 开发脚本
 ```
 
@@ -426,7 +426,7 @@ astrbot_plugin_xiuxian_promax/
 | 编译（164 个 .py） | ✅ 0 错误 |
 | AST 语法检查 | ✅ ALL SYNTAX OK |
 | 静态 12 类规则 | ✅ 0 残留 |
-| 单元 + 集成 + 并发回归 + 指令 E2E | ✅ **356/356 OK** |
+| 单元 + 集成 + 并发回归 + 指令 E2E | ✅ **361/361 OK** |
 | 指令覆盖 | ✅ 292 条 · 缺失 0 |
 | 导入烟测（30 模块） | ✅ 30/30 |
 
@@ -466,6 +466,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 | `test_new_gameplay_v3_64_0.py` | 4 | 求购/觉醒/心魔快照修复 · 丹药图鉴分类补齐 |
 | `test_new_gameplay_v3_65_0.py` | 5 | 旧玩法结算快照修复 · 云游商人真实物品池 |
 | `test_new_gameplay_v3_66_0.py` | 7 | 银行/贷款事务与快照 · 押镖/劫镖/潜入结算加固 |
+| `test_new_gameplay_v3_67_0.py` | 5 | 灵田/洞天事务快照 · 产出公式与面板对齐 |
 
 测试环境：**真实临时 SQLite 数据库**（migration v30 全量建表），
 验证完整业务闭环而非 mock。覆盖单元/集成/边界/并发四种测试类型。
@@ -527,7 +528,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 ## 📋 版本历程
 
 <details open>
-<summary><b>📖 53 个版本迭代 · 35+ 玩法系统</b></summary>
+<summary><b>📖 54 个版本迭代 · 35+ 玩法系统</b></summary>
 
 | 版本 | 主题 | 新增系统 |
 |:---|:---|:---|
@@ -584,6 +585,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 | **v3.64.0** | 🔧 玩法深化与修正（第二批） | **求购订单簿**：发布/接单/取消三处玩家快照改为使用事务内最新余额（此前过期 player.gold 会导致命令回复/调用方看到错误余额）；**灵兽觉醒**：觉醒快照使用事务内最新灵石，面板新增「繁育资质 + 觉醒合计全属性加成」显示；**心魔挑战**：战败/平局修为惩罚改为读取 DB 最新修为计算（此前用调用方过期 experience 可能少扣/错扣）；**丹药图鉴**：补齐 items.json 中 452 种「其他丹药」分类展示，分类并集与 651 种目录完全一致，图鉴收集不再出现“总数 651 但分类只有 199”的割裂；无表结构变更；新增 4 项回归测试（累计 344 项） |
 | **v3.65.0** | 🔧 玩法深化与修正（第三批） | **旧玩法结算快照**：宗门捐献、宗门产业投资、灵根洗髓、灵兽喂养、解除结契、洞天购买/装修/进阶、登仙台捐献、灵眼收取、灵脉战进攻统一改用事务内最新 player 快照，避免调用方过期灵石/修为导致错扣、错误提示或内存对象回退；登仙台余额不足提示显示最新余额；**云游商人**：幽灵货品「灵草」「血灵草」替换为真实配置物品「护体符」(8000)/「迷神香」(6000)，购买成功后同步最新余额到 player.gold；无表结构变更；新增 5 项回归测试（累计 349 项） |
 | **v3.66.0** | 🔧 玩法深化与修正（第四批） | **银行**：取款先结转待领复利并推进计息起点（此前取款会吞掉已产生的复利），存款上限校验计入结转利息，存取/放款/还款均同步调用方最新余额；**突破贷款**：自动还款改为单事务内重读最新余额/气血，余额不足按最新值清空灵石并减半气血、标记逾期并记流水（此前用过期快照直接 gold=0 可能覆盖并发入账）；**押镖**：完成结算改为单事务（奖励/功德/冷却/状态一次落库），劫镖胜负与目标扣银/劫镖方入账同事务并同步最新余额；**护府大阵/潜入**：开盾扣令与写护盾单事务化，潜入成功同步调用方灵石/业力；无表结构变更；新增 7 项回归测试（累计 356 项） |
+| **v3.67.0** | 🔧 玩法深化与修正（第五批） | **灵田**：开垦/施肥/升级改为事务内条件扣款并同步调用方灵石（此前过期低余额预检会误拒，扣款后对象余额不回写）；收获在事务内读取最新护盾状态并同步灵石/修为/储物戒；杂交失败补偿同步最新余额；**洞天**：收取改为单事务内重读洞天与玩家最新修为/护盾状态，按灵泉假山与护府大阵口径结算并同步调用方；洞天面板「待收取」补齐修为、家具与护盾修正，与实收一致；洞天升级同步最新灵石；无表结构变更；新增 5 项回归测试（累计 361 项） |
 
 </details>
 
@@ -600,7 +602,7 @@ cd astrbot_plugin_xiuxian_promax
 pip install ruff pyflakes
 
 # 提交前必须通过
-python -m unittest discover -s tests         # 356 项测试
+python -m unittest discover -s tests         # 361 项测试
 python scripts/check_syntax.py               # 语法检查
 ruff check . --select F821,F823,F401,F841,B007,E722  # Lint
 python scripts/_final_check.py               # 指令覆盖审计

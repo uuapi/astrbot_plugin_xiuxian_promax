@@ -72,10 +72,8 @@ class BlessedLandManager:
             return False, f"❌ 你的洞天已经放置了【{name}】。"
 
         price = config["price"]
-        if player.gold < price:
-            return False, f"❌ 灵石不足！【{name}】需要 {price:,} 灵石。"
 
-        # v3.56.0 修复：扣款与写家具放进同一事务并在事务内重读最新家具列表
+        # 扣款与写家具放进同一事务并在事务内重读最新家具列表
         # （原实现先扣款、后整段覆写家具列表，并发可重复购买同一家具或丢失对方的购买）
         fresh = None
         await self.db.begin_immediate()
@@ -134,11 +132,8 @@ class BlessedLandManager:
         
         land_config = BLESSED_LANDS[land_type]
         price = land_config["price"]
-        
-        if player.gold < price:
-            return False, f"❌ 灵石不足！购买{land_config['name']}需要 {price:,} 灵石。"
 
-        # v3.56.0 修复：扣款与 INSERT 放进同一事务（原实现先占坑提交再扣款，且失败回滚依赖
+        # 扣款与 INSERT 放进同一事务（原实现先占坑提交再扣款，且失败回滚依赖
         # 后续 DELETE；并发购买/中途异常都可能留下无主洞天或白扣灵石）
         fresh = None
         await self.db.begin_immediate()
@@ -211,11 +206,8 @@ class BlessedLandManager:
             5: 10000   # 洞天福地
         }
         upgrade_cost = level_cost_map.get(land_type, 1000)
-        
-        if player.gold < upgrade_cost:
-            return False, f"❌ 灵石不足！升级需要 {upgrade_cost:,} 灵石。"
 
-        # v3.56.0 修复：事务内重读洞天等级并条件扣款 + 按旧等级更新
+        # 事务内重读洞天等级并条件扣款 + 按旧等级更新
         # （原实现扣款与更新分离，并发升级会重复扣款只升一级或整行覆盖）
         await self.db.begin_immediate()
         try:
@@ -230,13 +222,17 @@ class BlessedLandManager:
                 await self.db.conn.rollback()
                 return False, f"❌ 你的{land['land_name']}已达最高等级 {config['max_level']}！"
             upgrade_cost = level_cost_map.get(land_type, 1000)
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             cursor = await self.db.conn.execute(
                 "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                 (upgrade_cost, player.user_id, upgrade_cost)
             )
             if cursor.rowcount == 0:
                 await self.db.conn.rollback()
-                return False, f"❌ 灵石不足！升级需要 {upgrade_cost:,} 灵石。"
+                return False, f"❌ 灵石不足！升级需要 {upgrade_cost:,} 灵石（当前持有 {fresh.gold:,}）。"
 
             new_level = current_level + 1
             new_exp_bonus = config["exp_bonus"] * (1 + new_level * 0.1)
@@ -252,10 +248,11 @@ class BlessedLandManager:
                 await self.db.conn.rollback()
                 return False, "❌ 洞天升级冲突，请重试。"
             await self.db.conn.commit()
+            player.gold = max(0, int(fresh.gold or 0) - upgrade_cost)
         except Exception:
             await self.db.conn.rollback()
             raise
-        
+
         return True, (
             f"🎉 {land['land_name']}升级到 Lv.{new_level}！\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -265,59 +262,66 @@ class BlessedLandManager:
         )
     
     async def collect_income(self, player: Player) -> Tuple[bool, str]:
-        """收取洞天产出"""
-        land = await self.get_user_blessed_land(player.user_id)
-        if not land:
-            return False, "❌ 你还没有洞天！"
-        
-        last_collect = land["last_collect_time"]
+        """收取洞天产出（事务内重读洞天/玩家最新修为与护盾状态，防过期快照）"""
+        caller = player
         now = int(time.time())
-        hours_passed = (now - last_collect) / 3600
-        
-        if hours_passed < 1:
-            remaining = int(3600 - (now - last_collect))
-            minutes = remaining // 60
-            return False, f"❌ 收取冷却中，还需 {minutes} 分钟。"
-        
-        # 计算产出（最多24小时；灵泉假山使灵石产出+10%）
-        hours = min(24, int(hours_passed))
-        gold_income = land["gold_per_hour"] * hours
-        if self.has_furniture(land, "灵泉假山"):
-            gold_income = int(gold_income * 1.10)
-        
-        # 计算修为收益，并限制上限防止高修为玩家收益无限增长
-        land_type = land["land_type"]
-        config = BLESSED_LANDS.get(land_type, BLESSED_LANDS[1])
-        max_exp_per_hour = config.get("max_exp_per_hour", 5000)
-        exp_income = int(player.experience * land["exp_bonus"] * hours)
-        exp_income = min(exp_income, max_exp_per_hour * hours)
-
-        # v3.57.1：护府大阵文案承诺"洞天福地与灵田产出降低 20%"，此前未实现
-        shield_active = int(getattr(player, "shield_expire_time", 0) or 0) > now
-        if shield_active:
-            gold_income = int(gold_income * 0.8)
-            exp_income = int(exp_income * 0.8)
-
-        # v3.56.0 修复：占用收取权与发放奖励放进同一事务（原实现先提交收取权再发奖，
-        # 发奖失败则产出永久丢失）
         await self.db.begin_immediate()
         try:
+            land = await self.get_user_blessed_land(caller.user_id)
+            if not land:
+                await self.db.conn.rollback()
+                return False, "❌ 你还没有洞天！"
+
+            last_collect = int(land["last_collect_time"] or 0)
+            hours_passed = (now - last_collect) / 3600
+            if hours_passed < 1:
+                remaining = max(0, int(3600 - (now - last_collect)))
+                minutes = max(1, (remaining + 59) // 60)
+                await self.db.conn.rollback()
+                return False, f"❌ 收取冷却中，还需 {minutes} 分钟。"
+
+            fresh = await self.db.get_player_by_id(caller.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+
+            # 计算产出（最多24小时；灵泉假山使灵石产出+10%）
+            hours = min(24, int(hours_passed))
+            gold_income = int(land["gold_per_hour"]) * hours
+            if self.has_furniture(land, "灵泉假山"):
+                gold_income = int(gold_income * 1.10)
+
+            # 计算修为收益：使用事务内最新修为并限制每小时上限
+            land_type = land["land_type"]
+            config = BLESSED_LANDS.get(land_type, BLESSED_LANDS[1])
+            max_exp_per_hour = config.get("max_exp_per_hour", 5000)
+            exp_income = int(int(fresh.experience or 0) * float(land["exp_bonus"]) * hours)
+            exp_income = min(exp_income, max_exp_per_hour * hours)
+
+            shield_active = int(getattr(fresh, "shield_expire_time", 0) or 0) > now
+            if shield_active:
+                gold_income = int(gold_income * 0.8)
+                exp_income = int(exp_income * 0.8)
+
             cursor = await self.db.conn.execute(
                 "UPDATE blessed_lands SET last_collect_time = ? WHERE user_id = ? AND last_collect_time = ?",
-                (now, player.user_id, last_collect)
+                (now, caller.user_id, last_collect)
             )
             if cursor.rowcount == 0:
                 await self.db.conn.rollback()
                 return False, "❌ 收取失败：产出可能刚被领取过，请稍后再试。"
-            await self.db.add_player_gold(player.user_id, gold_income, commit=False)
-            await self.db.add_player_exp(player.user_id, exp_income, commit=False)
+            await self.db.add_player_gold(caller.user_id, gold_income, commit=False)
+            await self.db.add_player_exp(caller.user_id, exp_income, commit=False)
             await self.db.conn.commit()
         except Exception:
             await self.db.conn.rollback()
             raise
-        player.gold += gold_income
-        player.experience += exp_income
-        
+
+        fresh_after = await self.db.get_player_by_id(caller.user_id)
+        if fresh_after:
+            caller.gold = fresh_after.gold
+            caller.experience = fresh_after.experience
+
         return True, (
             f"✅ 洞天收取成功！\n"
             f"━━━━━━━━━━━━━━━\n"
@@ -326,7 +330,7 @@ class BlessedLandManager:
             f"获得修为：+{exp_income:,}\n"
             + ("🛡️ 护府大阵生效：洞天与灵田产出降低 20%\n" if shield_active else "")
             + f"━━━━━━━━━━━━━━━\n"
-            f"当前灵石：{player.gold:,}"
+            f"当前灵石：{caller.gold:,}"
         )
     
     async def advance_blessed_land(self, player: Player, target_type: int) -> Tuple[bool, str]:
@@ -358,9 +362,6 @@ class BlessedLandManager:
         # 计算进阶成本：新洞天价格 × 0.3（v3.25.5 修复：原代码实收全价，与注释设计意图不符）
         target_config = BLESSED_LANDS[target_type]
         advance_cost = int(target_config["price"] * 0.3)
-
-        if player.gold < advance_cost:
-            return False, f"❌ 灵石不足！进阶需要 {advance_cost:,} 灵石。"
 
         # 取消等级保留，每次进阶后从1级开始
         initial_level = 1
@@ -447,12 +448,25 @@ class BlessedLandManager:
             )
         
         now = int(time.time())
-        hours_since = (now - land["last_collect_time"]) / 3600
-        pending_gold = int(min(24, hours_since) * land["gold_per_hour"])
+        fresh = await self.db.get_player_by_id(user_id)
+        hours_since = max(0.0, (now - land["last_collect_time"]) / 3600)
+        hours = min(24, int(hours_since))
+        pending_gold = int(land["gold_per_hour"]) * hours
+        if self.has_furniture(land, "灵泉假山"):
+            pending_gold = int(pending_gold * 1.10)
+        current_config = BLESSED_LANDS.get(land["land_type"], BLESSED_LANDS[1])
+        max_exp_per_hour = current_config.get("max_exp_per_hour", 5000)
+        pending_exp = 0
+        if fresh:
+            pending_exp = int(int(fresh.experience or 0) * float(land["exp_bonus"]) * hours)
+            pending_exp = min(pending_exp, max_exp_per_hour * hours)
+        shield_active = bool(fresh and int(getattr(fresh, "shield_expire_time", 0) or 0) > now)
+        if shield_active:
+            pending_gold = int(pending_gold * 0.8)
+            pending_exp = int(pending_exp * 0.8)
         furniture = land.get("furniture_list") or []
 
         # 检查是否可以进阶
-        current_config = BLESSED_LANDS[land["land_type"]]
         can_advance = land["level"] >= current_config["max_level"] and land["land_type"] < 5
         advance_hint = "\n💡 已达满级，可使用 /进阶洞天 <类型> 提升洞天品质" if can_advance else ""
 
@@ -466,8 +480,9 @@ class BlessedLandManager:
             f"修炼加成：+{land['exp_bonus']:.1%}\n"
             f"每小时产出：{land['gold_per_hour']} 灵石\n"
             f"━━━━━━━━━━━━━━━\n"
-            f"待收取：约 {pending_gold:,} 灵石"
-            f"{furniture_lines}\n"
+            f"待收取（{hours}小时）：约 {pending_gold:,} 灵石 + {pending_exp:,} 修为"
+            + ("\n🛡️ 护府大阵生效：产出降低 20%" if shield_active else "")
+            + f"{furniture_lines}\n"
             f"━━━━━━━━━━━━━━━\n"
             f"💡 /升级洞天 | /洞天收取 | /洞天装修 <家具名>{advance_hint}"
         )

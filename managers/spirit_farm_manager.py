@@ -113,24 +113,25 @@ class SpiritFarmManager:
         existing = await self.get_user_farm(player.user_id)
         if existing:
             return False, "❌ 你已经拥有灵田了！"
-        
-        cost = 10000
-        if player.gold < cost:
-            return False, f"❌ 开垦灵田需要 {cost:,} 灵石。"
 
-        # v3.56.0 修复：扣款与插田放进同一事务（原实现扣款先提交，INSERT 冲突时 10000 不退）
+        cost = 10000
+        # 扣款与插田放进同一事务；不依赖调用方可能过期的 player.gold 预检
         await self.db.begin_immediate()
         try:
             if await self.get_user_farm(player.user_id):
                 await self.db.conn.rollback()
                 return False, "❌ 你已经拥有灵田了！"
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             cursor = await self.db.conn.execute(
                 "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                 (cost, player.user_id, cost)
             )
             if cursor.rowcount == 0:
                 await self.db.conn.rollback()
-                return False, f"❌ 开垦灵田需要 {cost:,} 灵石。"
+                return False, f"❌ 开垦灵田需要 {cost:,} 灵石（当前持有 {fresh.gold:,}）。"
             await self.db.conn.execute(
                 """
                 INSERT INTO spirit_farms (user_id, level, crops)
@@ -139,10 +140,11 @@ class SpiritFarmManager:
                 (player.user_id,)
             )
             await self.db.conn.commit()
+            player.gold = max(0, int(fresh.gold or 0) - cost)
         except Exception:
             await self.db.conn.rollback()
             raise
-        
+
         return True, (
             "🌱 灵田开垦成功！\n"
             "━━━━━━━━━━━━━━━\n"
@@ -264,7 +266,6 @@ class SpiritFarmManager:
             almanac_mult = await AlmanacManager(self.db).get_multiplier("farm")
         except Exception:
             almanac_mult = 1.0
-        shield_active = int(getattr(player, "shield_expire_time", 0) or 0) > int(time.time())
         await self.db.begin_immediate()
         try:
             farm = await self.get_user_farm(player.user_id)
@@ -278,6 +279,8 @@ class SpiritFarmManager:
                 return False, "❌ 灵田里没有种植任何灵草。"
 
             now = int(time.time())
+            fresh_player = await self.db.get_player_by_id(player.user_id) or player
+            shield_active = int(getattr(fresh_player, "shield_expire_time", 0) or 0) > now
             mature_crops = []
             withered_crops = []
             remaining_crops = []
@@ -354,7 +357,6 @@ class SpiritFarmManager:
             # 将灵草存入储物戒（事务内挂账，最后统一写回储物戒）
             stored_items = []
             if self.storage_ring_manager:
-                fresh_player = await self.db.get_player_by_id(player.user_id) or player
                 ring_changed = False
                 for herb_name, count in herb_counts.items():
                     success, _ = await self.storage_ring_manager.store_item(
@@ -377,6 +379,15 @@ class SpiritFarmManager:
         except Exception:
             await self.db.conn.rollback()
             raise
+
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        if fresh_after:
+            player.gold = fresh_after.gold
+            player.experience = fresh_after.experience
+            try:
+                player.set_storage_ring_items(fresh_after.get_storage_ring_items())
+            except Exception:
+                pass
 
         # 构建返回消息
         msg_lines = ["🌾 收获结果", "━━━━━━━━━━━━━━━"]
@@ -413,16 +424,8 @@ class SpiritFarmManager:
         return True, "\n".join(msg_lines)
     
     async def fertilize(self, player: Player) -> Tuple[bool, str]:
-        """施肥：消耗灵石恢复土壤肥力（v3.56.0：事务内重读肥力并条件扣款，防并发丢更新）"""
+        """施肥：消耗灵石恢复土壤肥力（事务内重读肥力并条件扣款，防并发丢更新）"""
         cost = 2000
-        farm = await self.get_user_farm(player.user_id)
-        if not farm:
-            return False, "❌ 你还没有灵田！"
-        if farm.get("fertility", 100) >= 100:
-            return False, "✅ 你的灵田土壤肥沃（肥力100/100），无需施肥。"
-        if player.gold < cost:
-            return False, f"❌ 施肥一次需要 {cost:,} 灵石（恢复30点肥力）。"
-
         await self.db.begin_immediate()
         try:
             farm = await self.get_user_farm(player.user_id)
@@ -433,19 +436,24 @@ class SpiritFarmManager:
             if fertility >= 100:
                 await self.db.conn.rollback()
                 return False, "✅ 你的灵田土壤肥沃（肥力100/100），无需施肥。"
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             cursor = await self.db.conn.execute(
                 "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                 (cost, player.user_id, cost)
             )
             if cursor.rowcount == 0:
                 await self.db.conn.rollback()
-                return False, f"❌ 施肥一次需要 {cost:,} 灵石（恢复30点肥力）。"
+                return False, f"❌ 施肥一次需要 {cost:,} 灵石（恢复30点肥力，当前持有 {fresh.gold:,}）。"
             new_fertility = min(100, fertility + 30)
             await self.db.conn.execute(
                 "UPDATE spirit_farms SET fertility = ? WHERE user_id = ?",
                 (new_fertility, player.user_id)
             )
             await self.db.conn.commit()
+            player.gold = max(0, int(fresh.gold or 0) - cost)
         except Exception:
             await self.db.conn.rollback()
             raise
@@ -530,6 +538,7 @@ class SpiritFarmManager:
                 await self.db.add_player_gold(player.user_id, compensation, commit=False)
                 await self.db.conn.commit()
                 player.set_storage_ring_items(fresh_player.storage_ring_items)
+                player.gold = max(0, int(fresh_player.gold or 0) + compensation)
                 return False, (
                     f"💔 杂交失败...两株灵草灵气相斥枯萎了。\n"
                     f"获得安慰补偿：{compensation:,} 灵石\n"
@@ -540,18 +549,7 @@ class SpiritFarmManager:
             raise
 
     async def upgrade_farm(self, player: Player) -> Tuple[bool, str]:
-        """升级灵田（v3.56.0：事务内重读等级 + 条件扣款 + 按旧等级 CAS 升级，防重复付费）"""
-        farm = await self.get_user_farm(player.user_id)
-        if not farm:
-            return False, "❌ 你还没有灵田！"
-
-        pre_level = farm["level"]
-        if pre_level >= 5:
-            return False, "❌ 灵田已达最高等级！"
-        pre_cost = FARM_LEVELS.get(pre_level, FARM_LEVELS[1])["upgrade_cost"]
-        if player.gold < pre_cost:
-            return False, f"❌ 升级需要 {pre_cost:,} 灵石。"
-
+        """升级灵田（事务内重读等级 + 条件扣款 + 按旧等级 CAS 升级，防重复付费）"""
         await self.db.begin_immediate()
         try:
             farm = await self.get_user_farm(player.user_id)
@@ -563,13 +561,17 @@ class SpiritFarmManager:
                 await self.db.conn.rollback()
                 return False, "❌ 灵田已达最高等级！"
             cost = FARM_LEVELS.get(current_level, FARM_LEVELS[1])["upgrade_cost"]
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             cursor = await self.db.conn.execute(
                 "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                 (cost, player.user_id, cost)
             )
             if cursor.rowcount == 0:
                 await self.db.conn.rollback()
-                return False, f"❌ 升级需要 {cost:,} 灵石。"
+                return False, f"❌ 升级需要 {cost:,} 灵石（当前持有 {fresh.gold:,}）。"
             new_level = current_level + 1
             upgraded = await self.db.conn.execute(
                 "UPDATE spirit_farms SET level = ? WHERE user_id = ? AND level = ?",
@@ -579,10 +581,11 @@ class SpiritFarmManager:
                 await self.db.conn.rollback()
                 return False, "❌ 灵田升级冲突，请重试。"
             await self.db.conn.commit()
+            player.gold = max(0, int(fresh.gold or 0) - cost)
         except Exception:
             await self.db.conn.rollback()
             raise
-        
+
         new_slots = FARM_LEVELS[new_level]["slots"]
         return True, f"🎉 灵田升级到 Lv.{new_level}！格数增加到 {new_slots}"
     
