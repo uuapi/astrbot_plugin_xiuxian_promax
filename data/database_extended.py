@@ -1169,16 +1169,17 @@ class DatabaseExtended:
         return cursor.lastrowid or 0
 
     async def add_task_progress(self, user_id: str, target_type: str, count: int = 1):
-        """增加任务进度（供其他 Manager 调用的接口）"""
+        """增加任务进度（供其他 Manager 调用的接口；过期任务不再累计进度）"""
         # 原子增量更新：并发触发同一任务时进度不会互相覆盖（读-改-写模式会丢失更新）
+        import time as _time
         await self.conn.execute(
             """
             UPDATE daily_tasks
             SET current_progress = MIN(target_count, current_progress + ?),
                 status = CASE WHEN current_progress + ? >= target_count THEN 2 ELSE status END
-            WHERE user_id = ? AND target_type = ? AND status = 1
+            WHERE user_id = ? AND target_type = ? AND status = 1 AND expire_time > ?
             """,
-            (count, count, user_id, target_type)
+            (count, count, user_id, target_type, int(_time.time()))
         )
         await self.conn.commit()
 

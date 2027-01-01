@@ -2,6 +2,7 @@
 import time
 import json
 from typing import Tuple
+from astrbot.api import logger
 from ..data import DataBase
 from ..models import Player
 
@@ -144,77 +145,100 @@ class DailyTaskManager:
         return await self.show_board(player)
 
     async def generate_task(self, player: Player, level: str) -> Tuple[bool, str]:
-        """接取任务（v6.19：境界绑定难度——推荐境界不足时给出更稳的选择建议）"""
+        """接取任务（v3.91.0：事务内重读玩家、原子占用名额并写入任务，失败整体回滚）"""
         if level not in self.LEVEL_LIMITS:
             return False, "❌ 无效的任务品阶，请选择 黄/玄/地/天。"
 
-        # 境界适配建议（不硬拦，但明确告知难度来源，保证接到的任务都能靠日常行为完成）
+        uid = player.user_id
         rec_level = self.LEVEL_MIN_LEVEL.get(level, 0)
-        if player.level_index < rec_level:
-            return False, (
-                f"❌ 【{level}阶】任务推荐境界 {rec_level}（你当前 {player.level_index}）。\n"
-                f"💡 低品阶任务同样有不错收益，且保证可以完成；先接 黄/玄 阶练手吧。"
-            )
-
-        # 检查同类任务上限（兼容修复前的存量进行中任务）
-        active_tasks = await self.db.ext.get_user_active_tasks(player.user_id)
-        current_level_count = sum(1 for t in active_tasks if t["task_level"] == level)
         max_limit = self.LEVEL_LIMITS[level]["max"]
-
-        if current_level_count >= max_limit:
-            return False, f"❌ 你今日的【{level}阶】任务接取次数已用尽（上限 {max_limit} 次）。"
-
-        # v3.57.1 修复：每日接取次数用原子日计数限制——原实现只统计进行中任务，
-        # 领奖后（status=3）即可无限重复接取当日固定池任务刷奖励
         date = time.strftime("%Y%m%d")
-        limit_key = f"task_accept_{player.user_id}_{level}_{date}"
-        if not await self.db.ext.syscfg_claim_slot(limit_key, max_limit):
-            return False, f"❌ 你今日的【{level}阶】任务接取次数已用尽（上限 {max_limit} 次）。"
+        limit_key = f"task_accept_{uid}_{level}_{date}"
 
-        # 从今日随机池中抽取（去掉已在进行中的同名任务）
-        daily_pool = self.get_daily_pool(player.user_id, level)
-        doing_titles = {t["title"] for t in active_tasks}
-        candidates = [(i, tpl) for i, tpl in daily_pool if tpl["title"] not in doing_titles]
-        if not candidates:
-            await self.db.ext.syscfg_adjust_number(limit_key, -1)
-            return False, f"❌ 今日【{level}阶】的随机任务你都已接取/在进行中，明日再来。"
-
-        import random as _random
-        idx, template = _random.choice(candidates)
-        
-        # 动态计算奖励
-        rewards = self._scale_reward(player, level)
-        rewards_json = json.dumps(rewards, ensure_ascii=False)
-        
-        # 计算过期时间（今天 23:59:59）
-        now = int(time.time())
-        today_end = int(time.mktime(time.localtime(now)[:3] + (23, 59, 59, 0, 0, 0)))
-        
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
         try:
-            await self.db.ext.create_daily_task(
-                user_id=player.user_id,
-                task_level=level,
-                title=template["title"],
-                target_type=template["type"],
-                target_count=template["count"],
-                rewards_json=rewards_json,
-                expire_time=today_end
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 未找到你的修仙档案，无法接取任务。"
+            fresh_level = int(getattr(fresh, "level_index", 0) or 0)
+            if fresh_level < rec_level:
+                await self.db.conn.rollback()
+                return False, (
+                    f"❌ 【{level}阶】任务推荐境界 {rec_level}（你当前 {fresh_level}）。\n"
+                    f"💡 低品阶任务同样有不错收益，且保证可以完成；先接 黄/玄 阶练手吧。"
+                )
+
+            now = int(time.time())
+            await self.db.conn.execute(
+                "UPDATE daily_tasks SET status = 3 WHERE user_id = ? AND status = 1 AND expire_time < ?",
+                (uid, now),
             )
-        except Exception:
-            await self.db.ext.syscfg_adjust_number(limit_key, -1)
-            raise
-        
+            async with self.db.conn.execute(
+                "SELECT * FROM daily_tasks WHERE user_id = ? AND status = 1 AND expire_time > ? "
+                "ORDER BY task_level DESC",
+                (uid, now),
+            ) as cursor:
+                active_tasks = [dict(r) for r in await cursor.fetchall()]
+
+            current_level_count = sum(1 for t in active_tasks if t["task_level"] == level)
+            if current_level_count >= max_limit:
+                await self.db.conn.rollback()
+                return False, f"❌ 你今日的【{level}阶】任务接取次数已用尽（上限 {max_limit} 次）。"
+
+            daily_pool = self.get_daily_pool(uid, level)
+            doing_titles = {t["title"] for t in active_tasks}
+            candidates = [(i, tpl) for i, tpl in daily_pool if tpl["title"] not in doing_titles]
+            if not candidates:
+                await self.db.conn.rollback()
+                return False, f"❌ 今日【{level}阶】的随机任务你都已接取/在进行中，明日再来。"
+
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '0', ?) "
+                "ON CONFLICT(key) DO NOTHING",
+                (limit_key, now),
+            )
+            slot_cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = ? "
+                "WHERE key = ? AND CAST(value AS INTEGER) < ?",
+                (now, limit_key, max_limit),
+            )
+            if slot_cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 你今日的【{level}阶】任务接取次数已用尽（上限 {max_limit} 次）。"
+
+            import random as _random
+            _, template = _random.choice(candidates)
+            rewards = self._scale_reward(fresh, level)
+            rewards_json = json.dumps(rewards, ensure_ascii=False)
+            today_end = int(time.mktime(time.localtime(now)[:3] + (23, 59, 59, 0, 0, 0)))
+            await self.db.conn.execute(
+                "INSERT INTO daily_tasks (user_id, task_level, title, target_type, target_count, "
+                "rewards_json, expire_time) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    uid, level, template["title"], template["type"],
+                    template["count"], rewards_json, today_end,
+                ),
+            )
+            await self.db.conn.commit()
+        except Exception as e:
+            await self.db.conn.rollback()
+            logger.error(f"[日常任务] 接取异常: {e}")
+            return False, "❌ 接取任务失败，名额与任务未变更，请稍后再试。"
+
         return True, f"✅ 已接取【{level}阶】任务：{template['title']}\n目标：{template['desc']}"
 
     async def claim_rewards(self, player: Player) -> Tuple[bool, str, list]:
         """结算所有已完成的任务（加入事务防并发卡双倍奖励）"""
         # 开启事务锁
+        now = int(time.time())
         await self.db.begin_immediate()
         try:
-            # 事务内重新查询任务状态，确保是最新的
+            # 事务内重新查询任务状态，确保是最新的；过期任务不可领取
             async with self.db.conn.execute(
-                "SELECT * FROM daily_tasks WHERE user_id = ? AND status = 2", 
-                (player.user_id,)
+                "SELECT * FROM daily_tasks WHERE user_id = ? AND status = 2 AND expire_time > ?",
+                (player.user_id, now)
             ) as cursor:
                 completed_tasks = [dict(r) for r in await cursor.fetchall()]
             
@@ -229,8 +253,8 @@ class DailyTaskManager:
             for task in completed_tasks:
                 # 更新任务状态，并校验是否真的更新成功（防止其他协程抢先修改）
                 cursor_update = await self.db.conn.execute(
-                    "UPDATE daily_tasks SET status = 3 WHERE id = ? AND status = 2", 
-                    (task["id"],)
+                    "UPDATE daily_tasks SET status = 3 WHERE id = ? AND status = 2 AND expire_time > ?",
+                    (task["id"], now)
                 )
                 if cursor_update.rowcount == 0:
                     # 如果受影响行数为0，说明在事务期间状态被改了（极端并发情况）

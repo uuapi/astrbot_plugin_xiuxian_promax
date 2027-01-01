@@ -1,7 +1,11 @@
 # managers/reincarnation_manager.py
 import json
 import math
+import time
 from typing import Tuple
+
+from astrbot.api import logger
+
 from ..data import DataBase
 from ..models import Player
 
@@ -27,144 +31,169 @@ class ReincarnationManager:
             await self.db.ext.delete_system_config(lock_key)
 
     async def _do_reincarnate(self, player: Player, heirloom_name: str = "") -> tuple[bool, str]:
-        """执行飞升转生（由 try_reincarnate 持锁调用）"""
-        level_data = self.config_manager.get_level_data(player.cultivation_type)
-        max_level = len(level_data) - 1
-        
-        if player.level_index < max_level:
-            return False, "❌ 你的境界尚未达到巅峰，无法飞升。"
-            
-        # 解析并扣除传家宝
-        heirloom_data = {}
-        if heirloom_name and heirloom_name.strip():
-            heirloom_name = heirloom_name.strip()
-            items = player.get_storage_ring_items()
-            
-            if heirloom_name not in items or items[heirloom_name] <= 0:
-                return False, f"❌ 你的储物戒中并没有【{heirloom_name}】，无法将其封印为传家宝。"
-            
-            items[heirloom_name] -= 1
-            if items[heirloom_name] <= 0: 
-                del items[heirloom_name]
-            player.set_storage_ring_items(items)
-            heirloom_data = {"name": heirloom_name, "sealed": True}
-            
-        # 计算仙缘点
-        base_points = 100 + int(math.log10(max(player.experience, 1)) * 10)
-        bonus_points = player.reincarnation_count * 50
-        earned_points = base_points + bonus_points
-        old_level_name = level_data[player.level_index]["level_name"]
-        lifetime_exp = player.experience  # v3.19.0 轮回周目：按前世总修为发放轮回玉
-
-        # 轮回玉：前世修为的 1%（异常安全）
-        jade_msg = ""
-        try:
-            from .samsara_manager import SamsaraManager
-            jade = await SamsaraManager(self.db).grant_jade(player.user_id, lifetime_exp)
-            if jade > 0:
-                jade_msg = f"\n🎐 前世修为凝结为【轮回玉】x{jade}，/轮回宝阁 可兑换周目珍宝。"
-        except Exception:
-            pass
-        
-        # v3.56.0 修复：事务内重读最新 permanent_bonus（保留他处写入的称号/天赋/图鉴加成），
-        # 轮回复位写回与附属产业清理放进同一事务（原实现先更新玩家自动提交、再单独删产业，
-        # 且永久加成取自旧快照，会覆盖并发写入的称号等内容）
+        """执行飞升转生（由 try_reincarnate 持锁调用）
+        v3.91.0：事务内重读最新境界/修为/储物戒/永久加成，传家宝校验、轮回玉发放与
+        轮回复位同事务完成，失败整体回滚不扣玉不污染调用方对象。"""
+        uid = player.user_id
+        heirloom_name = (heirloom_name or "").strip()
+        await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
-            fresh = await self.db.get_player_by_id(player.user_id)
-            raw_bonus = fresh.permanent_bonus if fresh else player.permanent_bonus
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在。"
+            level_data = self.config_manager.get_level_data(fresh.cultivation_type)
+            max_level = len(level_data) - 1
+            cur_level = int(getattr(fresh, "level_index", 0) or 0)
+            if cur_level < max_level:
+                await self.db.conn.rollback()
+                return False, "❌ 你的境界尚未达到巅峰，无法飞升。"
+            old_level_name = level_data[min(cur_level, max_level)].get(
+                "level_name", f"境界{cur_level}"
+            )
+
+            heirloom_data = {}
+            if heirloom_name:
+                items = fresh.get_storage_ring_items()
+                if not isinstance(items, dict):
+                    items = {}
+                raw_have = items.get(heirloom_name, 0)
+                try:
+                    have = int(raw_have)
+                except (TypeError, ValueError):
+                    have = 0
+                if heirloom_name not in items or have <= 0:
+                    await self.db.conn.rollback()
+                    return False, (
+                        f"❌ 你的储物戒中并没有【{heirloom_name}】，无法将其封印为传家宝。"
+                    )
+                heirloom_data = {"name": heirloom_name, "sealed": True}
+
+            lifetime_exp = max(0, int(getattr(fresh, "experience", 0) or 0))
+            base_points = 100 + int(math.log10(max(lifetime_exp, 1)) * 10)
+            bonus_points = int(getattr(fresh, "reincarnation_count", 0) or 0) * 50
+            earned_points = base_points + bonus_points
+            new_reinc_count = int(getattr(fresh, "reincarnation_count", 0) or 0) + 1
+            new_fate = int(getattr(fresh, "fate_points", 0) or 0) + earned_points
+
+            jade = max(0, int(lifetime_exp * 0.01))
+            jade_msg = ""
+            if jade > 0:
+                jade_key = f"samsara_jade_{uid}"
+                now = int(time.time())
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "value = CAST(MAX(0, CAST(system_config.value AS INTEGER) + ?) AS TEXT), updated_at = ?",
+                    (jade_key, str(jade), now, jade, now),
+                )
+                jade_msg = f"\n🎐 前世修为凝结为【轮回玉】x{jade}，/轮回宝阁 可兑换周目珍宝。"
+
             try:
+                raw_bonus = fresh.permanent_bonus
                 bonus_data = json.loads(raw_bonus) if raw_bonus else {}
             except Exception:
                 bonus_data = {}
             if not isinstance(bonus_data, dict):
                 bonus_data = {}
-
-            # 写入传家宝封印
             if heirloom_data:
                 bonus_data["heirloom"] = heirloom_data
             else:
                 bonus_data.pop("heirloom", None)
 
-            # 执行飞升重置
-            player.level_index = 0
-            player.experience = 0
-            player.gold = 1000
-            player.hp = 0
-            player.mp = 0
-            player.atk = 0
-            player.atkpractice = 0
-            player.spiritual_qi = 100
-            player.max_spiritual_qi = 1000
-            player.blood_qi = 0
-            player.max_blood_qi = 0
-            player.magic_damage = 10
-            player.physical_damage = 10
-            player.magic_defense = 5
-            player.physical_defense = 5
-            player.mental_power = 100
+            fresh.level_index = 0
+            fresh.experience = 0
+            fresh.gold = 1000
+            fresh.hp = 0
+            fresh.mp = 0
+            fresh.atk = 0
+            fresh.atkpractice = 0
+            fresh.spiritual_qi = 100
+            fresh.max_spiritual_qi = 1000
+            fresh.blood_qi = 0
+            fresh.max_blood_qi = 0
+            fresh.magic_damage = 10
+            fresh.physical_damage = 10
+            fresh.magic_defense = 5
+            fresh.physical_defense = 5
+            fresh.mental_power = 100
+            fresh.weapon = ""
+            fresh.armor = ""
+            fresh.main_technique = ""
+            fresh.set_techniques_list([])
+            fresh.set_storage_ring_items({})
+            fresh.set_pills_inventory({})
+            fresh.active_pill_effects = "[]"
+            fresh.permanent_pill_gains = "{}"
+            fresh.tutorial_step = 0
+            fresh.reincarnation_count = new_reinc_count
+            fresh.fate_points = new_fate
+            fresh.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
 
-            player.weapon = ""
-            player.armor = ""
-            player.main_technique = ""
-            player.set_techniques_list([])
-
-            player.set_storage_ring_items({})
-            player.set_pills_inventory({})
-            player.active_pill_effects = "[]"
-            player.permanent_pill_gains = "{}"
-
-            player.tutorial_step = 0
-            # v3.57.2 修复：转生次数/仙缘点基于事务内最新值累加，避免旧快照覆盖并发写入
-            player.reincarnation_count = (fresh.reincarnation_count if fresh else player.reincarnation_count) + 1
-            player.fate_points = (fresh.fate_points if fresh else player.fate_points) + earned_points
-
-            # 保存永久加成（含传家宝）——字段级写回，事务内挂账
-            player.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
             await self.db.update_player_fields(
-                player.user_id,
-                level_index=player.level_index,
-                experience=player.experience,
-                gold=player.gold,
-                hp=player.hp,
-                mp=player.mp,
-                atk=player.atk,
-                atkpractice=player.atkpractice,
-                spiritual_qi=player.spiritual_qi,
-                max_spiritual_qi=player.max_spiritual_qi,
-                blood_qi=player.blood_qi,
-                max_blood_qi=player.max_blood_qi,
-                magic_damage=player.magic_damage,
-                physical_damage=player.physical_damage,
-                magic_defense=player.magic_defense,
-                physical_defense=player.physical_defense,
-                mental_power=player.mental_power,
-                weapon=player.weapon,
-                armor=player.armor,
-                main_technique=player.main_technique,
-                techniques=player.techniques,
-                storage_ring_items=player.storage_ring_items,
-                pills_inventory=player.pills_inventory,
-                active_pill_effects=player.active_pill_effects,
-                permanent_pill_gains=player.permanent_pill_gains,
-                tutorial_step=player.tutorial_step,
-                reincarnation_count=player.reincarnation_count,
-                fate_points=player.fate_points,
-                permanent_bonus=player.permanent_bonus,
+                uid,
+                level_index=0,
+                experience=0,
+                gold=1000,
+                hp=0,
+                mp=0,
+                atk=0,
+                atkpractice=0,
+                spiritual_qi=100,
+                max_spiritual_qi=1000,
+                blood_qi=0,
+                max_blood_qi=0,
+                magic_damage=10,
+                physical_damage=10,
+                magic_defense=5,
+                physical_defense=5,
+                mental_power=100,
+                weapon="",
+                armor="",
+                main_technique="",
+                techniques=fresh.techniques,
+                storage_ring_items=fresh.storage_ring_items,
+                pills_inventory=fresh.pills_inventory,
+                active_pill_effects=fresh.active_pill_effects,
+                permanent_pill_gains=fresh.permanent_pill_gains,
+                tutorial_step=0,
+                reincarnation_count=new_reinc_count,
+                fate_points=new_fate,
+                permanent_bonus=fresh.permanent_bonus,
                 commit=False,
             )
 
             # 强制清理附属产业（同事务）
-            await self.db.conn.execute("DELETE FROM blessed_lands WHERE user_id = ?", (player.user_id,))
-            await self.db.conn.execute("DELETE FROM spirit_farms WHERE user_id = ?", (player.user_id,))
-            await self.db.conn.execute("UPDATE spirit_eyes SET owner_id = NULL, owner_name = NULL, claim_time = NULL WHERE owner_id = ?", (player.user_id,))
+            await self.db.conn.execute("DELETE FROM blessed_lands WHERE user_id = ?", (uid,))
+            await self.db.conn.execute("DELETE FROM spirit_farms WHERE user_id = ?", (uid,))
+            await self.db.conn.execute(
+                "UPDATE spirit_eyes SET owner_id = NULL, owner_name = NULL, claim_time = NULL "
+                "WHERE owner_id = ?",
+                (uid,),
+            )
             await self.db.conn.commit()
-        except Exception:
+        except Exception as e:
             await self.db.conn.rollback()
-            raise
-        
+            logger.error(f"[飞升] 转生异常 uid={uid}: {e}")
+            return False, "❌ 飞升失败，已取消（境界与物品未变化），请稍后再试。"
+
+        for field in (
+            "level_index", "experience", "gold", "hp", "mp", "atk", "atkpractice",
+            "spiritual_qi", "max_spiritual_qi", "blood_qi", "max_blood_qi",
+            "magic_damage", "physical_damage", "magic_defense", "physical_defense",
+            "mental_power", "weapon", "armor", "main_technique", "techniques",
+            "storage_ring_items", "pills_inventory", "active_pill_effects",
+            "permanent_pill_gains", "tutorial_step", "reincarnation_count",
+            "fate_points", "permanent_bonus",
+        ):
+            try:
+                setattr(player, field, getattr(fresh, field))
+            except Exception:
+                pass
+
         seal_msg = f"\n🔒 你的【{heirloom_name}】已被封印为传家宝，静待重见天日。" if heirloom_name else ""
-        
+
         return True, (
             f"✨ 飞升成功！✨\n"
             f"━━━━━━━━━━━━━━━\n"
