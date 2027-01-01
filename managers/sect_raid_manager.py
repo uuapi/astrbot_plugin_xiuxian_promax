@@ -197,7 +197,8 @@ class SectRaidManager:
             await self._clear_expired(sect_id, state)
             return False, "⌛ 妖王已遁走（本宗未能及时斩杀）。宗主可再次召唤。", False
 
-        if not await self.db.ext.syscfg_claim_slot(self._cnt_key(uid), self.DAILY_HUNTS):
+        cnt_key = self._cnt_key(uid)
+        if await self.db.ext.syscfg_get_number(cnt_key) >= self.DAILY_HUNTS:
             return False, f"❌ 今日讨伐次数已用尽（每日 {self.DAILY_HUNTS} 次），明日再战。", False
 
         # 战斗（与镇妖塔同源）
@@ -207,7 +208,6 @@ class SectRaidManager:
             cm = CombatManager()
         except Exception as e:
             logger.error(f"[宗门秘境] 加载战斗组件失败: {e}")
-            await self.db.ext.syscfg_adjust_number(self._cnt_key(uid), -1)
             return False, "❌ 秘境暂时关闭，请稍后再试。", False
 
         hp, mp = cm.calculate_hp_mp(player.experience)
@@ -273,6 +273,22 @@ class SectRaidManager:
             if active_now != state:
                 await self.db.conn.rollback()
                 return False, "❌ 本宗秘境妖王状态已变更，请重新查看 /宗门秘境。", False
+
+            now = int(time.time())
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '0', ?) "
+                "ON CONFLICT(key) DO NOTHING",
+                (cnt_key, now)
+            )
+            slot_cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = ? "
+                "WHERE key = ? AND CAST(value AS INTEGER) < ?",
+                (now, cnt_key, self.DAILY_HUNTS)
+            )
+            if slot_cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 今日讨伐次数已用尽（每日 {self.DAILY_HUNTS} 次），明日再战。", False
+
             async with self.db.conn.execute(
                 "SELECT value FROM system_config WHERE key = ?", (hp_key,)
             ) as cur:
@@ -292,7 +308,6 @@ class SectRaidManager:
             except (TypeError, ValueError):
                 old_dmg = 0
             my_total = old_dmg + applied
-            now = int(time.time())
             await self.db.conn.execute(
                 "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -373,11 +388,28 @@ class SectRaidManager:
                 "UPDATE players SET gold = gold + ?, experience = experience + ? WHERE sect_id = ?",
                 (SETTLE_GOLD, SETTLE_EXP, sect_id),
             )
-            for i, (uid, _dmg) in enumerate(ranking[:3]):
-                _medal, _stones, gold = medals[i]
+            top_entries = []
+            for i, (uid, dmg) in enumerate(ranking[:3]):
+                _medal, stones, gold = medals[i]
                 await self.db.conn.execute(
                     "UPDATE players SET gold = gold + ? WHERE user_id = ?", (gold, uid)
                 )
+                p = await self.db.get_player_by_id(uid)
+                name = (p.user_name if p and p.user_name else uid[:8])
+                if p and self.storage_ring_mgr and stones > 0:
+                    try:
+                        ok, smsg = await self.storage_ring_mgr.store_item(
+                            p, "洗练石", stones, silent=True, external_transaction=True
+                        )
+                        if ok:
+                            await self.db.update_player_fields(
+                                uid, storage_ring_items=p.storage_ring_items, commit=False
+                            )
+                        else:
+                            logger.error(f"[宗门秘境] Top{i + 1} 洗练石发放失败: {smsg}")
+                    except Exception as e:
+                        logger.error(f"[宗门秘境] Top{i + 1} 洗练石发放失败: {e}")
+                top_entries.append((medals[i][0], dmg, name, stones, gold))
             await self.db.conn.execute(
                 "DELETE FROM system_config WHERE key GLOB ?", (prefix + "*",)
             )
@@ -387,18 +419,8 @@ class SectRaidManager:
             raise
 
         extra_lines = []
-        for i, (uid, dmg) in enumerate(ranking[:3]):
-            _, stones, gold = medals[i]
-            if self.storage_ring_mgr:
-                p = await self.db.get_player_by_id(uid)
-                if p:
-                    try:
-                        await self.storage_ring_mgr.store_item(p, "洗练石", stones, silent=True)
-                    except Exception as e:
-                        logger.error(f"[宗门秘境] Top{i + 1} 洗练石发放失败: {e}")
-            p = await self.db.get_player_by_id(uid)
-            name = (p.user_name if p and p.user_name else uid[:8])
-            extra_lines.append(f"{medals[i][0]} {name}：伤害 {dmg:,} → 洗练石x{stones} + {gold:,} 灵石")
+        for medal, dmg, name, stones, gold in top_entries:
+            extra_lines.append(f"{medal} {name}：伤害 {dmg:,} → 洗练石x{stones} + {gold:,} 灵石")
 
         lines = [
             "━━━━━━━━━━━━━━━",
