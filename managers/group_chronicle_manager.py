@@ -218,13 +218,22 @@ class GroupChronicleManager:
             return f"📜【修仙群史 · {self._date_cn(-1)}】\n☁️ 史官今日偷懒，大事记暂缺。"
 
     async def mark_broadcast(self) -> bool:
-        """主控每日只广播一次：返回 True=今天尚未广播（应立即 build_daily 并广播），并置位"""
+        """主控每日只广播一次：返回 True=今天尚未广播（应立即 build_daily 并广播），并置位
+        v3.93.0：检查与置位合并单事务，并发调用只会有一次返回 True。"""
         try:
             key = f"chronicle_bc_{self._date_str()}"
-            raw = await self.db.ext.get_system_config(key)
-            if raw == "1":
-                return False
-            await self.db.ext.set_system_config(key, "1")
+            await self.db.ext.ensure_system_config_table()
+            await self.db.begin_immediate()
+            try:
+                raw = await self.db.ext.get_system_config(key)
+                if raw == "1":
+                    await self.db.conn.rollback()
+                    return False
+                await self.db.ext.set_system_config(key, "1", commit=False)
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
             return True
         except Exception as e:
             logger.error(f"修仙群史广播置位异常: {e}")

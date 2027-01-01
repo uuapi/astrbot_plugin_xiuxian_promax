@@ -122,6 +122,7 @@ class FirstWeekManager:
             #  且读到的状态未经事务保护，跨进程并发可双领）
             await self.db.ext.ensure_system_config_table()
             cfg_key = self._key(player.user_id)
+            title_granted = False
             await self.db.begin_immediate()
             try:
                 raw = await self.db.ext.get_system_config(cfg_key)
@@ -140,6 +141,8 @@ class FirstWeekManager:
                 acts = state.get("acts", {})
                 if not isinstance(acts, dict):
                     acts = {}
+                state["claimed"] = claimed
+                state["acts"] = acts
                 total_gold = total_exp = 0
                 new_claims = []
 
@@ -156,13 +159,24 @@ class FirstWeekManager:
                     await self.db.conn.rollback()
                     return False, "⏳ 暂无可领取的七日奖励。完成任务后 /新手七日 查看进度。"
 
-                state["claimed"] = claimed
                 await self.db.ext.set_system_config(
                     cfg_key, json.dumps(state, ensure_ascii=False), commit=False
                 )
                 # v3.25.5：奖励原子记账（不再整行覆写快照）
                 await self.db.add_player_gold(player.user_id, total_gold, commit=False)
                 await self.db.add_player_exp(player.user_id, total_exp, commit=False)
+                # v3.93.0：第7日称号与领奖同事务，称号落库失败整体回滚可重试
+                if len(claimed) >= 7:
+                    from .title_manager import TitleManager
+                    fresh_tx = await self.db.get_player_by_id(player.user_id)
+                    if fresh_tx:
+                        title_granted, _ = TitleManager(self.db).grant(fresh_tx, "仙途新星")
+                        if title_granted:
+                            await self.db.update_player_fields(
+                                player.user_id,
+                                permanent_bonus=fresh_tx.permanent_bonus,
+                                commit=False,
+                            )
                 await self.db.conn.commit()
             except Exception:
                 await self.db.conn.rollback()
@@ -175,11 +189,8 @@ class FirstWeekManager:
                 player.experience = latest.experience
                 player.permanent_bonus = latest.permanent_bonus
             title_note = ""
-            if len(claimed) >= 7:
-                from .title_hooks import TitleHooks
-                tmsg = await TitleHooks(self.db).grant_manual(player, "仙途新星")
-                if tmsg:
-                    title_note = "\n🏅 七日圆满！获得称号【仙途新星】（灵品·物伤+40 修为+5%）"
+            if title_granted:
+                title_note = "\n🏅 七日圆满！获得称号【仙途新星】（灵品·物伤+40 修为+5%）"
 
             return True, (
                 "🎁【七日仙途】领取成功！\n"

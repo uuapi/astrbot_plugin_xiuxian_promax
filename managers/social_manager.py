@@ -671,7 +671,8 @@ class SocialManager:
 
     async def claim_prestige_milestone(self, master: Player) -> Tuple[bool, str]:
         """领取已达威望里程碑（从高到低找第一个未领的）
-        v3.82.0：威望读取、领奖标记占用与灵石发放合并单事务并同步调用方。"""
+        v3.82.0：威望读取、领奖标记占用与灵石发放合并单事务并同步调用方。
+        v3.93.0：里程碑称号授予并入同一事务，称号落库失败整体回滚不吞标记/灵石。"""
         uid = master.user_id
         await self.db.ext.ensure_system_config_table()
         try:
@@ -680,6 +681,8 @@ class SocialManager:
             logger.error(f"[师门威望] 开启领奖事务失败: {e}")
             return False, "❌ 领奖系统正忙，请稍后再试。"
         chosen = None
+        title_granted = False
+        tmsg = ""
         try:
             raw_pts = await self.db.ext.get_system_config(self._prestige_key(uid))
             pts = int(raw_pts) if raw_pts and str(raw_pts).lstrip("-").isdigit() else 0
@@ -697,6 +700,15 @@ class SocialManager:
             th, claim_key, (gold, title) = chosen
             await self.db.ext.set_system_config(claim_key, "1", commit=False)
             await self.db.add_player_gold(uid, gold, commit=False)
+            if title:
+                from .title_manager import TitleManager
+                fresh_tx = await self.db.get_player_by_id(uid)
+                if fresh_tx:
+                    title_granted, tmsg = TitleManager(self.db).grant(fresh_tx, title)
+                    if title_granted:
+                        await self.db.update_player_fields(
+                            uid, permanent_bonus=fresh_tx.permanent_bonus, commit=False
+                        )
             await self.db.conn.commit()
         except Exception as e:
             try:
@@ -710,15 +722,8 @@ class SocialManager:
         if fresh:
             master.gold = int(fresh.gold or 0)
             master.experience = int(fresh.experience or 0)
-        title_note = ""
-        if title:
-            try:
-                from .title_hooks import TitleHooks
-                msg = await TitleHooks(self.db).grant_manual(master, title)
-                if msg:
-                    title_note = f"\n{msg.strip()}"
-            except Exception as e:
-                logger.warning(f"[师门威望] 称号授予失败: {e}")
+            master.permanent_bonus = fresh.permanent_bonus
+        title_note = f"\n{tmsg.strip()}" if title_granted and tmsg else ""
         return True, f"🏛️ 威望里程碑（{th} 点）奖励已领取！\n💰 灵石 +{gold:,}{title_note}"
 
     async def dismiss_disciple(self, master: Player, disciple_id: str) -> Tuple[bool, str]:

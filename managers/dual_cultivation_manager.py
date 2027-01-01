@@ -22,28 +22,30 @@ class DualCultivationManager:
         self.db = db
     
     async def _create_request(self, from_id: str, from_name: str, target_id: str) -> int:
-        """创建双修请求（持久化到数据库）"""
+        """创建双修请求（持久化到数据库）
+        v3.93.0：清理目标旧请求与写入新请求合并单事务，并发请求只保留一条。"""
         now = int(time.time())
         expires_at = now + DUAL_CULT_REQUEST_EXPIRE
-        
-        # 先清理该目标的旧请求
-        await self.db.conn.execute(
-            "DELETE FROM dual_cultivation_requests WHERE target_id = ?",
-            (target_id,)
-        )
-        
-        await self.db.conn.execute(
-            """
-            INSERT INTO dual_cultivation_requests (from_id, from_name, target_id, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (from_id, from_name, target_id, now, expires_at)
-        )
-        await self.db.conn.commit()
-        
-        async with self.db.conn.execute("SELECT last_insert_rowid()") as cursor:
-            row = await cursor.fetchone()
-            return row[0] if row else 0
+
+        await self.db.begin_immediate()
+        try:
+            await self.db.conn.execute(
+                "DELETE FROM dual_cultivation_requests WHERE target_id = ?",
+                (target_id,)
+            )
+            cursor = await self.db.conn.execute(
+                """
+                INSERT INTO dual_cultivation_requests (from_id, from_name, target_id, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (from_id, from_name, target_id, now, expires_at)
+            )
+            request_id = cursor.lastrowid or 0
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        return request_id
     
     async def _get_pending_request(self, target_id: str) -> Optional[Dict]:
         """获取待处理的双修请求"""
