@@ -61,6 +61,7 @@ class BossManager:
     def __init__(self, db: DataBase, combat_mgr: CombatManager, config_manager=None, storage_ring_manager: "StorageRingManager" = None):
         self.db = db
         self.combat_mgr = combat_mgr
+        self.config_manager = config_manager
         self.storage_ring_manager = storage_ring_manager
         self.config = config_manager.boss_config if config_manager else {}
         self.levels = self.config.get("levels", self.BOSS_LEVELS)
@@ -259,18 +260,39 @@ ATK：{atk}
         reward = battle_result["reward"]
         
         if winner == user_id:
-            # v3.25.5：CAS 抢占击杀权（原两人并发挑战都按满血快照结算→双杀双份奖励+掉落；
-            # status=1 的存活 Boss 仅一人能把 status 置 0）
-            cursor = await self.db.conn.execute(
-                "UPDATE boss SET status = 0 WHERE boss_id = ? AND status = 1",
-                (boss.boss_id,)
-            )
-            await self.db.conn.commit()
-            if cursor.rowcount == 0:
-                return False, "⚔️ 你与Boss战至最后一刻，但它已被其他道友抢先斩杀！", None
+            # 单事务：CAS 抢占击杀权 + 发放灵石奖励 + 写回战斗后气血/真元
+            await self.db.begin_immediate()
+            try:
+                cursor = await self.db.conn.execute(
+                    "UPDATE boss SET status = 0 WHERE boss_id = ? AND status = 1",
+                    (boss.boss_id,)
+                )
+                if cursor.rowcount == 0:
+                    await self.db.conn.rollback()
+                    await self.db.update_player_fields(
+                        user_id,
+                        hp=battle_result["player_final_hp"],
+                        mp=battle_result["player_final_mp"],
+                    )
+                    return False, "⚔️ 你与Boss战至最后一刻，但它已被其他道友抢先斩杀！", None
+                await self.db.conn.execute(
+                    "UPDATE players SET gold = gold + ?, hp = ?, mp = ? WHERE user_id = ?",
+                    (reward, battle_result["player_final_hp"], battle_result["player_final_mp"], user_id)
+                )
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
             boss.status = 0
-
-            player.gold += reward
+            player.hp = battle_result["player_final_hp"]
+            player.mp = battle_result["player_final_mp"]
+            fresh_after = await self.db.get_player_by_id(user_id)
+            if fresh_after:
+                player.gold = fresh_after.gold
+                player.hp = fresh_after.hp
+                player.mp = fresh_after.mp
+            else:
+                player.gold += reward
 
             item_msg = ""
             dropped_items = []
@@ -300,16 +322,33 @@ ATK：{atk}
 HP：{battle_result['player_final_hp']}/{player_stats.max_hp}
             """.strip()
         else:
-            # v3.25.5：原子扣血（原整行回写快照 hp，并发挑战时互相覆盖——后写者把
-            # 前者的伤害整段回滚、血量回升）；只减本场实际造成的伤害
+            # 单事务：原子扣 Boss 血量 + 发放安慰奖 + 写回战斗后气血/真元
             boss_damage_taken = max(0, boss.hp - battle_result["boss_final_hp"])
-            await self.db.conn.execute(
-                "UPDATE boss SET hp = MAX(0, hp - ?) WHERE boss_id = ? AND status = 1",
-                (boss_damage_taken, boss.boss_id)
-            )
-            await self.db.conn.commit()
+            await self.db.begin_immediate()
+            try:
+                await self.db.conn.execute(
+                    "UPDATE boss SET hp = MAX(0, hp - ?) WHERE boss_id = ? AND status = 1",
+                    (boss_damage_taken, boss.boss_id)
+                )
+                await self.db.conn.execute(
+                    "UPDATE players SET gold = gold + ?, hp = ?, mp = ? WHERE user_id = ?",
+                    (reward, battle_result["player_final_hp"], battle_result["player_final_mp"], user_id)
+                )
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
             fresh_boss = await self.db.ext.get_boss_by_id(boss.boss_id)
             boss.hp = fresh_boss.hp if fresh_boss else max(0, boss.hp - boss_damage_taken)
+            fresh_after = await self.db.get_player_by_id(user_id)
+            if fresh_after:
+                player.gold = fresh_after.gold
+                player.hp = fresh_after.hp
+                player.mp = fresh_after.mp
+            else:
+                player.gold += reward
+                player.hp = battle_result["player_final_hp"]
+                player.mp = battle_result["player_final_mp"]
 
             result_msg = f"""
 💀 挑战失败
@@ -322,15 +361,6 @@ HP：{battle_result['player_final_hp']}/{player_stats.max_hp}
 
 {boss.boss_name} 剩余HP：{boss.hp}/{boss.max_hp}
             """.strip()
-
-            if reward > 0:
-                player.gold += reward
-
-        player.hp = battle_result["player_final_hp"]
-        player.mp = battle_result["player_final_mp"]
-        # v3.25.5：奖励与战损改原子落库，不再整行覆写玩家快照
-        await self.db.add_player_gold(user_id, reward)
-        await self.db.update_player_fields(user_id, hp=player.hp, mp=player.mp)
         
         if battle_result["winner"] != user_id and player.hp <= 1:
             import json

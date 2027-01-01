@@ -214,7 +214,11 @@ class LootAuctionManager:
         except Exception:
             await self.db.conn.rollback()
             raise
-        player.gold = max(0, getattr(player, "gold", 0) - net)
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        if fresh_after:
+            player.gold = fresh_after.gold
+        else:
+            player.gold = max(0, int(getattr(player, "gold", 0) or 0) - net)
 
         remain = max(0, state["end_ts"] - now)
         rank = 1 + sum(1 for u, i in bids.items() if u != player.user_id and i.get("amount", 0) > amount)

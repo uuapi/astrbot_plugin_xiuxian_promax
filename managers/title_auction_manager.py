@@ -116,7 +116,9 @@ class TitleAuctionManager:
 
             import time as _t
             cur = await self.db.conn.execute(
-                "INSERT OR IGNORE INTO system_config (key, value, updated_at) VALUES (?, ?, ?)",
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at "
+                "WHERE system_config.value = '' OR system_config.value IS NULL",
                 (owner_key, record, int(_t.time())),
             )
             if cur.rowcount == 0:
@@ -139,8 +141,13 @@ class TitleAuctionManager:
         except Exception:
             await self.db.conn.rollback()
             raise
-        player.permanent_bonus = fresh.permanent_bonus
-        player.gold = max(0, int(getattr(player, "gold", 0) or 0) - target["price"])
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        if fresh_after:
+            player.permanent_bonus = fresh_after.permanent_bonus
+            player.gold = fresh_after.gold
+        else:
+            player.permanent_bonus = fresh.permanent_bonus
+            player.gold = max(0, int(getattr(player, "gold", 0) or 0) - target["price"])
 
         return True, (
             f"🏛️ 恭喜！你竞得封号「{target['name']}」！\n"
