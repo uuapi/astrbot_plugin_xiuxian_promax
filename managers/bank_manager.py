@@ -232,6 +232,10 @@ class BankManager:
         """领取利息（事务化，防止并发双领）"""
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             # 事务内重读账户，确保利息以最新余额计算
             bank_data = await self.db.ext.get_bank_account(player.user_id)
             if not bank_data or bank_data["balance"] <= 0:

@@ -126,10 +126,18 @@ class SeasonManager:
     async def _settle(self, season_no: int, commit: bool = True) -> str:
         """结算第 season_no 届：按修为增量前 10 名发放奖励。"""
         exp_data = await self._load_exp_scanned(season_no)
-        ranked: List[Tuple[str, int]] = sorted(
+        candidates = sorted(
             ((uid, int(v)) for uid, v in exp_data.items() if isinstance(v, (int, float)) and v > 0),
             key=lambda x: x[1], reverse=True,
-        )[:10]
+        )
+        ranked: List[Tuple[str, int, Player]] = []
+        for uid, gain in candidates:
+            player = await self.db.get_player_by_id(uid)
+            if player is None:
+                continue
+            ranked.append((uid, gain, player))
+            if len(ranked) >= 10:
+                break
 
         lines = [
             f"🏆【第 {season_no} 届天骄榜结算】",
@@ -143,8 +151,7 @@ class SeasonManager:
             return "\n".join(lines)
 
         rank_names = ["🥇", "🥈", "🥉"] + [f"{i}." for i in range(4, 11)]
-        for idx, (uid, gain) in enumerate(ranked):
-            player = await self.db.get_player_by_id(uid)
+        for idx, (uid, gain, player) in enumerate(ranked):
             name = player.user_name if player else "无名散修"
             reward = await self._grant_reward(uid, player, idx + 1, commit=commit)
             lines.append(f"  {rank_names[idx]} {name}：+{gain:,} 修为 {reward}")
@@ -251,17 +258,24 @@ class SeasonManager:
             ]
 
             exp_data = await self._load_exp_scanned(season_no)
-            ranked = sorted(
+            candidates = sorted(
                 ((uid, int(v)) for uid, v in exp_data.items() if isinstance(v, (int, float)) and v > 0),
                 key=lambda x: x[1], reverse=True,
-            )[:10]
+            )
+            ranked = []
+            for uid, gain in candidates:
+                target = await self.db.get_player_by_id(uid)
+                if target is None:
+                    continue
+                ranked.append((uid, gain, target))
+                if len(ranked) >= 10:
+                    break
 
             if not ranked:
                 lines.append("虚位以待，尚无天骄登榜！")
             else:
                 rank_names = ["🥇", "🥈", "🥉"] + [f"{i}." for i in range(4, 11)]
-                for idx, (uid, gain) in enumerate(ranked):
-                    target = await self.db.get_player_by_id(uid)
+                for idx, (uid, gain, target) in enumerate(ranked):
                     name = target.user_name if target else "无名散修"
                     mark = " ← 你" if player and uid == player.user_id else ""
                     lines.append(f"  {rank_names[idx]} {name}：+{gain:,}{mark}")

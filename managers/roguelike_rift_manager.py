@@ -192,6 +192,10 @@ class RoguelikeRiftManager:
         run = None
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             raw_run = await self._get_raw(self._run_key(uid))
             if raw_run:
                 existing = self._parse_run(raw_run)
@@ -373,6 +377,10 @@ class RoguelikeRiftManager:
         today = time.strftime("%Y%m%d", time.localtime(now))
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             raw_run = await self._get_raw(self._run_key(uid))
             run = self._parse_run(raw_run)
             if not run:
