@@ -27,10 +27,6 @@ class ImpartPkManager:
         Returns:
             (attacker_wins, battle_log, rewards)
         """
-        # 获取双方传承等级
-        attacker_impart = await self.db.ext.get_impart_info(attacker.user_id)
-        defender_impart = await self.db.ext.get_impart_info(defender.user_id)
-        
         # 准备战斗属性
         atk_hp, atk_mp = self.combat_mgr.calculate_hp_mp(attacker.experience)
         atk_atk = self.combat_mgr.calculate_atk(attacker.experience, attacker.atkpractice)
@@ -76,27 +72,49 @@ class ImpartPkManager:
         attacker_wins = def_hp <= 0 or (atk_hp > 0 and atk_hp >= def_hp)
         
         rewards = {}
-        if attacker_wins:
-            # 胜利奖励：获得传承加成
-            impart_gain = random.uniform(0.01, 0.05)  # 1%-5%
-            if attacker_impart:
-                new_atk_per = min(1.0, attacker_impart.impart_atk_per + impart_gain)
-                attacker_impart.impart_atk_per = new_atk_per
-                await self.db.ext.update_impart_info(attacker_impart)
-                rewards["impart_atk_gain"] = impart_gain
-            
-            # 失败惩罚
-            if defender_impart and defender_impart.impart_atk_per > 0:
-                loss = min(impart_gain / 2, defender_impart.impart_atk_per)
-                defender_impart.impart_atk_per -= loss
-                await self.db.ext.update_impart_info(defender_impart)
-                rewards["defender_loss"] = loss
-        else:
-            # 失败惩罚：损失修为（v3.25.5：原子扣减，不再整行覆写）
-            exp_loss = int(attacker.experience * 0.01)  # 1%
-            await self.db.add_player_exp(attacker.user_id, -exp_loss)
-            rewards["exp_loss"] = exp_loss
-        
+        # v3.89.0：传承增减/失败扣修为放入单事务（事务内重读最新传承与修为），
+        # 任一步失败整体回滚，避免只改一方或按过期修为扣减
+        await self.db.begin_immediate()
+        try:
+            if attacker_wins:
+                attacker_impart = await self.db.ext.get_impart_info(attacker.user_id)
+                defender_impart = await self.db.ext.get_impart_info(defender.user_id)
+                # 胜利奖励：获得传承加成
+                impart_gain = random.uniform(0.01, 0.05)  # 1%-5%
+                if attacker_impart:
+                    new_atk_per = min(1.0, float(attacker_impart.impart_atk_per or 0) + impart_gain)
+                    await self.db.conn.execute(
+                        "UPDATE impart_info SET impart_atk_per = ? WHERE user_id = ?",
+                        (new_atk_per, attacker.user_id),
+                    )
+                    rewards["impart_atk_gain"] = impart_gain
+
+                # 失败惩罚
+                if defender_impart and float(defender_impart.impart_atk_per or 0) > 0:
+                    loss = min(impart_gain / 2, float(defender_impart.impart_atk_per))
+                    new_def_per = float(defender_impart.impart_atk_per) - loss
+                    await self.db.conn.execute(
+                        "UPDATE impart_info SET impart_atk_per = ? WHERE user_id = ?",
+                        (new_def_per, defender.user_id),
+                    )
+                    rewards["defender_loss"] = loss
+            else:
+                # 失败惩罚：按事务内最新修为扣减 1%
+                fresh_attacker = await self.db.get_player_by_id(attacker.user_id)
+                base_exp = fresh_attacker.experience if fresh_attacker else attacker.experience
+                exp_loss = int((base_exp or 0) * 0.01)
+                await self.db.add_player_exp(attacker.user_id, -exp_loss, commit=False)
+                rewards["exp_loss"] = exp_loss
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        if not attacker_wins:
+            latest = await self.db.get_player_by_id(attacker.user_id)
+            if latest:
+                attacker.experience = latest.experience
+
         return attacker_wins, "\n".join(battle_log[-6:]), rewards  # 只返回最后6条log
     
     async def get_impart_ranking(self, limit: int = 10) -> list:

@@ -62,11 +62,11 @@ class SeasonManager:
         """读取赛季状态，过期则结算旧赛季并开新赛季。
 
         返回：结算摘要文本（供主控广播）；未结算返回 None。
+        v3.89.0：到期结算（标记/发奖/清旧数据/开新赛季）单事务，失败整体回滚可重试。
         """
         try:
             now = time.time()
             state = await self._load_state()
-            summary = None
 
             # 首次启动：直接开第 1 届
             if not state or not isinstance(state.get("season_no"), int):
@@ -78,26 +78,52 @@ class SeasonManager:
             if now < float(state.get("end_ts", 0)):
                 return None
 
-            # 到期：结算旧赛季
-            old_no = state["season_no"]
-            # v3.23.0 幂等标记：CAS 抢占结算权（先标记后发奖），防并发/异常后重发
-            settled_key = f"season_settled_{old_no}"
-            if not await self.db.ext.syscfg_cas(settled_key, "1", None):
-                # 已被其他路径结算：仅推进赛季
-                state = {"season_no": old_no + 1, "start_ts": now, "end_ts": now + SEASON_DURATION}
-                await self._save_state(state)
-                return None
-            summary = await self._settle(old_no)
+            await self.db.ext.ensure_system_config_table()
+            await self.db.begin_immediate()
+            try:
+                raw_state = await self.db.ext.get_system_config(SEASON_STATE_KEY)
+                try:
+                    cur_state = json.loads(raw_state) if raw_state else None
+                except (json.JSONDecodeError, TypeError):
+                    cur_state = None
+                if (
+                    not isinstance(cur_state, dict)
+                    or not isinstance(cur_state.get("season_no"), int)
+                    or now < float(cur_state.get("end_ts", 0))
+                ):
+                    await self.db.conn.rollback()
+                    return None
 
-            # 开新赛季
-            state = {"season_no": old_no + 1, "start_ts": now, "end_ts": now + SEASON_DURATION}
-            await self._save_state(state)
-            return summary
+                old_no = cur_state["season_no"]
+                settled_key = f"season_settled_{old_no}"
+                new_state = {
+                    "season_no": old_no + 1,
+                    "start_ts": now,
+                    "end_ts": now + SEASON_DURATION,
+                }
+                if await self.db.ext.get_system_config(settled_key):
+                    # 兼容历史已标记结算的旧数据：仅推进赛季，不重复发奖
+                    await self.db.ext.set_system_config(
+                        SEASON_STATE_KEY, json.dumps(new_state, ensure_ascii=False), commit=False
+                    )
+                    await self.db.conn.commit()
+                    return None
+
+                await self.db.ext.set_system_config(settled_key, "1", commit=False)
+                summary = await self._settle(old_no, commit=False)
+                await self.db.ext.set_system_config(
+                    SEASON_STATE_KEY, json.dumps(new_state, ensure_ascii=False), commit=False
+                )
+                await self.db.conn.commit()
+                return summary
+            except Exception:
+                await self.db.conn.rollback()
+                raise
         except Exception as e:
             logger.warning(f"[season] ensure_season 异常: {e}")
             return None
 
-    async def _settle(self, season_no: int) -> str:
+    async def _settle(self, season_no: int, commit: bool = True) -> str:
         """结算第 season_no 届：按修为增量前 10 名发放奖励。"""
         exp_data = await self._load_exp_scanned(season_no)
         ranked: List[Tuple[str, int]] = sorted(
@@ -113,62 +139,60 @@ class SeasonManager:
             lines.append("本届无人登榜，天地寂寥……")
             lines.append("━━━━━━━━━━━━━━━")
             lines.append(f"🌅 第 {season_no + 1} 届天骄榜已开启，各路道友再争高下！")
-            await self._clear_season_data(season_no)
+            await self._clear_season_data(season_no, commit=commit)
             return "\n".join(lines)
 
         rank_names = ["🥇", "🥈", "🥉"] + [f"{i}." for i in range(4, 11)]
         for idx, (uid, gain) in enumerate(ranked):
             player = await self.db.get_player_by_id(uid)
             name = player.user_name if player else "无名散修"
-            reward = await self._grant_reward(uid, player, idx + 1)
+            reward = await self._grant_reward(uid, player, idx + 1, commit=commit)
             lines.append(f"  {rank_names[idx]} {name}：+{gain:,} 修为 {reward}")
 
         lines.append("━━━━━━━━━━━━━━━")
         lines.append(f"🌅 第 {season_no + 1} 届天骄榜已开启，各路道友再争高下！")
 
-        await self._clear_season_data(season_no)
+        await self._clear_season_data(season_no, commit=commit)
         return "\n".join(lines)
 
-    async def _grant_reward(self, uid: str, player: Optional[Player], rank: int) -> str:
+    async def _grant_reward(self, uid: str, player: Optional[Player], rank: int, commit: bool = True) -> str:
         """按名次发奖，返回该名次的奖励说明文本。"""
-        try:
-            if rank == 1:
-                gold_reward = 50000
-                extra_note = ""
-                # 尝试授予【当代天骄】称号；title_data 中若无该称号定义，
-                # grant 返回 (False, "")，此时改为发放 30000 额外灵石代替
-                if player is not None:
-                    ok, _msg = self.title_manager.grant(player, "当代天骄")
-                    if ok:
-                        # grant 只改内存对象，此处将 permanent_bonus 落库
-                        await self.db.update_player_fields(uid, permanent_bonus=player.permanent_bonus)
-                        extra_note = "🏅获称号【当代天骄】"
-                    else:
-                        await self.db.add_player_gold(uid, 30000)
-                        extra_note = "（称号缺失，追加 30000 灵石）"
+        if rank == 1:
+            gold_reward = 50000
+            extra_note = ""
+            # 尝试授予【当代天骄】称号；title_data 中若无该称号定义，
+            # grant 返回 (False, "")，此时改为发放 30000 额外灵石代替
+            if player is not None:
+                ok, _msg = self.title_manager.grant(player, "当代天骄")
+                if ok:
+                    # grant 只改内存对象，此处将 permanent_bonus 落库
+                    await self.db.update_player_fields(
+                        uid, permanent_bonus=player.permanent_bonus, commit=commit
+                    )
+                    extra_note = "🏅获称号【当代天骄】"
                 else:
-                    # 玩家已不存在（删号），称号无法落库，按替补规则补灵石
-                    await self.db.add_player_gold(uid, 30000)
-                await self.db.add_player_gold(uid, gold_reward)
-                return f"奖励 50000 灵石{extra_note}"
-            elif rank in (2, 3):
-                await self.db.add_player_gold(uid, 20000)
-                return "奖励 20000 灵石"
+                    await self.db.add_player_gold(uid, 30000, commit=commit)
+                    extra_note = "（称号缺失，追加 30000 灵石）"
             else:
-                await self.db.add_player_gold(uid, 8000)
-                return "奖励 8000 灵石"
-        except Exception as e:
-            logger.warning(f"[season] 发奖失败 uid={uid} rank={rank}: {e}")
-            return "（奖励发放异常，请联系管理员）"
+                # 玩家已不存在（删号），称号无法落库，按替补规则补灵石
+                await self.db.add_player_gold(uid, 30000, commit=commit)
+            await self.db.add_player_gold(uid, gold_reward, commit=commit)
+            return f"奖励 50000 灵石{extra_note}"
+        elif rank in (2, 3):
+            await self.db.add_player_gold(uid, 20000, commit=commit)
+            return "奖励 20000 灵石"
+        else:
+            await self.db.add_player_gold(uid, 8000, commit=commit)
+            return "奖励 8000 灵石"
 
-    async def _clear_season_data(self, season_no: int):
+    async def _clear_season_data(self, season_no: int, commit: bool = True):
         """结算后清空旧赛季增量 key（兼容旧 JSON key 与 per-uid 数值键）。"""
-        try:
-            await self.db.ext.set_system_config(self._exp_key(season_no), "")
-            await self.db.conn.execute("DELETE FROM system_config WHERE key LIKE ?", (f"season_exp_{season_no}_%",))
+        await self.db.ext.set_system_config(self._exp_key(season_no), "", commit=commit)
+        await self.db.conn.execute(
+            "DELETE FROM system_config WHERE key LIKE ?", (f"season_exp_{season_no}_%",)
+        )
+        if commit:
             await self.db.conn.commit()
-        except Exception:
-            pass
 
     async def _load_exp_scanned(self, season_no: int) -> dict:
         """v3.23.0 统一读取：合并旧 JSON 快照与 per-uid 数值键（record_exp_gain 的新格式）。"""

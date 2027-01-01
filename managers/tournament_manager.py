@@ -185,7 +185,28 @@ class TournamentManager:
                         if not started:
                             return ""
                         state["phase"] = "running"
-                        return await self._run_bracket(state, players)
+                        try:
+                            return await self._run_bracket(state, players)
+                        except Exception as run_err:
+                            # v3.89.0：开赛中途失败（结算事务已回滚）时把 running 回退为 signup，
+                            # 让下一次定时 tick 可以重试，避免届次永久卡在 running 无人获奖
+                            try:
+                                raw_now = await self.db.ext.get_system_config(self._week_key())
+                                try:
+                                    cur = json.loads(raw_now) if raw_now else None
+                                except (json.JSONDecodeError, TypeError):
+                                    cur = None
+                                if isinstance(cur, dict) and cur.get("phase") == "running":
+                                    restored = {**cur, "phase": "signup"}
+                                    await self.db.ext.syscfg_cas(
+                                        self._week_key(),
+                                        json.dumps(restored, ensure_ascii=False),
+                                        raw_now,
+                                    )
+                            except Exception as revert_err:
+                                logger.warning(f"[tournament] 开赛失败回退报名态异常: {revert_err}")
+                            logger.error(f"[tournament] 开赛失败，已回退报名态待重试: {run_err}")
+                            raise
                     # v3.56.0 修复：人数不足退费/空届次收尾改单事务（事务内重读+条件写入+
                     # 逐人退款同事务），原实现 CAS 置 done 先提交、再逐人退款：中途失败该届已
                     # 标记结束，报名费再也退不回去
@@ -340,15 +361,13 @@ class TournamentManager:
                 await self.db.add_player_gold(final_loser, self.RUNNER_UP_GOLD, commit=False)
             for uid in semi_losers[:2]:
                 await self.db.add_player_gold(uid, self.SEMI_GOLD, commit=False)
+            champ_name = "虚位"
+            if champion:
+                champ_name = await self._name(champion)
             await self.db.conn.commit()
         except Exception:
             await self.db.conn.rollback()
             raise
-
-        # 发奖
-        champ_name = "虚位"
-        if champion:
-            champ_name = await self._name(champion)
 
         lines = [
             "⚔️【斗法台锦标赛】落幕！",
