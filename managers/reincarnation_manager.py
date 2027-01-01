@@ -319,15 +319,18 @@ class ReincarnationManager:
             await self.db.conn.rollback()
             raise
 
-        if item_id == 3 and hasattr(player, "__dict__"):
-            for _f in ("mental_power", "max_spiritual_qi", "max_blood_qi", "magic_damage",
-                       "physical_damage", "magic_defense", "physical_defense", "gold"):
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        sync_source = fresh_after or fresh
+        for _f in (
+            "mental_power", "max_spiritual_qi", "max_blood_qi", "magic_damage",
+            "physical_damage", "magic_defense", "physical_defense", "gold",
+            "fate_points", "permanent_bonus",
+        ):
+            if hasattr(sync_source, _f):
                 try:
-                    setattr(player, _f, getattr(fresh, _f))
+                    setattr(player, _f, getattr(sync_source, _f))
                 except Exception:
                     pass
-        player.fate_points = fresh.fate_points
-        player.permanent_bonus = fresh.permanent_bonus
         return True, f"{msg}\n当前剩余仙缘点：{player.fate_points}"
 
     # ===== v3.50.0 仙缘突破卷 =====
@@ -362,7 +365,7 @@ class ReincarnationManager:
             )
             if cursor.rowcount == 0:
                 await self.db.conn.rollback()
-                return False, f"❌ 仙缘点不足！每张突破卷需 {self.BT_CHARGE_COST} 点（当前 {player.fate_points}）。"
+                return False, f"❌ 仙缘点不足！每张突破卷需 {self.BT_CHARGE_COST} 点（当前 {fresh.fate_points}）。"
             fresh.fate_points = max(0, int(fresh.fate_points or 0) - self.BT_CHARGE_COST)
             bonus_data["bt_charges"] = charges + 1
             fresh.permanent_bonus = json.dumps(bonus_data, ensure_ascii=False)
@@ -476,19 +479,9 @@ class ReincarnationManager:
 
     async def upgrade_talent(self, player: Player, name: str) -> Tuple[bool, str]:
         """参悟天赋：条件原子扣仙缘点 + 属性原子增量 + 永久落库"""
-        if player.reincarnation_count < 1:
-            return False, "❌ 轮回天赋唯有经历过飞升的修士方可参悟（需至少转生 1 次）。"
         name = (name or "").strip()
         if name not in self.TALENTS:
             return False, "❌ 未知天赋节点。可选：" + " / ".join(self.TALENTS.keys())
-
-        talents = self._load_talents(player)
-        lv = int(talents.get(name, 0))
-        if lv >= self.TALENT_MAX:
-            return False, f"❌【{name}】已参悟至第 {self.TALENT_MAX} 层，无法再进。"
-        cost = 20 * (lv + 1)
-        if player.fate_points < cost:
-            return False, f"❌ 仙缘点不足！参悟【{name}】第 {lv + 1} 层需 {cost} 点（当前 {player.fate_points}）。"
 
         # v3.56.0 修复：事务内重读天赋等级/最新 permanent_bonus，扣仙缘点、属性增量、
         # 天赋等级落库合并为单事务（原实现分四次提交、且基于旧快照整段写回永久加成：
@@ -500,6 +493,9 @@ class ReincarnationManager:
             if fresh is None:
                 await self.db.conn.rollback()
                 return False, "❌ 玩家数据不存在。"
+            if int(fresh.reincarnation_count or 0) < 1:
+                await self.db.conn.rollback()
+                return False, "❌ 轮回天赋唯有经历过飞升的修士方可参悟（需至少转生 1 次）。"
             try:
                 bonus_data = json.loads(fresh.permanent_bonus) if fresh.permanent_bonus else {}
             except Exception:
@@ -518,7 +514,7 @@ class ReincarnationManager:
             )
             if cursor.rowcount == 0:
                 await self.db.conn.rollback()
-                return False, f"❌ 仙缘点不足！参悟【{name}】第 {lv + 1} 层需 {cost} 点。"
+                return False, f"❌ 仙缘点不足！参悟【{name}】第 {lv + 1} 层需 {cost} 点（当前 {fresh.fate_points}）。"
             fresh.fate_points = max(0, int(fresh.fate_points or 0) - cost)
 
             # 属性原子增量
@@ -543,10 +539,12 @@ class ReincarnationManager:
             await self.db.conn.rollback()
             raise
 
-        player.fate_points = fresh.fate_points
-        player.permanent_bonus = fresh.permanent_bonus
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        sync_source = fresh_after or fresh
+        player.fate_points = sync_source.fate_points
+        player.permanent_bonus = sync_source.permanent_bonus
         try:
-            setattr(player, attr, int(getattr(fresh, attr, 0) or 0))
+            setattr(player, attr, int(getattr(sync_source, attr, 0) or 0))
         except Exception:
             pass
 

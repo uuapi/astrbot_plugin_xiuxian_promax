@@ -123,10 +123,6 @@ class SamsaraManager:
     async def handle_buy(self, player: Player, event, arg: str = ""):
         """/轮回兑换 <编号> 指令：arg 为编号文本（主控解析后传入）。"""
         try:
-            if player.reincarnation_count == 0:
-                yield event.plain_result("❌ 轮回玉仅轮回修士可获得，道友尚未经历轮回。")
-                return
-
             no = None
             try:
                 no = int(str(arg).strip())
@@ -148,6 +144,15 @@ class SamsaraManager:
             now = int(__import__("time").time())
             await self.db.begin_immediate()
             try:
+                fresh_player = await self.db.get_player_by_id(player.user_id)
+                if not fresh_player:
+                    await self.db.conn.rollback()
+                    yield event.plain_result("❌ 玩家数据不存在。")
+                    return
+                if int(fresh_player.reincarnation_count or 0) == 0:
+                    await self.db.conn.rollback()
+                    yield event.plain_result("❌ 轮回玉仅轮回修士可获得，道友尚未经历轮回。")
+                    return
                 async with self.db.conn.execute(
                     "SELECT value FROM system_config WHERE key = ?", (jade_key,)
                 ) as cur:
@@ -202,6 +207,11 @@ class SamsaraManager:
                 yield event.plain_result("❌ 兑换失败，轮回玉未扣除，请稍后再试。")
                 return
 
+            fresh_after = await self.db.get_player_by_id(player.user_id)
+            if fresh_after:
+                player.gold = fresh_after.gold
+                player.experience = fresh_after.experience
+                player.reincarnation_count = fresh_after.reincarnation_count
             yield event.plain_result(
                 f"🪷 兑换成功！【{item['name']}】已入手\n"
                 f"  · {'　'.join(rewards)}\n"

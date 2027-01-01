@@ -67,53 +67,93 @@ class AscensionProjectManager:
             return 0.0
 
     async def donate(self, player: Player, amount: int) -> Tuple[bool, str]:
-        """/助登仙台 <灵石>
-        v3.23.0 原子化：funds 用数值键原子累加、stage 用 CAS 抢占进阶权，
-        并发捐献不再双发全服阶段奖励；先落库再发奖，崩溃不重发。"""
+        """/助登仙台 <灵石>（单事务完成条件扣款、资金累加、阶段进阶与全服奖励）"""
         if not (100 <= amount <= 1000000):
             return False, "❌ 单次捐献需在 100 - 1,000,000 灵石之间。"
-        if player.gold < amount:
-            return False, f"❌ 灵石不足（当前持有 {player.gold:,}）。"
 
-        stage = await self.db.ext.syscfg_get_number("ascension_stage")
-        if stage >= len(self.STAGES):
-            return False, "⛩️ 登仙台已通天完工，全服共享仙泽。无需再捐。"
-
-        # v3.56.0 修复：条件原子扣款，扣款失败（余额被并发消费）则不入账
-        if not await self.db.deduct_player_gold_if(player.user_id, amount):
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
             fresh = await self.db.get_player_by_id(player.user_id)
-            cur_gold = int(fresh.gold or 0) if fresh else int(player.gold or 0)
-            return False, f"❌ 灵石不足（当前持有 {cur_gold:,}）。"
-        fresh = await self.db.get_player_by_id(player.user_id)
-        player.gold = max(0, int(fresh.gold or 0)) if fresh else max(0, int(player.gold or 0) - amount)
-        funds = await self.db.ext.syscfg_adjust_number("ascension_funds", amount)
-        lines = [f"⛩️ 你为登仙台捐献了 {amount:,} 灵石！（累计 {funds:,}）"]
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在。"
 
-        # 阶段进阶检查（CAS 抢占每一阶的进阶权，抢到者才发全服奖）
-        # v3.57.2：首次进阶时 ascension_stage 键尚未存在，需用 expect=None 抢占插入
-        while stage < len(self.STAGES) and funds >= self.STAGES[stage]["need"]:
-            raw_stage = await self.db.ext.get_system_config("ascension_stage")
-            expect = raw_stage if raw_stage not in (None, "") else None
-            claimed = await self.db.ext.syscfg_cas(
-                "ascension_stage", str(stage + 1), expect
+            async with self.db.conn.execute(
+                "SELECT key, value FROM system_config WHERE key IN ('ascension_stage', 'ascension_funds')"
+            ) as cur:
+                rows = await cur.fetchall()
+            raw_map = {r[0]: r[1] for r in rows}
+
+            def _to_int(val) -> int:
+                try:
+                    return max(0, int(val)) if val not in (None, "") else 0
+                except (TypeError, ValueError):
+                    return 0
+
+            stage = _to_int(raw_map.get("ascension_stage"))
+            old_funds = _to_int(raw_map.get("ascension_funds"))
+            if stage == 0 and old_funds == 0:
+                # 兼容旧版 ascension_project JSON 键
+                legacy = await self.db.ext.get_system_config(self._key())
+                if legacy:
+                    try:
+                        data = json.loads(legacy)
+                        if isinstance(data, dict):
+                            stage = _to_int(data.get("stage", 0))
+                            old_funds = _to_int(data.get("funds", 0))
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        pass
+            if stage >= len(self.STAGES):
+                await self.db.conn.rollback()
+                return False, "⛩️ 登仙台已通天完工，全服共享仙泽。无需再捐。"
+
+            cur = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (amount, fresh.user_id, amount),
             )
-            if not claimed:
-                break  # 其他并发捐献者已完成本阶进阶
-            stage += 1
-            gold_reward = self.REWARD_GOLD_PER_STAGE[stage - 1]
-            exp_reward = self.REWARD_EXP_PER_STAGE[stage - 1]
-            # v3.24.0 轻量查询 + 批量 SQL 发放（不再逐人构造完整 Player 对象）
-            player_ids = await self.db.get_all_player_ids()
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足（当前持有 {int(fresh.gold or 0):,}）。"
+
+            funds = old_funds + amount
+            now = int(__import__("time").time())
             await self.db.conn.execute(
-                "UPDATE players SET gold = gold + ?, experience = experience + ?",
-                (gold_reward, exp_reward)
+                "INSERT INTO system_config (key, value, updated_at) VALUES ('ascension_funds', ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (str(funds), now),
             )
+            lines = [f"⛩️ 你为登仙台捐献了 {amount:,} 灵石！（累计 {funds:,}）"]
+
+            while stage < len(self.STAGES) and funds >= self.STAGES[stage]["need"]:
+                stage += 1
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES ('ascension_stage', ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (str(stage), now),
+                )
+                gold_reward = self.REWARD_GOLD_PER_STAGE[stage - 1]
+                exp_reward = self.REWARD_EXP_PER_STAGE[stage - 1]
+                await self.db.conn.execute(
+                    "UPDATE players SET gold = gold + ?, experience = experience + ?",
+                    (gold_reward, exp_reward),
+                )
+                async with self.db.conn.execute("SELECT COUNT(*) FROM players") as cur2:
+                    player_count = int((await cur2.fetchone())[0] or 0)
+                lines.append(
+                    f"\n⛩️【登仙台进阶 · {self.STAGE_NAMES[stage - 1]} → {self.STAGE_NAMES[stage] if stage < len(self.STAGE_NAMES) else '通天完工'}】\n"
+                    f"全服 {player_count} 位道友各得：{gold_reward:,} 灵石 + {exp_reward:,} 修为！\n"
+                    f"全服修炼加成提升至 +{min(6, stage)}%！"
+                )
             await self.db.conn.commit()
-            lines.append(
-                f"\n⛩️【登仙台进阶 · {self.STAGE_NAMES[stage - 1]} → {self.STAGE_NAMES[stage] if stage < len(self.STAGE_NAMES) else '通天完工'}】\n"
-                f"全服 {len(player_ids)} 位道友各得：{gold_reward:,} 灵石 + {exp_reward:,} 修为！\n"
-                f"全服修炼加成提升至 +{min(6, stage)}%！"
-            )
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        if fresh_after:
+            player.gold = fresh_after.gold
+            player.experience = fresh_after.experience
         return True, "\n".join(lines)
 
     async def handle_board(self, event) -> str:

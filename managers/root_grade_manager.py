@@ -87,14 +87,6 @@ class RootGradeManager:
 
     async def upgrade(self, player: Player) -> Tuple[bool, str]:
         """洗髓升级灵根品阶"""
-        grade = self._get_grade(player)
-        if grade >= 4:
-            return False, "✅ 灵根品阶已臻天品之境，无法再进一步。"
-
-        cost = self._cost(grade)
-        if player.gold < cost:
-            return False, f"❌ 洗髓费用不足！需要 {cost:,} 灵石（你持有 {player.gold:,}）。"
-
         # v3.56.0 修复：事务内重读当前品阶并原子完成扣款+判定+写回
         # （原实现扣款先提交、按旧快照判定品阶：并发 /洗髓灵根 会重复付费只升一级，
         #  且写回 permanent_bonus 失败时灵石已扣）
@@ -139,9 +131,15 @@ class RootGradeManager:
             await self.db.conn.rollback()
             raise
 
-        player.gold = max(0, int(fresh.gold or 0) - cost)
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        if fresh_after:
+            player.gold = fresh_after.gold
+            player.permanent_bonus = fresh_after.permanent_bonus
+        else:
+            player.gold = max(0, int(fresh.gold or 0) - cost)
+            if success:
+                player.permanent_bonus = new_bonus
         if success:
-            player.permanent_bonus = new_bonus
             return True, (
                 f"🧬【洗髓成功】！\n"
                 f"━━━━━━━━━━━━━━━\n"
