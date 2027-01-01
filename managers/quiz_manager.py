@@ -185,38 +185,62 @@ class QuizManager:
     # ================= 核心接口 =================
 
     async def start(self, player: Player) -> Tuple[bool, str]:
-        """/科举 开考：每日 3 次，每次随机 3 题连环作答"""
+        """/科举 开考：每日 3 次，每次随机 3 题连环作答
+        v3.80.0：会话校验/过期清理/次数占用/抽题落盘单事务完成，避免白扣次数。"""
         uid = player.user_id
-        # 已有进行中的会话 → 直接续答，不消耗次数
-        session = await self._load_session(uid)
-        if session and len(session.get("answers_given", {})) < self.QUESTIONS_PER_ROUND:
-            return True, self._render_questions(session, "📋 你还有未答完的科举题，继续作答：")
-
-        # v3.23.0 原子认领场次（并发连发不可绕过每日限次）
-        if not await self.db.ext.syscfg_claim_slot(self._cnt_key(uid), self.DAILY_LIMIT):
-            return False, (
-                f"❌ 今日科举已考满 {self.DAILY_LIMIT} 次，明日再战！\n"
-                "💡 修仙重在平日积累，何不去闭关修炼？"
-            )
-        cnt = await self.db.ext.syscfg_get_number(self._cnt_key(uid))
-
-        # 随机抽题（不重复）
-        questions = random.sample(self.QUIZ_BANK, self.QUESTIONS_PER_ROUND)
-        session = {
-            "questions": [
-                {"q": q["q"], "options": q["options"], "answer": q["answer"], "exp": q["exp"]}
-                for q in questions
-            ],
-            "answers_given": {},   # {"1": "A", ...}
-            "results": {},         # {"1": true/false, ...}
-            "start_ts": int(time.time()),
-        }
+        await self.db.ext.ensure_system_config_table()
         try:
-            await self._save_session(uid, session)
+            await self.db.begin_immediate()
         except Exception as e:
+            logger.error(f"[quiz] 开启开考事务失败: {e}")
+            return False, "❌ 科举考场故障，请稍后再试。"
+
+        try:
+            now = int(time.time())
+            session_key = self._session_key(uid)
+            session_raw = await self.db.ext.get_system_config(session_key)
+            session = self._parse_session(session_raw)
+            if session is not None and now - int(session.get("start_ts", 0)) > self.SESSION_EXPIRE:
+                await self.db.ext.set_system_config(session_key, "", commit=False)
+                session = None
+            # 已有进行中的会话 → 直接续答，不消耗次数
+            if session and len(session.get("answers_given", {})) < self.QUESTIONS_PER_ROUND:
+                await self.db.conn.rollback()
+                return True, self._render_questions(session, "📋 你还有未答完的科举题，继续作答：")
+
+            cnt_key = self._cnt_key(uid)
+            raw_cnt = await self.db.ext.get_system_config(cnt_key)
+            cnt = int(raw_cnt) if raw_cnt and str(raw_cnt).lstrip("-").isdigit() else 0
+            if cnt >= self.DAILY_LIMIT:
+                await self.db.conn.rollback()
+                return False, (
+                    f"❌ 今日科举已考满 {self.DAILY_LIMIT} 次，明日再战！\n"
+                    "💡 修仙重在平日积累，何不去闭关修炼？"
+                )
+            cnt += 1
+            await self.db.ext.set_system_config(cnt_key, str(cnt), commit=False)
+
+            # 随机抽题（不重复）
+            questions = random.sample(self.QUIZ_BANK, self.QUESTIONS_PER_ROUND)
+            session = {
+                "questions": [
+                    {"q": q["q"], "options": q["options"], "answer": q["answer"], "exp": q["exp"]}
+                    for q in questions
+                ],
+                "answers_given": {},   # {"1": "A", ...}
+                "results": {},         # {"1": true/false, ...}
+                "start_ts": now,
+            }
+            await self.db.ext.set_system_config(
+                session_key, json.dumps(session, ensure_ascii=False), commit=False
+            )
+            await self.db.conn.commit()
+        except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
             logger.error(f"[quiz] 保存会话失败: {e}")
-            # v3.25.5：会话保存失败时回滚已扣的场次，不让玩家白扣
-            await self.db.ext.syscfg_adjust_number(self._cnt_key(uid), -1)
             return False, "❌ 科举考场故障，请稍后再试。"
 
         return True, self._render_questions(
@@ -242,29 +266,45 @@ class QuizManager:
         return "\n".join(lines)
 
     async def answer(self, player: Player, question_no: int, choice: str) -> Tuple[bool, str]:
-        """/答题 <题号> <ABCD>：判对错立即发修为奖励，三题答完返回总结"""
+        """/答题 <题号> <ABCD>：判对错立即发修为奖励，三题答完返回总结
+        v3.80.0：会话校验/作答落库/末题清场/修为发放单事务完成，并同步调用方修为。"""
         uid = player.user_id
         choice = (choice or "").strip().upper()
         if choice not in self.LETTERS:
             return False, "❌ 选项需为 A / B / C / D。"
 
-        # v3.25.5 并发加固：作答落库改 CAS 抢占（原读-改-写在连发/多端同答时可能
-        # 重复领取同一题修为）；修为奖励改原子累加，不再整行覆写玩家快照
-        for _ in range(3):
-            raw = await self.db.ext.get_system_config(self._session_key(uid))
+        await self.db.ext.ensure_system_config_table()
+        try:
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[quiz] 开启答题事务失败: {e}")
+            return False, "⚠️ 考场正忙，请稍后再试。"
+
+        completed = False
+        questions = []
+        q = None
+        correct = False
+        gained = 0
+        try:
+            now = int(time.time())
+            session_key = self._session_key(uid)
+            raw = await self.db.ext.get_system_config(session_key)
             session = self._parse_session(raw)
             if session is None:
+                await self.db.conn.rollback()
                 return False, "❌ 你当前没有进行中的科举。先用 /科举 开考吧！"
-            if int(time.time()) - int(session.get("start_ts", 0)) > self.SESSION_EXPIRE:
-                # v3.56.0：CAS 清场，避免并发下误清刚开的新会话
-                await self.db.ext.syscfg_cas(self._session_key(uid), "", raw if raw is not None else None)
+            if now - int(session.get("start_ts", 0)) > self.SESSION_EXPIRE:
+                await self.db.ext.set_system_config(session_key, "", commit=False)
+                await self.db.conn.commit()
                 return False, "⌛ 本次科举已超时作废，请重新 /科举 开考。"
 
             no = str(question_no)
             questions = session.get("questions", [])
             if not (1 <= question_no <= len(questions)):
+                await self.db.conn.rollback()
                 return False, f"❌ 题号需在 1 - {len(questions)} 之间。"
             if no in session.get("answers_given", {}):
+                await self.db.conn.rollback()
                 return False, f"❌ 第 {question_no} 题已经作答过了。"
 
             q = questions[question_no - 1]
@@ -274,18 +314,29 @@ class QuizManager:
             new_session = {**session,
                            "answers_given": {**session.get("answers_given", {}), no: choice},
                            "results": {**session.get("results", {}), no: correct}}
-            new_raw = json.dumps(new_session, ensure_ascii=False)
-            if await self.db.ext.syscfg_cas(
-                self._session_key(uid), new_raw, raw or None
-            ):
-                session = new_session
-                break
-        else:
-            return False, "⚠️ 考场正忙，请稍后再试。"
+            if gained > 0:
+                await self.db.add_player_exp(uid, gained, commit=False)
 
-        # 修为奖励：原子累加
-        if gained > 0:
-            await self.db.add_player_exp(uid, gained)
+            if len(new_session["answers_given"]) >= len(questions):
+                await self.db.ext.set_system_config(session_key, "", commit=False)
+                completed = True
+            else:
+                await self.db.ext.set_system_config(
+                    session_key, json.dumps(new_session, ensure_ascii=False), commit=False
+                )
+            await self.db.conn.commit()
+            session = new_session
+        except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"[quiz] 作答落盘失败: {e}")
+            return False, "❌ 科举放榜故障，请稍后再试。"
+
+        fresh = await self.db.get_player_by_id(uid)
+        if fresh:
+            player.experience = fresh.experience
 
         lines = [
             (f"✅ 第{question_no}题回答正确！获得科举奖励：修为 +{gained:,}"
@@ -293,17 +344,14 @@ class QuizManager:
              f"❌ 第{question_no}题回答错误。正确答案是 {self.LETTERS[q['answer']]}. {q['options'][q['answer']]}（无修为奖励）"),
         ]
 
-        # 三题答完 → 总结并清场
-        if len(session["answers_given"]) >= len(questions):
+        # 三题答完 → 总结并清场（清场已与末题作答/修为同事务完成）
+        if completed:
             right = sum(1 for v in session["results"].values() if v)
             total_exp = sum(
                 questions[int(k) - 1]["exp"]
                 for k, v in session["results"].items() if v
             )
-            # v3.56.0 修复：仅当会话仍为本轮写入的内容时才清场（CAS）
-            # （原实现无条件置空，会误清并发刚开的新会话；且非末题分支再整段覆写会丢并发作答）
-            await self.db.ext.syscfg_cas(self._session_key(uid), "", new_raw)
-            # v3.49.0 周报记录
+            # v3.49.0 周报记录（事务提交后记录，失败不影响已发奖励）
             try:
                 await self.db.ext.syscfg_adjust_number(f"weekly_quiz_{uid}_{time.strftime('%G-W%V')}", 1)
             except Exception:

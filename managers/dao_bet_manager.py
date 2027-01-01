@@ -143,21 +143,38 @@ class DaoBetManager:
                     continue
                 amount = int(info.get("amount", 0))
                 payout = int(prize_pool * amount / win_pool) if win_pool > 0 else 0
-                if payout > 0:
-                    await self.db.add_player_gold(uid, payout)
-                    results.append(
-                        f"🎉 {info.get('name', uid[:8])} 押中 {amount:,} → 赢得 {payout:,} 灵石")
-                paid[uid] = payout
-                # 逐笔 CAS 落盘（崩溃断点；补发路径下 3 连败则留给下轮补发）
-                for _ in range(3):
+                # v3.80.0：奖金入账与 paid 落盘收进同一事务，避免"先发钱后记账"
+                # 中途崩溃/记账失败导致补发重复发放。
+                try:
+                    await self.db.begin_immediate()
+                except Exception as e:
+                    logger.warning(f"[天道盘] 奖金发放事务开启失败，留待补发: {e}")
+                    continue
+                try:
                     cur_raw = await self.db.ext.get_system_config(key)
                     cur = self._parse(cur_raw)
                     if not cur or uid in (cur.get("paid") or {}):
-                        break  # 已被他人记录，跳过
-                    if await self.db.ext.syscfg_cas(
-                        key, json.dumps({**cur, "paid": paid}, ensure_ascii=False), cur_raw or None
-                    ):
-                        break
+                        await self.db.conn.rollback()
+                        continue
+                    if payout > 0:
+                        await self.db.add_player_gold(uid, payout, commit=False)
+                    new_paid = dict(cur.get("paid") or {})
+                    new_paid[uid] = payout
+                    await self.db.ext.set_system_config(
+                        key, json.dumps({**cur, "paid": new_paid}, ensure_ascii=False), commit=False
+                    )
+                    await self.db.conn.commit()
+                    paid = new_paid
+                    if payout > 0:
+                        results.append(
+                            f"🎉 {info.get('name', uid[:8])} 押中 {amount:,} → 赢得 {payout:,} 灵石")
+                except Exception as e:
+                    try:
+                        await self.db.conn.rollback()
+                    except Exception:
+                        pass
+                    logger.warning(f"[天道盘] 奖金发放失败，留待补发（{uid}）: {e}")
+                    continue
             # 全部发完：清 pending 与 sweep 标记（尽力而为）
             cur_raw = await self.db.ext.get_system_config(key)
             cur = self._parse(cur_raw)
@@ -206,36 +223,36 @@ class DaoBetManager:
         if not (self.MIN_BET <= amount <= self.MAX_BET):
             return False, f"❌ 单注需在 {self.MIN_BET:,} - {self.MAX_BET:,} 灵石之间。"
 
-        date, state = await self._get_or_create()
-        bets = dict(state.get("bets") or {})
-        my = bets.get(uid) or {}
-        if my.get("side") and my.get("side") != side:
-            return False, "❌ 本日你已押过另一边，天意不可三心二意（明日再来）。"
+        date = self._today()
+        key = self._key(date)
+        await self.db.ext.ensure_system_config_table()
+        try:
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[天道盘] 开启押注事务失败: {e}")
+            return False, "⚠️ 天道盘正忙，请稍后再试。"
 
-        # 条件原子扣款
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (amount, uid, amount)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 灵石不足！你当前持有 {player.gold:,}。"
-
-        # CAS 更新池体（失败退款重试）
-        for _ in range(3):
-            raw = await self._load_raw(date)
+        try:
+            raw = await self.db.ext.get_system_config(key)
             cur = self._parse(raw)
             if not cur:
                 cur = {"date": date, "red_pool": 0, "blue_pool": 0, "bets": {}, "settled": False}
             if cur.get("settled"):
-                await self.db.add_player_gold(uid, amount)
+                await self.db.conn.rollback()
                 return False, "⏰ 本日天道盘已结算，押注资金已退还。明日请早！"
             new_bets = dict(cur.get("bets") or {})
             mine = new_bets.get(uid) or {}
-            # v3.57.1 修复：CAS 重试期间可能在旧快照之外被押了另一边，必须复核并退款
             if mine.get("side") and mine.get("side") != side:
-                await self.db.add_player_gold(uid, amount)
+                await self.db.conn.rollback()
                 return False, "❌ 本日你已押过另一边，天意不可三心二意（明日再来）。"
+
+            # v3.80.0：池体复核、条件扣款、写盘同事务，失败整体回滚（不再先扣后退）
+            if not await self.db.deduct_player_gold_if(uid, amount, commit=False):
+                fresh = await self.db.get_player_by_id(uid)
+                balance = fresh.gold if fresh else 0
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！你当前持有 {balance:,}。"
+
             new_bets[uid] = {
                 "side": side,
                 "amount": int(mine.get("amount", 0)) + amount,
@@ -244,14 +261,20 @@ class DaoBetManager:
             new_state = {**cur,
                          f"{side}_pool": int(cur.get(f"{side}_pool", 0)) + amount,
                          "bets": new_bets}
-            if await self.db.ext.syscfg_cas(self._key(date), json.dumps(new_state, ensure_ascii=False), raw or None):
-                state = new_state
-                break
-            # v3.52.7 修复(资金增发)：CAS 失败只重试，不在此退款——
-            # 原实现每败一次退一次，3 连败净赚 2 倍注额；或"先退款后成功"白得免费上桌
-        else:
-            await self.db.add_player_gold(uid, amount)  # 仅最终放弃时退款一次（扣款1次=退款1次）
+            await self.db.ext.set_system_config(key, json.dumps(new_state, ensure_ascii=False), commit=False)
+            await self.db.conn.commit()
+            state = new_state
+        except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"[天道盘] 押注落盘失败: {e}")
             return False, "⚠️ 天道盘正忙，请稍后再试。"
+
+        fresh = await self.db.get_player_by_id(uid)
+        if fresh:
+            player.gold = fresh.gold
 
         red, blue = int(state.get("red_pool", 0)), int(state.get("blue_pool", 0))
         my_amt = int((state.get("bets") or {}).get(uid, {}).get("amount", 0))

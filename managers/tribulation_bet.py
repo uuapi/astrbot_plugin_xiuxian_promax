@@ -199,8 +199,7 @@ class TribulationBetManager:
             if amount < MIN_BET or amount > MAX_BET:
                 return False, f"❌ 下注金额需在 {MIN_BET} - {MAX_BET} 灵石之间。"
 
-            if better.gold < amount:
-                return False, f"❌ 灵石不足！你只有 {better.gold:,} 灵石。"
+            # v3.80.0：余额以事务内 DB 条件扣款为准，不再用调用方过期快照拦截/提示
 
             # v3.56.0 修复：重读奖池、条件扣款、写入注单放进同一事务
             # （原实现先扣款提交再 CAS 写池，CAS 失败再单独退款：扣款与写池之间崩溃/异常
@@ -230,8 +229,10 @@ class TribulationBetManager:
                     (amount, better.user_id, amount)
                 )
                 if cursor.rowcount == 0:
+                    fresh = await self.db.get_player_by_id(better.user_id)
+                    balance = fresh.gold if fresh else 0
                     await self.db.conn.rollback()
-                    return False, f"❌ 灵石不足！你只有 {better.gold:,} 灵石。"
+                    return False, f"❌ 灵石不足！你只有 {balance:,} 灵石。"
 
                 bets[better.user_id] = {"amount": amount, "side": side}
                 cur["bets"] = bets
@@ -241,7 +242,9 @@ class TribulationBetManager:
             except Exception:
                 await self.db.conn.rollback()
                 raise
-            better.gold = max(0, getattr(better, "gold", 0) - amount)
+            fresh = await self.db.get_player_by_id(better.user_id)
+            if fresh:
+                better.gold = fresh.gold
 
             bets = pool["bets"]
             total = sum(v["amount"] for v in bets.values())

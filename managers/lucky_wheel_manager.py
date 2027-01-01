@@ -63,39 +63,65 @@ class LuckyWheelManager:
 
     async def spin(self, player: Player, paid: bool) -> Tuple[bool, str]:
         """转动一次罗盘：paid=False 为每日免费抽，paid=True 为付费抽（1000 灵石/次）。
-        v3.23.0：限次/扣费全部走原子设施（syscfg_claim_slot / syscfg_spend），并发不可绕过。"""
+        v3.80.0：限次占用、条件扣款、奖励发放与调用方快照同步全部收进单事务，
+        任一步失败整体回滚，不再出现白扣次数/灵石或调用方余额过期。"""
         uid = player.user_id
-        if paid:
-            if not await self.db.ext.syscfg_claim_slot(self._paid_key(uid), self.PAID_LIMIT):
-                return False, f"❌ 今日付费抽取已达上限（{self.PAID_LIMIT} 次），明日再来！"
-            # v3.57.2：条件原子扣款（原实现先读余额再 add_player_gold，并发下可只扣一次/白嫖）
-            if not await self.db.deduct_player_gold_if(uid, self.PAID_COST):
-                await self.db.ext.syscfg_adjust_number(self._paid_key(uid), -1)
-                fresh = await self.db.get_player_by_id(uid)
-                balance = fresh.gold if fresh else 0
-                return False, f"❌ 灵石不足！付费转动需 {self.PAID_COST:,} 灵石（当前持有 {balance:,}）。"
-        else:
-            if not await self.db.ext.syscfg_claim_slot(self._free_key(uid), self.FREE_PER_DAY):
+        key = self._paid_key(uid) if paid else self._free_key(uid)
+        limit = self.PAID_LIMIT if paid else self.FREE_PER_DAY
+
+        await self.db.ext.ensure_system_config_table()
+        try:
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[wheel] 开启事务失败: {e}")
+            return False, "❌ 罗盘正忙，请稍后再试。"
+
+        try:
+            raw_cnt = await self.db.ext.get_system_config(key)
+            cnt = int(raw_cnt) if raw_cnt and str(raw_cnt).lstrip("-").isdigit() else 0
+            if cnt >= limit:
+                await self.db.conn.rollback()
+                if paid:
+                    return False, f"❌ 今日付费抽取已达上限（{self.PAID_LIMIT} 次），明日再来！"
                 return False, (
                     "❌ 今日免费转动已用完！\n"
                     f"💡 可用 /罗盘 抽 <次数> 付费转动（{self.PAID_COST:,} 灵石/次，每日限 {self.PAID_LIMIT} 次）"
                 )
 
-        # 按权重抽取
-        slot = random.choices(self.SLOTS, weights=[s["weight"] for s in self.SLOTS], k=1)[0]
+            if paid:
+                if not await self.db.deduct_player_gold_if(uid, self.PAID_COST, commit=False):
+                    fresh = await self.db.get_player_by_id(uid)
+                    balance = fresh.gold if fresh else 0
+                    await self.db.conn.rollback()
+                    return False, f"❌ 灵石不足！付费转动需 {self.PAID_COST:,} 灵石（当前持有 {balance:,}）。"
 
-        # 发放奖励
-        gain_text = "💨 什么都没抽到…"
-        try:
+            await self.db.ext.set_system_config(key, str(cnt + 1), commit=False)
+
+            # 按权重抽取
+            slot = random.choices(self.SLOTS, weights=[s["weight"] for s in self.SLOTS], k=1)[0]
+
+            # 发放奖励（与次数占用/扣款同事务）
+            gain_text = "💨 什么都没抽到…"
             if slot["type"] == "gold":
-                await self.db.add_player_gold(uid, slot["value"])
+                await self.db.add_player_gold(uid, slot["value"], commit=False)
                 gain_text = f"{slot['icon']} 获得 {slot['value']:,} 灵石！"
             elif slot["type"] == "exp":
-                await self.db.add_player_exp(uid, slot["value"])
+                await self.db.add_player_exp(uid, slot["value"], commit=False)
                 gain_text = f"{slot['icon']} 获得 {slot['value']:,} 修为！"
+
+            await self.db.conn.commit()
         except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
             logger.error(f"[wheel] 发放奖励失败: {e}")
             return False, "❌ 奖励发放失败，请联系管理员核查。"
+
+        fresh = await self.db.get_player_by_id(uid)
+        if fresh:
+            player.gold = fresh.gold
+            player.experience = fresh.experience
 
         return True, (
             f"🎡【幸运罗盘】指针飞速旋转……\n"
