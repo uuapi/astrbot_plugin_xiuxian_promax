@@ -163,36 +163,41 @@ class StorageRingManager:
             return False, reason
 
         orig_player = player  # 保留调用方对象引用，结束时同步物品，防止调用方后续用旧数据覆盖
+        orig_items_json = getattr(orig_player, "storage_ring_items", None)
         if not external_transaction:
             await self.db.begin_immediate()
         try:
             if not external_transaction:
                 fresh_player = await self.db.get_player_by_id(player.user_id)
                 if not fresh_player:
-                    if not external_transaction:
-                        await self.db.conn.rollback()
+                    await self.db.conn.rollback()
                     return False, "玩家不存在或已被删除"
                 player = fresh_player
-                
+
             items = player.get_storage_ring_items()
+            if not isinstance(items, dict):
+                items = {}
 
             # v6.20 无限空间：不再因容量拒绝入库（容量校验变量已随该改动废弃）
 
-            items[item_name] = items.get(item_name, 0) + count
+            items[item_name] = int(items.get(item_name, 0) or 0) + count
             player.set_storage_ring_items(items)
-            orig_player.set_storage_ring_items(items)  # 同步调用方对象
-
-            if not external_transaction:
-                await self.db.update_player_fields(player.user_id, storage_ring_items=player.storage_ring_items)
-                await self.db.conn.commit()
 
             capacity = self.get_total_capacity(player)
             used = self.get_used_slots(player)
+            warning = None if silent else self.get_space_warning(player)
+
+            if not external_transaction:
+                # v3.98.0：先算完容量/警告再落库提交，避免提交后异常留下半完成状态
+                await self.db.update_player_fields(
+                    player.user_id, storage_ring_items=player.storage_ring_items, commit=False
+                )
+                await self.db.conn.commit()
+            orig_player.set_storage_ring_items(items)  # 提交后（或外层事务内）同步调用方对象
 
             if silent:
                 return True, ""
 
-            warning = self.get_space_warning(player)
             msg = f"已将【{item_name}】x{count} 存入储物戒（{used}/{capacity}容量）"
             if warning:
                 msg += f"\n{warning}"
@@ -200,6 +205,11 @@ class StorageRingManager:
         except Exception:
             if not external_transaction:
                 await self.db.conn.rollback()
+            elif orig_items_json is not None:
+                try:
+                    orig_player.storage_ring_items = orig_items_json
+                except Exception:
+                    pass
             raise
 
     async def retrieve_item(self, player: Player, item_name: str, count: int = 1, external_transaction: bool = False) -> Tuple[bool, str]:
@@ -212,6 +222,7 @@ class StorageRingManager:
             return False, "取出数量必须大于 0"
 
         orig_player = player  # 同步调用方对象，防止其后续 update_player 回滚本次取出
+        orig_items_json = getattr(orig_player, "storage_ring_items", None)
         # v3.52.8：新增 external_transaction 模式（与 store_item 对齐）——调用方事务内
         # 挂账不提交，由调用方统一 commit/rollback；业务失败时也不回滚外层事务
         if not external_transaction:
@@ -223,6 +234,8 @@ class StorageRingManager:
                     await self.db.conn.rollback()
                 return False, "玩家数据不存在，请重新踏入仙途"
             items = player.get_storage_ring_items()
+            if not isinstance(items, dict):
+                items = {}
 
             if item_name not in items:
                 if not external_transaction:
@@ -241,19 +254,26 @@ class StorageRingManager:
                 items[item_name] = current_count - count
 
             player.set_storage_ring_items(items)
-            orig_player.set_storage_ring_items(items)  # 同步调用方对象
-            await self.db.update_player_fields(
-                player.user_id, storage_ring_items=player.storage_ring_items,
-                commit=not external_transaction)
-            if not external_transaction:
-                await self.db.conn.commit()
-
             capacity = self.get_ring_capacity(player.storage_ring)
             used = self.get_used_slots(player)
+
+            # v3.98.0：事务内单次提交，提交前异常可完整回滚且不污染调用方内存快照
+            await self.db.update_player_fields(
+                player.user_id, storage_ring_items=player.storage_ring_items, commit=False
+            )
+            if not external_transaction:
+                await self.db.conn.commit()
+            orig_player.set_storage_ring_items(items)
+
             return True, f"已从储物戒取出【{item_name}】x{count}（{used}/{capacity}容量）"
         except Exception:
             if not external_transaction:
                 await self.db.conn.rollback()
+            elif orig_items_json is not None:
+                try:
+                    orig_player.storage_ring_items = orig_items_json
+                except Exception:
+                    pass
             raise
 
     async def discard_item(self, player: Player, item_name: str, count: int = 1) -> Tuple[bool, str]:
@@ -273,6 +293,8 @@ class StorageRingManager:
                 await self.db.conn.rollback()
                 return False, "玩家数据不存在，请重新踏入仙途"
             items = player.get_storage_ring_items()
+            if not isinstance(items, dict):
+                items = {}
 
             if item_name not in items:
                 await self.db.conn.rollback()
@@ -291,12 +313,16 @@ class StorageRingManager:
                 discard_count = count
 
             player.set_storage_ring_items(items)
-            orig_player.set_storage_ring_items(items)  # 同步调用方对象
-            await self.db.update_player_fields(player.user_id, storage_ring_items=player.storage_ring_items)
-            await self.db.conn.commit()
-
             capacity = self.get_ring_capacity(player.storage_ring)
             used = self.get_used_slots(player)
+
+            # v3.98.0：容量计算在提交前完成，异常整体回滚且不污染调用方
+            await self.db.update_player_fields(
+                player.user_id, storage_ring_items=player.storage_ring_items, commit=False
+            )
+            await self.db.conn.commit()
+            orig_player.set_storage_ring_items(items)
+
             return True, f"已丢弃【{item_name}】x{discard_count}（{used}/{capacity}容量）"
         except Exception:
             await self.db.conn.rollback()
@@ -350,28 +376,43 @@ class StorageRingManager:
         return " / ".join(names)
 
     async def upgrade_ring(self, player: Player, new_ring_name: str) -> Tuple[bool, str]:
-        can_upgrade, error_msg = self.check_upgrade_requirement(player, new_ring_name)
-        if not can_upgrade:
-            return False, error_msg
+        # v3.98.0：事务内重读最新玩家并复核境界/容量，防止并发重复扣款升级同一戒指
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
 
-        ring_config = self.get_storage_ring_config(new_ring_name)
-        old_ring = player.storage_ring
-        old_capacity = self.get_ring_capacity(old_ring)
-        new_capacity = ring_config.get("capacity", 20)
-        
-        price = ring_config.get("price", 0)
-        # 条件原子扣款并写字段（单语句）：余额被并发扣减至不足时安全失败
-        spent = await self.db.spend_player_gold_for_fields(
-            player.user_id, price, storage_ring=new_ring_name
-        )
-        if not spent:
-            if price > 0:
-                return False, f"❌ 灵石不足！\n【{new_ring_name}】需要 {price:,} 灵石"
-            return False, "储物戒升级失败，请稍后再试。"
+            can_upgrade, error_msg = self.check_upgrade_requirement(fresh, new_ring_name)
+            if not can_upgrade:
+                await self.db.conn.rollback()
+                return False, error_msg
 
-        if price > 0:
-            player.gold -= price
-        player.storage_ring = new_ring_name
+            ring_config = self.get_storage_ring_config(new_ring_name)
+            old_ring = fresh.storage_ring
+            old_capacity = self.get_ring_capacity(old_ring)
+            new_capacity = ring_config.get("capacity", 20)
+
+            price = int(ring_config.get("price", 0) or 0)
+            # 条件原子扣款并写字段（单语句）：余额不足时安全失败
+            spent = await self.db.spend_player_gold_for_fields(
+                player.user_id, price, commit=False, storage_ring=new_ring_name
+            )
+            if not spent:
+                await self.db.conn.rollback()
+                if price > 0:
+                    return False, f"❌ 灵石不足！\n【{new_ring_name}】需要 {price:,} 灵石"
+                return False, "储物戒升级失败，请稍后再试。"
+
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        latest = await self.db.get_player_by_id(player.user_id) or fresh
+        player.gold = int(latest.gold or 0)
+        player.storage_ring = latest.storage_ring
 
         cost_msg = f"\n消耗灵石：{price:,}" if price > 0 else ""
         return True, (

@@ -57,25 +57,29 @@ async def build_player_combat_stats(
     include_title: bool = True,
     include_equipment_bonus: bool = True,
     include_sect_defense: bool = False,
+    refresh_player: bool = True,
+    include_impart: bool = True,
 ) -> CombatStats:
     """按玩家最新快照构建完整战斗属性（调用方应在事务内重读 player 后调用）"""
     cm = combat_mgr or CombatManager()
     impart_hp = impart_mp = impart_atk = impart_crit = 0.0
-    try:
-        info = await db.ext.get_impart_info(player.user_id)
-        if info:
-            impart_hp = float(info.impart_hp_per or 0)
-            impart_mp = float(info.impart_mp_per or 0)
-            impart_atk = float(info.impart_atk_per or 0)
-            impart_crit = float(info.impart_know_per or 0)
-    except Exception:
-        pass
-    try:
-        latest = await db.get_player_by_id(player.user_id)
-        if latest is not None:
-            player = latest
-    except Exception:
-        pass
+    if include_impart:
+        try:
+            info = await db.ext.get_impart_info(player.user_id)
+            if info:
+                impart_hp = float(info.impart_hp_per or 0)
+                impart_mp = float(info.impart_mp_per or 0)
+                impart_atk = float(info.impart_atk_per or 0)
+                impart_crit = float(info.impart_know_per or 0)
+        except Exception:
+            pass
+    if refresh_player:
+        try:
+            latest = await db.get_player_by_id(player.user_id)
+            if latest is not None:
+                player = latest
+        except Exception:
+            pass
 
     try:
         if impart_hp or impart_mp:

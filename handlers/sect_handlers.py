@@ -1,7 +1,7 @@
 # handlers/sect_handlers.py
 import time
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
-from astrbot.api.all import At
 from ..managers.sect_manager import SectManager
 from ..data.data_manager import DataBase
 from ..models_extended import UserStatus
@@ -169,20 +169,20 @@ class SectHandlers:
         yield event.plain_result(msg)
 
     async def handle_sect_battle(self, event: AstrMessageEvent, target: str = ""):
-        """宗门大比切磋（受天道压制 + 限制次数与冷却）"""
+        """宗门大比切磋（受天道压制 + 限制次数与冷却）
+        v3.98.0：次数/冷却/完整战斗属性/战果结算合并单事务，失败整体回滚。"""
         user_id = event.get_sender_id()
+        await self.db.ext.ensure_system_config_table()
         is_active = await self.db.ext.get_system_config("sect_battle_active")
         if is_active != "1":
             yield event.plain_result("❌ 当前没有宗门大比活动。")
             return
-            
-        target_id = extract_at_target(event, target)
 
+        target_id = extract_at_target(event, target)
         if not target_id or target_id == user_id:
             yield event.plain_result("❌ 请使用 @某人 指定你的对手，且不能挑战自己。")
             return
 
-        # ===== 核心修复 1：检查冷却时间 (5分钟) =====
         now = int(time.time())
         cooldown_key = f"sect_battle_cd_{user_id}"
         last_time_str = await self.db.ext.get_system_config(cooldown_key)
@@ -192,106 +192,113 @@ class SectHandlers:
                 remain = 300 - (now - last_time)
                 yield event.plain_result(f"❌ 大比调息中，请 {remain // 60} 分 {remain % 60} 秒后再战。")
                 return
-        
-        # ===== 核心修复 2：检查每日挑战次数上限 (3次) =====
-        today_str = time.strftime('%Y-%m-%d')
+
+        today_str = time.strftime('%Y%m%d', time.localtime(now))
         daily_key = f"sect_battle_daily_{user_id}_{today_str}"
-        # v3.25.5：预检仅作提示（真正的原子占坑在进入战斗前执行）
         count = await self.db.ext.syscfg_get_number(daily_key)
         if count >= 3:
             yield event.plain_result("❌ 你今日的大比切磋次数已达上限（3次），请明日再来。")
             return
 
-        # 动态导入，防止循环依赖
-        from ..managers.combat_manager import CombatManager, CombatStats
-        from ..core import EquipmentManager
-        from ..managers.pet_manager import PetManager
-        
+        from ..managers.combat_manager import CombatManager
+        from ..managers.combat_snapshot import build_player_combat_stats
+
         cm = CombatManager()
-        em = EquipmentManager(self.db, self.config_manager)
-        pet_mgr = PetManager(self.db)
-        
-        async def get_stats(uid):
-            p = await self.db.get_player_by_id(uid)
-            if not p: return None
-            hp, mp = cm.calculate_hp_mp(p.experience)
-            atk = cm.calculate_atk(p.experience, p.atkpractice, 0, p.physical_damage, p.magic_damage, p.cultivation_type)
-            effects = em.get_combat_effects(p)
-            pet = await pet_mgr.get_pet(uid)
-            if pet:
-                pet_eff = pet_mgr.get_pet_combat_effects(pet)
-                for k, v in pet_eff.items(): effects[k] = effects.get(k, 0) + v
-            return CombatStats(user_id=uid, name=p.user_name or uid, hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk, effects=effects,
-                               exp=p.experience,
-                               element=(cm.get_element_from_name(p.main_technique) or cm.get_element_from_name(p.weapon)))
 
-        p1_stats = await get_stats(user_id)
-        p2_stats = await get_stats(target_id)
+        async def claim_slot(key: str, limit: int):
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '0', ?) "
+                "ON CONFLICT(key) DO NOTHING",
+                (key, now),
+            )
+            cursor = await self.db.conn.execute(
+                "UPDATE system_config SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), "
+                "updated_at = ? WHERE key = ? AND CAST(value AS INTEGER) < ?",
+                (now, key, limit),
+            )
+            if cursor.rowcount <= 0:
+                return None
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (key,)
+            ) as cur:
+                row = await cur.fetchone()
+            return int(row[0]) if row and str(row[0]).lstrip('-').isdigit() else 0
 
-        if not p1_stats or not p2_stats:
-            yield event.plain_result("❌ 双方都必须是已踏入仙途的修士。")
-            return
+        await self.db.begin_immediate()
+        try:
+            # 事务内复核冷却与次数，避免并发连发绕过限制
+            last_time_str = await self.db.ext.get_system_config(cooldown_key)
+            if last_time_str and last_time_str.isdigit():
+                last_time = int(last_time_str)
+                if now - last_time < 300:
+                    remain = 300 - (now - last_time)
+                    await self.db.conn.rollback()
+                    yield event.plain_result(f"❌ 大比调息中，请 {remain // 60} 分 {remain % 60} 秒后再战。")
+                    return
 
-        # ===== v6.16 盲选换职业（大比特色）：发起者可带参数盲选职业，战斗以所选职业倍率计算 =====
-        # 用法：/大比切磋 @人 剑 —— 双方均按盲选职业倍率重算攻击（被克方无感知，是"盲"选）
-        CLASS_MULT = {"剑修": 1.5, "魔修": 1.3, "佛修": 0.6}
-        note_msg = ""
-        _full_args = extract_command_args(event, target, "大比切磋")
-        _tokens = _full_args.split()
-        picked = _tokens[-1] if _tokens and _tokens[-1] in ("剑修", "剑", "魔修", "魔", "佛修", "佛") else (target or "").strip()
-        if picked in ("剑修", "剑", "魔修", "魔", "佛修", "佛"):
-            picked = {"剑": "剑修", "魔": "魔修", "佛": "佛修"}.get(picked, picked)
-            base1 = cm.calculate_atk(p1_stats.exp, 0, 0, 0, 0, "灵修")
-            base2 = cm.calculate_atk(p2_stats.exp, 0, 0, 0, 0, "灵修")
-            p1_stats.atk = int(base1 * CLASS_MULT.get(picked, 1.0)) + 300
-            p2_stats.atk = int(base2 * 1.0) + 300  # 防守方不盲选，保持常倍
-            note_msg = f"\n🎯 你盲选了【{picked}】出战！（对方不知情，攻击倍率已按 {picked} 计算）"
-            # 注：原此处有一段"换命符"半成品死代码（创建 StorageRingManager 后从未使用，
-            # 且传入 dict 当 ConfigManager 会踩类型坑）。经查【换命符】并不存在于任何物品
-            # 配置中，功能永远无法触发，已移除。若日后在 config/items.json 上架该物品，
-            # 可在此实现"防守方携带换命符自动消耗、攻击倍率与盲选方持平"的反埋伏机制。
+            count = await claim_slot(daily_key, 3)
+            if count is None:
+                await self.db.conn.rollback()
+                yield event.plain_result("❌ 你今日的大比切磋次数已达上限（3次），请明日再来。")
+                return
+            await self.db.ext.set_system_config(cooldown_key, str(now), commit=False)
 
-        # 扣除次数与记录冷却（进入战斗才扣除）
-        # v3.25.5：次数改原子限次认领（原 read-then-write 在并发连发下可刷爆 3 次/日）
-        if not await self.db.ext.syscfg_claim_slot(daily_key, 3):
-            yield event.plain_result("❌ 你今日的大比切磋次数已达上限（3次），请明日再来。")
-            return
-        await self.db.ext.set_system_config(cooldown_key, str(now))
+            p1 = await self.db.get_player_by_id(user_id)
+            p2 = await self.db.get_player_by_id(target_id)
+            if not p1 or not p2:
+                await self.db.conn.rollback()
+                yield event.plain_result("❌ 双方都必须是已踏入仙途的修士。")
+                return
 
-        # 进行天道压制战斗
-        result = cm.player_vs_player_balanced(p1_stats, p2_stats)
-        log = "\n".join(result['combat_log'])
-        if note_msg:
-            log = note_msg + "\n\n" + log
-        
-         # ===== 核心修复：参与即有奖 =====
-        if result["winner"] == user_id:
-            # 挑战者胜
-            try:
-                from ..managers.title_hooks import TitleHooks
-                # v3.25.5 修复：bump 需要 Player 对象，原代码传入 CombatStats 导致称号永不发放
-                p1_real = await self.db.get_player_by_id(user_id)
-                tmsg = await TitleHooks(self.db).bump(p1_real, "sect_battle_win") if p1_real else ""
-                if tmsg: extra_pre = tmsg
-                else: extra_pre = ""
-            except Exception:
-                extra_pre = ""
-            extra_msg = extra_pre + await self.sect_mgr.record_battle_result(user_id, is_winner=True)
-            await self.sect_mgr.record_battle_result(target_id, is_winner=False) # 败者保底
-            yield event.plain_result(f"{log}\n\n🏆 你赢下了这场大比！{extra_msg}\n(今日剩余次数：{3 - (count + 1)})")
-            
-        elif result["winner"] == target_id:
-            # 被挑战者胜（v3.57.2：防守方每日奖励限 3 次，防小号刷贡献）
-            def_key = f"sect_battle_def_{target_id}_{time.strftime('%Y%m%d')}"
-            if await self.db.ext.syscfg_claim_slot(def_key, 3):
-                extra_msg = await self.sect_mgr.record_battle_result(target_id, is_winner=True)
+            # v3.98.0：统一完整战斗属性口径（传承/装备固定攻防/功法特效/称号/套装/灵兽/配置五行/宗门玄壁阵）
+            p1_stats = await build_player_combat_stats(
+                self.db, p1, cm, self.config_manager, include_sect_defense=True
+            )
+            p2_stats = await build_player_combat_stats(
+                self.db, p2, cm, self.config_manager, include_sect_defense=True
+            )
+
+            # ===== v6.16 盲选换职业（大比特色）：发起者可带参数盲选职业，战斗以所选职业倍率计算 =====
+            CLASS_MULT = {"剑修": 1.5, "魔修": 1.3, "佛修": 0.6}
+            note_msg = ""
+            _full_args = extract_command_args(event, target, "大比切磋")
+            _tokens = _full_args.split()
+            picked = _tokens[-1] if _tokens and _tokens[-1] in ("剑修", "剑", "魔修", "魔", "佛修", "佛") else (target or "").strip()
+            if picked in ("剑修", "剑", "魔修", "魔", "佛修", "佛"):
+                picked = {"剑": "剑修", "魔": "魔修", "佛": "佛修"}.get(picked, picked)
+                base1 = cm.calculate_atk(p1_stats.exp, 0, 0, 0, 0, "灵修")
+                base2 = cm.calculate_atk(p2_stats.exp, 0, 0, 0, 0, "灵修")
+                p1_stats.atk = int(base1 * CLASS_MULT.get(picked, 1.0)) + 300
+                p2_stats.atk = int(base2 * 1.0) + 300  # 防守方不盲选，保持常倍
+                note_msg = f"\n🎯 你盲选了【{picked}】出战！（对方不知情，攻击倍率已按 {picked} 计算）"
+
+            result = cm.player_vs_player_balanced(p1_stats, p2_stats)
+            log = "\n".join(result['combat_log'])
+            if note_msg:
+                log = note_msg + "\n\n" + log
+
+            if result["winner"] == user_id:
+                extra_msg = await self.sect_mgr._apply_battle_result_in_tx(user_id, is_winner=True, now=now)
+                await self.sect_mgr._apply_battle_result_in_tx(target_id, is_winner=False, now=now)
+                reply = f"{log}\n\n🏆 你赢下了这场大比！{extra_msg}\n(今日剩余次数：{3 - count})"
+            elif result["winner"] == target_id:
+                def_key = f"sect_battle_def_{target_id}_{today_str}"
+                if await claim_slot(def_key, 3) is not None:
+                    extra_msg = await self.sect_mgr._apply_battle_result_in_tx(target_id, is_winner=True, now=now)
+                else:
+                    extra_msg = "\n（对方今日防守奖励已达上限）"
+                await self.sect_mgr._apply_battle_result_in_tx(user_id, is_winner=False, now=now)
+                reply = f"{log}\n\n💀 你输掉了这场大比...对方获得了荣誉。{extra_msg}\n(今日剩余次数：{3 - count})"
             else:
-                extra_msg = "\n（对方今日防守奖励已达上限）"
-            await self.sect_mgr.record_battle_result(user_id, is_winner=False) # 败者保底
-            yield event.plain_result(f"{log}\n\n💀 你输掉了这场大比...对方获得了荣誉。{extra_msg}\n(今日剩余次数：{3 - (count + 1)})")
-            
-        else:
-            # 平局
-            await self.sect_mgr.record_battle_result(user_id, is_winner=False)
-            await self.sect_mgr.record_battle_result(target_id, is_winner=False)
-            yield event.plain_result(f"{log}\n\n⚖️ 平局！双方各获得一份参与奖。\n(今日剩余次数：{3 - (count + 1)})")
+                await self.sect_mgr._apply_battle_result_in_tx(user_id, is_winner=False, now=now)
+                await self.sect_mgr._apply_battle_result_in_tx(target_id, is_winner=False, now=now)
+                reply = f"{log}\n\n⚖️ 平局！双方各获得一份参与奖。\n(今日剩余次数：{3 - count})"
+
+            await self.db.conn.commit()
+        except Exception as e:
+            await self.db.conn.rollback()
+            logger.warning(f"[宗门大比] 切磋结算异常，已回滚次数与冷却: {e}")
+            yield event.plain_result("❌ 大比切磋失败，本次次数与冷却未扣除，请稍后再试。")
+            return
+
+        yield event.plain_result(reply)

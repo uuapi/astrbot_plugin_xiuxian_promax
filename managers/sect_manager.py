@@ -718,69 +718,73 @@ class SectManager:
         lines.append("💡 /宗门捐献 <灵石> 为宗门出力，灵石转化为贡献与建设度")
         return "\n".join(lines)
 
+    async def _apply_battle_result_in_tx(self, user_id: str, is_winner: bool = True, now: int = None) -> str:
+        """事务内写入大比结果（不自行开启/提交事务，供 record_battle_result 与大比切磋复用）"""
+        now = int(now or time.time())
+        title_msg = ""
+        player = await self.db.get_player_by_id(user_id)
+        if not player or player.sect_id == 0:
+            return ""
+
+        score_key = f"sect_score_{player.sect_id}"
+        if is_winner:
+            # ===== 胜者逻辑 =====
+            win_key = f"sect_battle_wins_{user_id}"
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '1', ?) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value = CAST(CAST(system_config.value AS INTEGER) + 1 AS TEXT), updated_at = ?",
+                (win_key, now, now)
+            )
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (win_key,)
+            ) as cur:
+                row = await cur.fetchone()
+            current_wins = int(row[0]) if row and str(row[0]).lstrip('-').isdigit() else 1
+
+            # v3.57.2：统一走称号系统（事务内重读+落库），移除手写展示位称号与重复提示
+            try:
+                from .title_hooks import TitleHooks
+                grant_msg = await TitleHooks(self.db).bump_value(player, "sect_battle_win", current_wins)
+                if grant_msg:
+                    title_msg += grant_msg
+            except Exception as e:
+                logger.warning(f"大比称号写入图鉴失败: {e}")
+
+            await self.db.conn.execute(
+                "UPDATE players SET sect_contribution = sect_contribution + 100 WHERE user_id = ?",
+                (user_id,)
+            )
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '10', ?) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value = CAST(CAST(system_config.value AS INTEGER) + 10 AS TEXT), updated_at = ?",
+                (score_key, now, now)
+            )
+            return f"\n🏅 你为大比赢得一场胜利！宗门贡献+100，宗门积分+10。{title_msg}"
+
+        # ===== 败者/平局保底逻辑 =====
+        await self.db.conn.execute(
+            "UPDATE players SET sect_contribution = sect_contribution + 20 WHERE user_id = ?",
+            (user_id,)
+        )
+        await self.db.conn.execute(
+            "INSERT INTO system_config (key, value, updated_at) VALUES (?, '2', ?) "
+            "ON CONFLICT(key) DO UPDATE SET "
+            "value = CAST(CAST(system_config.value AS INTEGER) + 2 AS TEXT), updated_at = ?",
+            (score_key, now, now)
+        )
+        return ""  # 败者不弹额外提示，避免刷屏
+
     async def record_battle_result(self, user_id: str, is_winner: bool = True) -> str:
         """记录大比结果，胜利者发称号，失败/平局发保底（v3.78.0：胜场/称号/贡献/积分单事务）"""
         await self.db.ext.ensure_system_config_table()
         now = int(time.time())
-        title_msg = ""
         await self.db.begin_immediate()
         try:
-            player = await self.db.get_player_by_id(user_id)
-            if not player or player.sect_id == 0:
-                await self.db.conn.rollback()
-                return ""
-
-            score_key = f"sect_score_{player.sect_id}"
-            if is_winner:
-                # ===== 胜者逻辑 =====
-                win_key = f"sect_battle_wins_{user_id}"
-                await self.db.conn.execute(
-                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, '1', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET "
-                    "value = CAST(CAST(system_config.value AS INTEGER) + 1 AS TEXT), updated_at = ?",
-                    (win_key, now, now)
-                )
-                async with self.db.conn.execute(
-                    "SELECT value FROM system_config WHERE key = ?", (win_key,)
-                ) as cur:
-                    row = await cur.fetchone()
-                current_wins = int(row[0]) if row and str(row[0]).lstrip('-').isdigit() else 1
-
-                # v3.57.2：统一走称号系统（事务内重读+落库），移除手写展示位称号与重复提示
-                try:
-                    from .title_hooks import TitleHooks
-                    grant_msg = await TitleHooks(self.db).bump_value(player, "sect_battle_win", current_wins)
-                    if grant_msg:
-                        title_msg += grant_msg
-                except Exception as e:
-                    logger.warning(f"大比称号写入图鉴失败: {e}")
-
-                await self.db.conn.execute(
-                    "UPDATE players SET sect_contribution = sect_contribution + 100 WHERE user_id = ?",
-                    (user_id,)
-                )
-                await self.db.conn.execute(
-                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, '10', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET "
-                    "value = CAST(CAST(system_config.value AS INTEGER) + 10 AS TEXT), updated_at = ?",
-                    (score_key, now, now)
-                )
-                await self.db.conn.commit()
-                return f"\n🏅 你为大比赢得一场胜利！宗门贡献+100，宗门积分+10。{title_msg}"
-
-            # ===== 败者/平局保底逻辑 =====
-            await self.db.conn.execute(
-                "UPDATE players SET sect_contribution = sect_contribution + 20 WHERE user_id = ?",
-                (user_id,)
-            )
-            await self.db.conn.execute(
-                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '2', ?) "
-                "ON CONFLICT(key) DO UPDATE SET "
-                "value = CAST(CAST(system_config.value AS INTEGER) + 2 AS TEXT), updated_at = ?",
-                (score_key, now, now)
-            )
+            msg = await self._apply_battle_result_in_tx(user_id, is_winner, now)
             await self.db.conn.commit()
-            return ""  # 败者不弹额外提示，避免刷屏
+            return msg
         except Exception:
             await self.db.conn.rollback()
             raise
