@@ -109,22 +109,27 @@ class BountyAssist:
         target = await self.db.get_player_by_id(target_id)
         tname = (target.user_name if target and target.user_name else target_id[:8])
 
-        # 每个悬赏最多3人助力（每人限1次）
-        week_id = f"bounty_{bounty['id']}" if "id" in bounty else f"bounty_{target_id}_{bounty.get('start_time', 0)}"
-        aid_key = f"bounty_assist_{week_id}"
-
-        # 助力奖励：该悬赏奖励的10%
-        try:
-            rewards = json.loads(bounty.get("rewards", "{}"))
-        except Exception:
-            rewards = {}
-        stone = int(rewards.get("stone", 0) * 0.10)
-        exp = int(rewards.get("exp", 0) * 0.10)
-
-        # 事务内校验助力名额 + 登记 + 发奖 + 功德，避免占坑后发奖失败或重复助力
+        # v3.99.0：事务内重读悬赏有效性、编号与奖励，避免用过期快照给已结束/已变更悬赏助力
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            fresh_raw = await self.db.ext.get_active_bounty(target_id)
+            if not fresh_raw:
+                await self.db.conn.rollback()
+                return False, "❌ 对方当前没有进行中的悬赏。"
+            bounty = dict(fresh_raw)
+            # 每个悬赏最多3人助力（每人限1次）
+            week_id = f"bounty_{bounty['id']}" if "id" in bounty else f"bounty_{target_id}_{bounty.get('start_time', 0)}"
+            aid_key = f"bounty_assist_{week_id}"
+
+            # 助力奖励：该悬赏奖励的10%
+            try:
+                rewards = json.loads(bounty.get("rewards", "{}"))
+            except Exception:
+                rewards = {}
+            stone = int(rewards.get("stone", 0) * 0.10)
+            exp = int(rewards.get("exp", 0) * 0.10)
+
             raw_helpers = await self.db.ext.get_system_config(aid_key)
             helpers = []
             if raw_helpers:

@@ -307,7 +307,8 @@ class SectManager:
         if stone_amount <= 0: return False, "❌ 捐献数量必须大于0！"
 
         # v3.56.0 修复：个人扣款/加贡献与宗门入账放进同一事务，任一步失败整体回滚
-        # （原实现两段独立提交，宗门入账失败或中途崩溃时灵石已扣而宗门没收到）
+        # v3.99.0：周榜/周报计数并入同一事务，避免提交后异常导致捐献成功但榜单丢失
+        await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
             fresh = await self.db.get_player_by_id(user_id)
@@ -329,21 +330,24 @@ class SectManager:
             if sect_upd.rowcount == 0:
                 await self.db.conn.rollback()
                 return False, "❌ 宗门信息异常，捐献已取消（灵石未扣除）。"
+
+            week = time.strftime('%G-W%V')
+            now = int(time.time())
+            for cfg_key in (
+                f"sect_donate_week_{fresh.sect_id}_{week}",
+                f"sect_donate_user_{user_id}_{week}",
+                f"weekly_donate_{user_id}_{week}",
+            ):
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "value = CAST(CAST(system_config.value AS INTEGER) + ? AS TEXT), updated_at = ?",
+                    (cfg_key, str(stone_amount), now, stone_amount, now)
+                )
             await self.db.conn.commit()
         except Exception:
             await self.db.conn.rollback()
             raise
-
-        # v3.48.0：宗门捐献周榜（原子累加，周键自动轮转）
-        try:
-            import time as _time
-            week = _time.strftime('%G-W%V')
-            await self.db.ext.syscfg_adjust_number(f"sect_donate_week_{fresh.sect_id}_{week}", stone_amount)
-            await self.db.ext.syscfg_adjust_number(f"sect_donate_user_{user_id}_{week}", stone_amount)
-            # v3.49.0 周报记录
-            await self.db.ext.syscfg_adjust_number(f"weekly_donate_{user_id}_{week}", stone_amount)
-        except Exception:
-            pass
 
         # 同步内存对象，供后续消息展示（按提交后最新落库结果同步）
         latest = await self.db.get_player_by_id(user_id)

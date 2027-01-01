@@ -142,6 +142,11 @@ class SpiritEyeManager:
         fresh = None
         await self.db.begin_immediate()
         try:
+            # v3.99.0：先校验玩家仍存在，缺失时回滚，不吞掉灵眼收取时间
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             cursor = await self.db.conn.execute(
                 "UPDATE spirit_eyes SET last_collect_time = ? WHERE owner_id = ? AND COALESCE(last_collect_time, claim_time, 0) = ?",
                 (now, player.user_id, last_collect)
@@ -149,7 +154,6 @@ class SpiritEyeManager:
             if cursor.rowcount == 0:
                 await self.db.conn.rollback()
                 return False, "❌ 收取失败：收益可能刚被领取过，请稍后再试。"
-            fresh = await self.db.get_player_by_id(player.user_id)
             await self.db.add_player_exp(player.user_id, exp_income, commit=False)
             await self.db.conn.commit()
         except Exception:

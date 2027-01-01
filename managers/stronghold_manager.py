@@ -144,6 +144,11 @@ class StrongholdManager:
                 if sect_id <= 0:
                     await self.db.conn.rollback()
                     return False, "🚫 散修无法参与灵脉之争。先 /创建宗门 或 /加入宗门，为本宗而战！"
+                # v3.99.0：事务内校验宗门真实存在，防止残留 sect_id 的幽灵宗门占脉/领奖
+                sect = await self.db.ext.get_sect_by_id(sect_id)
+                if not sect:
+                    await self.db.conn.rollback()
+                    return False, "❌ 宗门信息异常，无法参与灵脉之争。"
 
                 raw = await self.db.ext.get_system_config(data_key)
                 try:
