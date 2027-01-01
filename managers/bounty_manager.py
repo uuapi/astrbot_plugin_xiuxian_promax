@@ -371,29 +371,41 @@ class BountyManager:
                 "UPDATE players SET gold = MIN(gold + ?, ?), experience = MIN(experience + ?, ?) WHERE user_id = ?",
                 (stone_reward, MAX_VALUE, exp_reward, MAX_VALUE, player.user_id)
             )
+            item_lines = []
+            if self.storage_ring_manager:
+                try:
+                    item_table = rewards.get("item_table") or active.get("target_type", "gather")
+                    dropped_items = await self._roll_bounty_items(player, item_table)
+                    if dropped_items:
+                        fresh = await self.db.get_player_by_id(player.user_id)
+                        if fresh:
+                            for item_name, count in dropped_items:
+                                success, _ = await self.storage_ring_manager.store_item(
+                                    fresh, item_name, count, silent=True, external_transaction=True
+                                )
+                                if success:
+                                    item_lines.append(f"  · {item_name} x{count}")
+                                else:
+                                    item_lines.append(f"  · {item_name} x{count}（储物戒已满，丢失）")
+                            await self.db.update_player_fields(
+                                player.user_id, storage_ring_items=fresh.storage_ring_items, commit=False
+                            )
+                except Exception:
+                    logger.warning("悬赏物品奖励发放异常", exc_info=True)
             await self.db.conn.commit()
         except Exception:
             await self.db.conn.rollback()
             raise
 
+        fresh_player = await self.db.get_player_by_id(player.user_id)
+        if fresh_player:
+            player.gold = fresh_player.gold
+            player.experience = fresh_player.experience
+            player.set_storage_ring_items(fresh_player.get_storage_ring_items())
+
         item_msg = ""
-        if self.storage_ring_manager:
-            try:
-                rewards = json.loads(active["rewards"])
-                item_table = rewards.get("item_table") or active.get("target_type", "gather")
-                dropped_items = await self._roll_bounty_items(player, item_table)
-                if dropped_items:
-                    lines = []
-                    for item_name, count in dropped_items:
-                        success, _ = await self.storage_ring_manager.store_item(player, item_name, count, silent=True)
-                        if success:
-                            lines.append(f"  · {item_name} x{count}")
-                        else:
-                            lines.append(f"  · {item_name} x{count}（储物戒已满，丢失）")
-                    if lines:
-                        item_msg = "\n\n📦 获得物品：\n" + "\n".join(lines)
-            except Exception:
-                logger.warning("悬赏物品奖励发放异常", exc_info=True)
+        if item_lines:
+            item_msg = "\n\n📦 获得物品：\n" + "\n".join(item_lines)
 
         rewards = json.loads(active["rewards"])
         diff_name = rewards.get("difficulty_name", rewards.get("difficulty", "未知"))
@@ -406,13 +418,26 @@ class BountyManager:
         )
 
     async def abandon_bounty(self, player: Player) -> Tuple[bool, str]:
-        active = await self.db.ext.get_active_bounty(player.user_id)
-        if not active:
-            return False, "你当前没有进行中的悬赏任务。"
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            active = await self.db.ext.get_active_bounty(player.user_id)
+            if not active:
+                await self.db.conn.rollback()
+                return False, "你当前没有进行中的悬赏任务。"
 
-        await self.db.ext.cancel_bounty(player.user_id)
-        abandon_cooldown = int(time.time()) + 1800
-        await self.db.ext.set_system_config(f"bounty_abandon_cd_{player.user_id}", str(abandon_cooldown))
+            await self.db.conn.execute(
+                "UPDATE bounty_tasks SET status = 0 WHERE user_id = ? AND status = 1",
+                (player.user_id,)
+            )
+            abandon_cooldown = int(time.time()) + 1800
+            await self.db.ext.set_system_config(
+                f"bounty_abandon_cd_{player.user_id}", str(abandon_cooldown), commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, f"已放弃悬赏：{active['bounty_name']}\n⚠️ 30分钟内无法接取新悬赏"
 
     # -------- 进度与奖励 --------

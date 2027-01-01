@@ -102,39 +102,54 @@ class TreasureHuntManager:
             return False, ""
 
     async def grab(self, player: Player) -> Tuple[bool, str]:
-        """/夺宝：先到先得（v3.23.0 改 CAS 抢占：修改后的 JSON 原子覆写，失败即被人抢先）"""
+        """/夺宝：先到先得（v3.76.0 起抢占与发奖单事务原子完成）"""
         now = int(time.time())
-        # v3.56.0 修复：以数据库里读到的原始 JSON 作为 CAS 期望旧值
-        # （原实现自造 {claimed: False, claimed_by: None} 旧值，与 try_spawn 写入的
-        # 无 claimed_by 键的 JSON 永不相等，导致 /夺宝 永远失败）
-        old_raw = await self.db.ext.get_system_config(self._active_key())
-        active = {}
-        if old_raw:
-            try:
-                parsed = json.loads(old_raw)
-                active = parsed if isinstance(parsed, dict) else {}
-            except (json.JSONDecodeError, TypeError):
-                active = {}
-        if not active or active.get("claimed"):
-            return False, "🏜️ 原野空空，当前没有现世的天材地宝。静待天道异象吧。"
-        if now > active.get("expire_ts", 0):
-            return False, "💨 宝物灵光已散（已过期消散）。"
+        key = self._active_key()
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            old_raw = await self.db.ext.get_system_config(key)
+            active = {}
+            if old_raw:
+                try:
+                    parsed = json.loads(old_raw)
+                    active = parsed if isinstance(parsed, dict) else {}
+                except (json.JSONDecodeError, TypeError):
+                    active = {}
+            if not active or active.get("claimed"):
+                await self.db.conn.rollback()
+                return False, "🏜️ 原野空空，当前没有现世的天材地宝。静待天道异象吧。"
+            if now > active.get("expire_ts", 0):
+                await self.db.conn.rollback()
+                return False, "💨 宝物灵光已散（已过期消散）。"
 
-        # CAS 抢占：原子写入已领取状态
-        new_active = {**active, "claimed": True, "claimed_by": player.user_name or player.user_id[:8]}
-        claimed = await self.db.ext.syscfg_cas(self._active_key(), json.dumps(new_active, ensure_ascii=False), old_raw)
-        if not claimed:
-            return False, "💨 差之毫厘！宝物刚被其他道友夺走……"
-        active = new_active
+            # 事务内 CAS 抢占：仅当活动宝物 JSON 未被改写时才写入已领取状态
+            new_active = {**active, "claimed": True, "claimed_by": player.user_name or player.user_id[:8]}
+            cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+                (json.dumps(new_active, ensure_ascii=False), now, key, old_raw)
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "💨 差之毫厘！宝物刚被其他道友夺走……"
 
-        exp_gain = int(active.get("exp", 0))
-        gold_gain = int(active.get("gold", 0))
-        if gold_gain > 0:
-            await self.db.add_player_gold(player.user_id, gold_gain)
-        if exp_gain > 0:
-            await self.db.add_player_exp(player.user_id, exp_gain)
+            exp_gain = int(new_active.get("exp", 0))
+            gold_gain = int(new_active.get("gold", 0))
+            if gold_gain > 0:
+                await self.db.add_player_gold(player.user_id, gold_gain, commit=False)
+            if exp_gain > 0:
+                await self.db.add_player_exp(player.user_id, exp_gain, commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
-        lines = [f"🌈 你赶在所有道友之前，夺得了【{active['name']}】！"]
+        fresh = await self.db.get_player_by_id(player.user_id)
+        if fresh:
+            player.gold = fresh.gold
+            player.experience = fresh.experience
+
+        lines = [f"🌈 你赶在所有道友之前，夺得了【{new_active['name']}】！"]
         if exp_gain:
             lines.append(f"📈 修为：+{exp_gain:,}")
         if gold_gain:

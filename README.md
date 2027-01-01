@@ -8,16 +8,16 @@
 
 <br>
 
-<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/releases"><img src="https://img.shields.io/badge/Version-v3.75.0-D4AF37?style=flat-square&labelColor=1a1a2e" alt="Version"/></a>
+<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/releases"><img src="https://img.shields.io/badge/Version-v3.76.0-D4AF37?style=flat-square&labelColor=1a1a2e" alt="Version"/></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python"/></a>
 <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-3.4+-FF6B35?style=flat-square" alt="AstrBot"/></a>
-<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/actions"><img src="https://img.shields.io/badge/Tests-411%20Passing-2EA043?style=flat-square&logo=githubactions&logoColor=white" alt="Tests"/></a>
+<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/actions"><img src="https://img.shields.io/badge/Tests-419%20Passing-2EA043?style=flat-square&logo=githubactions&logoColor=white" alt="Tests"/></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-1F6FEB?style=flat-square" alt="License"/></a>
 <a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/stargazers"><img src="https://img.shields.io/github/stars/uuapi/astrbot_plugin_xiuxian_promax?style=flat-square&color=gold" alt="Stars"/></a>
 
 <br>
 
-**292 指令** · **52 管理器** · **35+ 玩法系统** · **411 项自动化测试** · **并发加固**
+**292 指令** · **52 管理器** · **35+ 玩法系统** · **419 项自动化测试** · **并发加固**
 
 [功能特色](#-功能特色) · [快速上手](#-快速上手) · [指令大全](#-指令大全) · [架构设计](#-架构设计) · [测试](#-测试) · [版本历程](#-版本历程) · [配置](#%EF%B8%8F-配置) · [贡献](#-贡献)
 
@@ -385,7 +385,7 @@ astrbot_plugin_xiuxian_promax/
 │
 ├── config/                        # 游戏数值配置（17 个 JSON）
 ├── resources/                     # 图片资源（字体+背景）
-├── tests/                         # 测试套件（411 项，含指令 E2E）
+├── tests/                         # 测试套件（419 项，含指令 E2E）
 └── scripts/                       # 开发脚本
 ```
 
@@ -426,7 +426,7 @@ astrbot_plugin_xiuxian_promax/
 | 编译（164 个 .py） | ✅ 0 错误 |
 | AST 语法检查 | ✅ ALL SYNTAX OK |
 | 静态 12 类规则 | ✅ 0 残留 |
-| 单元 + 集成 + 并发回归 + 指令 E2E | ✅ **411/411 OK** |
+| 单元 + 集成 + 并发回归 + 指令 E2E | ✅ **419/419 OK** |
 | 指令覆盖 | ✅ 292 条 · 缺失 0 |
 | 导入烟测（30 模块） | ✅ 30/30 |
 
@@ -475,6 +475,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 | `test_new_gameplay_v3_73_0.py` | 6 | 常规Boss事务化 · 战利品/称号拍卖快照同步 |
 | `test_new_gameplay_v3_74_0.py` | 4 | 师徒传功/传承/双修/道侣试炼事务与快照同步 |
 | `test_new_gameplay_v3_75_0.py` | 5 | 登仙台/灵根品阶/轮回宝阁/仙缘商店/轮回天赋事务与快照同步 |
+| `test_new_gameplay_v3_76_0.py` | 8 | 藏宝图/天材地宝/玩家悬赏/系统悬赏/奇遇/秘境探索事务与快照同步 |
 
 测试环境：**真实临时 SQLite 数据库**（migration v30 全量建表），
 验证完整业务闭环而非 mock。覆盖单元/集成/边界/并发四种测试类型。
@@ -536,7 +537,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 ## 📋 版本历程
 
 <details open>
-<summary><b>📖 62 个版本迭代 · 35+ 玩法系统</b></summary>
+<summary><b>📖 63 个版本迭代 · 35+ 玩法系统</b></summary>
 
 | 版本 | 主题 | 新增系统 |
 |:---|:---|:---|
@@ -602,6 +603,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 | **v3.73.0** | 🔧 玩法深化与修正（第十一批） | **常规Boss**：修复 `BossManager` 未保存 `config_manager` 导致带武器/心法挑战时五行解析触发 `AttributeError` 的崩溃；击杀/失败分支改为单事务完成 Boss 击杀权/扣血、灵石奖励与战斗后气血/真元写回，并发抢杀失败也保留本场战损；**天机阁战利品拍卖**：出价/加价后同步调用方最新灵石；结算保持单事务发奖/退款/清空且重复结算幂等；**天道封号台**：竞拍后同步调用方最新灵石与封号加成；占位写入改为仅空值可覆盖的原子 upsert，修复空占位行导致无法竞得的问题；无表结构变更；新增 6 项回归测试（累计 402 项） |
 | **v3.74.0** | 🔧 玩法深化与修正（第十二批） | **仙府传功**：事务内读取双方最新境界校验，日限/受功者限次/修为与功德发放原子提交，受功者限次失败自动回滚传功者名额，成功后同步双方快照；**传承属性**：事务内原子累加并拒绝未知属性类型，防并发覆盖；**双修**：接受请求改为单事务校验道侣互斥/修为差/冷却，原子占位双方冷却、发放修为、删除请求并同步调用方；**道侣试炼**：未查看面板时记录动作也会自动创建当周任务，进度更新事务化防并发丢失，领奖后同步调用方灵石/修为；无表结构变更；新增 4 项回归测试（累计 406 项） |
 | **v3.75.0** | 🔧 玩法深化与修正（第十三批） | **登仙台**：捐献改为单事务完成条件扣款、资金累加、阶段进阶与全服发奖，移除过期低余额预检，兼容旧版 JSON 键，同步调用方最新灵石/修为；**灵根品阶**：移除过期低余额预检，洗髓成功/失败均按实际落库结果同步调用方灵石/永久加成；**轮回宝阁**：按 DB 最新周目校验兑换资格，兑换后同步调用方最新灵石/修为；**仙缘商店/突破卷/轮回天赋**：全部分支同步调用方灵石/仙缘点/属性/永久加成，天赋与突破卷按事务内最新状态校验并修正余额提示；无表结构变更；新增 5 项回归测试（累计 411 项） |
+| **v3.76.0** | 🔧 玩法深化与修正（第十四批） | **藏宝图/天材地宝**：探寻奖励与储物戒入库单事务完成并同步调用方灵石/储物戒；夺宝抢占与发奖单事务原子提交，并发仅一人得宝并同步调用方灵石/修为；**玩家悬赏**：移除过期低余额预检，发布/接单/完成/取消/过期退款整池 CAS 与资金操作单事务化并同步调用方灵石；**系统悬赏**：完成奖励与掉宝入库单事务发放并同步调用方，放弃悬赏与冷却写入原子化；**奇遇**：触发与选择结算单事务化，按事务内最新气血/功德计算并同步调用方，修复过期快照与重复领奖；**秘境探索**：状态清空、掉落/丹药/储物戒入库与修为灵石结算单事务化，幽影奖励原子发放并按最新修为战斗；无表结构变更；新增 8 项回归测试（累计 419 项） |
 
 </details>
 
@@ -618,7 +620,7 @@ cd astrbot_plugin_xiuxian_promax
 pip install ruff pyflakes
 
 # 提交前必须通过
-python -m unittest discover -s tests         # 411 项测试
+python -m unittest discover -s tests         # 419 项测试
 python scripts/check_syntax.py               # 语法检查
 ruff check . --select F821,F823,F401,F841,B007,E722  # Lint
 python scripts/_final_check.py               # 指令覆盖审计

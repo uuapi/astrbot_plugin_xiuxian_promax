@@ -230,7 +230,7 @@ class RiftManager:
         user_id: str
     ) -> Tuple[bool, str, Optional[Dict]]:
         """
-        完成秘境探索
+        完成秘境探索（v3.76.0：状态抢占、掉落、丹药/储物戒入库与修为灵石结算单事务原子完成）
         
         Args:
             user_id: 用户ID
@@ -238,104 +238,120 @@ class RiftManager:
         Returns:
             (成功标志, 消息, 奖励数据)
         """
-        # 1. 检查用户
-        player = await self.db.get_player_by_id(user_id)
-        if not player:
-            return False, "❌ 你还未踏入修仙之路！", None
-        
-        # 2. 检查CD状态
-        user_cd = await self.db.ext.get_user_cd(user_id)
-        if not user_cd or user_cd.type != UserStatus.EXPLORING:
-            return False, "❌ 你当前不在探索秘境！", None
-        
-        # 3. 检查时间
-        current_time = int(time.time())
-        if current_time < user_cd.scheduled_time:
-            remaining = user_cd.scheduled_time - current_time
-            minutes = remaining // 60
-            return False, f"❌ 探索尚未完成！还需要 {minutes} 分钟。", None
-
-        # v3.25.5：先原子抢占结算权（原门禁"先查后清"，并发双交都通过检查；
-        # 天骄榜 record_exp_gain 是原子累加，会被双计）
-        if not await self.db.ext.claim_user_free_if_type(user_id, UserStatus.EXPLORING):
-            return False, "❌ 你当前不在探索秘境！", None
-
-        # 4. 获取秘境信息（从extra_data中读取）
-        extra_data = user_cd.get_extra_data() if hasattr(user_cd, 'get_extra_data') else {}
-        rift_id = extra_data.get("rift_id", 0)
-        rift_level = extra_data.get("rift_level", 1)
-        
-        # 获取秘境配置
-        rift = await self.db.ext.get_rift_by_id(rift_id) if rift_id else None
-        rift_name = rift.rift_name if rift else "未知秘境"
-        
-        # 5. 根据秘境配置计算奖励
-        if rift:
-            rewards_config = rift.get_rewards()
-            exp_range = rewards_config.get("exp", [1000, 5000])
-            gold_range = rewards_config.get("gold", [500, 2000])
-            exp_reward = random.randint(exp_range[0], exp_range[1])
-            gold_reward = random.randint(gold_range[0], gold_range[1])
-            rift_level = rift.rift_level
-        else:
-            # 兼容旧数据，使用默认奖励
-            exp_reward = random.randint(1000, 5000)
-            gold_reward = random.randint(500, 2000)
-
-        # v3.19.0 每日秘境词缀（异常安全）
+        # 每日秘境词缀可能触发首次生成并写库，必须在开启结算事务前完成
+        mod = {}
         try:
             from .rift_enhance import RiftEnhanceManager
             mod = await RiftEnhanceManager(self.db).get_modifier()
+        except Exception:
+            pass
+
+        await self.db.begin_immediate()
+        try:
+            # 1. 检查用户
+            player = await self.db.get_player_by_id(user_id)
+            if not player:
+                await self.db.conn.rollback()
+                return False, "❌ 你还未踏入修仙之路！", None
+
+            # 2. 检查CD状态
+            user_cd = await self.db.ext.get_user_cd(user_id)
+            if not user_cd or user_cd.type != UserStatus.EXPLORING:
+                await self.db.conn.rollback()
+                return False, "❌ 你当前不在探索秘境！", None
+
+            # 3. 检查时间
+            current_time = int(time.time())
+            if current_time < user_cd.scheduled_time:
+                remaining = user_cd.scheduled_time - current_time
+                minutes = remaining // 60
+                await self.db.conn.rollback()
+                return False, f"❌ 探索尚未完成！还需要 {minutes} 分钟。", None
+
+            # 事务内原子抢占结算权（仅当仍为 EXPLORING 时清空状态）
+            cursor = await self.db.conn.execute(
+                "UPDATE user_cd SET type = 0, create_time = ?, scheduled_time = 0, extra_data = '{}' "
+                "WHERE user_id = ? AND type = ?",
+                (current_time, user_id, UserStatus.EXPLORING)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 你当前不在探索秘境！", None
+
+            # 4. 获取秘境信息（从extra_data中读取）
+            extra_data = user_cd.get_extra_data() if hasattr(user_cd, 'get_extra_data') else {}
+            rift_id = extra_data.get("rift_id", 0)
+            rift_level = extra_data.get("rift_level", 1)
+
+            # 获取秘境配置
+            rift = await self.db.ext.get_rift_by_id(rift_id) if rift_id else None
+            rift_name = rift.rift_name if rift else "未知秘境"
+
+            # 5. 根据秘境配置计算奖励
+            if rift:
+                rewards_config = rift.get_rewards()
+                exp_range = rewards_config.get("exp", [1000, 5000])
+                gold_range = rewards_config.get("gold", [500, 2000])
+                exp_reward = random.randint(exp_range[0], exp_range[1])
+                gold_reward = random.randint(gold_range[0], gold_range[1])
+                rift_level = rift.rift_level
+            else:
+                # 兼容旧数据，使用默认奖励
+                exp_reward = random.randint(1000, 5000)
+                gold_reward = random.randint(500, 2000)
+
+            # v3.19.0 每日秘境词缀（已在事务前读取）
             if "exp_mult" in mod:
                 exp_reward = int(exp_reward * mod["exp_mult"])
             if "gold_mult" in mod:
                 gold_reward = int(gold_reward * mod["gold_mult"])
-        except Exception:
-            pass
-        
-        # 随机事件
-        events = [
-            {"desc": "你发现了一处灵泉，修为大增！", "item_chance": 70},
-            {"desc": "你在秘境中击败了一只妖兽！", "item_chance": 80},
-            {"desc": "你找到了一个隐藏的宝箱！", "item_chance": 100},
-            {"desc": "你领悟了一些修炼心得。", "item_chance": 40},
-            {"desc": "你在秘境中遇到了前辈留下的传承！", "item_chance": 90}
-        ]
-        event = random.choice(events)
-        
-        # 6. 物品掉落（根据秘境等级）
-        dropped_items = []
-        item_msg = ""
-        dropped_items = await self._roll_rift_drops(player, rift_level, event["item_chance"])
-        pill_counts = {}
-        if dropped_items:
-            item_lines = []
-            for item_name, count in dropped_items:
-                # 检查是否为丹药，丹药存入丹药背包，其他存入储物戒
-                is_pill = self._is_pill_item(item_name)
-                if is_pill:
-                    pill_counts[item_name] = pill_counts.get(item_name, 0) + count
-                    item_lines.append(f"  · {item_name} x{count}（丹药背包）")
-                elif self.storage_ring_manager:
-                    success, _ = await self.storage_ring_manager.store_item(player, item_name, count, silent=True)
-                    if success:
-                        item_lines.append(f"  · {item_name} x{count}")
+
+            # 随机事件
+            events = [
+                {"desc": "你发现了一处灵泉，修为大增！", "item_chance": 70},
+                {"desc": "你在秘境中击败了一只妖兽！", "item_chance": 80},
+                {"desc": "你找到了一个隐藏的宝箱！", "item_chance": 100},
+                {"desc": "你领悟了一些修炼心得。", "item_chance": 40},
+                {"desc": "你在秘境中遇到了前辈留下的传承！", "item_chance": 90}
+            ]
+            event = random.choice(events)
+
+            # 6. 物品掉落（根据秘境等级）
+            item_msg = ""
+            dropped_items = await self._roll_rift_drops(player, rift_level, event["item_chance"])
+            pill_counts = {}
+            ring_changed = False
+            if dropped_items:
+                item_lines = []
+                for item_name, count in dropped_items:
+                    # 检查是否为丹药，丹药存入丹药背包，其他存入储物戒
+                    is_pill = self._is_pill_item(item_name)
+                    if is_pill:
+                        pill_counts[item_name] = pill_counts.get(item_name, 0) + count
+                        item_lines.append(f"  · {item_name} x{count}（丹药背包）")
+                    elif self.storage_ring_manager:
+                        success, _ = await self.storage_ring_manager.store_item(
+                            player, item_name, count, silent=True, external_transaction=True
+                        )
+                        if success:
+                            ring_changed = True
+                            item_lines.append(f"  · {item_name} x{count}")
+                        else:
+                            item_lines.append(f"  · {item_name} x{count}（储物戒已满，丢失）")
                     else:
-                        item_lines.append(f"  · {item_name} x{count}（储物戒已满，丢失）")
-                else:
-                    item_lines.append(f"  · {item_name} x{count}（无法存储）")
-            if item_lines:
-                item_msg = "\n\n📦 获得物品：\n" + "\n".join(item_lines)
-        
-        # 7. 应用奖励（v3.25.5：改原子记账，不再整行覆写快照）
-        await self.db.add_player_exp(user_id, exp_reward)
-        await self.db.add_player_gold(user_id, gold_reward)
-        # v3.57.2：仅在本次实际掉落丹药时，事务内基于最新背包写回，避免覆盖并发服用结果
-        if pill_counts:
-            await self.db.begin_immediate()
-            try:
-                fresh = await self.db.get_player_by_id(user_id)
-                inv = fresh.get_pills_inventory() if fresh else {}
+                        item_lines.append(f"  · {item_name} x{count}（无法存储）")
+                if item_lines:
+                    item_msg = "\n\n📦 获得物品：\n" + "\n".join(item_lines)
+
+            # 7. 事务内统一应用奖励与入库
+            await self.db.add_player_exp(user_id, exp_reward, commit=False)
+            await self.db.add_player_gold(user_id, gold_reward, commit=False)
+            if ring_changed:
+                await self.db.update_player_fields(
+                    user_id, storage_ring_items=player.storage_ring_items, commit=False
+                )
+            if pill_counts:
+                inv = player.get_pills_inventory()
                 if not isinstance(inv, dict):
                     inv = {}
                 for pname, pcount in pill_counts.items():
@@ -345,11 +361,11 @@ class RiftManager:
                     pills_inventory=json.dumps(inv, ensure_ascii=False),
                     commit=False,
                 )
-                await self.db.conn.commit()
                 player.set_pills_inventory(inv)
-            except Exception:
-                await self.db.conn.rollback()
-                raise
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         # v3.19.0 天骄榜：赛季修为增量（异常安全）
         try:
@@ -358,10 +374,7 @@ class RiftManager:
                 await SeasonManager(self.db).record_exp_gain(user_id, exp_reward)
         except Exception:
             pass
-        
-        # 8. 状态已在结算入口由 claim_user_free_if_type 原子清空，此处不再重复 set_user_free
-        # （避免清空并发新开的探索状态）
-        
+
         msg = f"""
 🌀 探索完成 - {rift_name}
 ━━━━━━━━━━━━━━━
@@ -371,7 +384,7 @@ class RiftManager:
 获得修为：+{exp_reward:,}
 获得灵石：+{gold_reward:,}{item_msg}
         """.strip()
-        
+
         reward_data = {
             "exp": exp_reward,
             "gold": gold_reward,
@@ -391,7 +404,8 @@ class RiftManager:
             logger.error(f"[藏宝图] 碎片掉落异常: {_e}")
         # ===== v3.38.0 秘境幽影：完成探索后 12% 概率遭遇隐藏幽影（额外战斗奖励） =====
         try:
-            shadow_msg = await self._shadow_encounter(user_id, player, rift_level)
+            fresh_player = await self.db.get_player_by_id(user_id) or player
+            shadow_msg = await self._shadow_encounter(user_id, fresh_player, rift_level)
             if shadow_msg:
                 msg = msg + "\n\n" + shadow_msg
         except Exception as e:
@@ -405,18 +419,19 @@ class RiftManager:
         if _random.random() >= 0.12:
             return ""
 
+        latest = await self.db.get_player_by_id(user_id) or player
         from .combat_manager import CombatManager, CombatStats
         cm = CombatManager()
-        hp, mp = cm.calculate_hp_mp(player.experience)
+        hp, mp = cm.calculate_hp_mp(latest.experience)
         atk = cm.calculate_atk(
-            player.experience, player.atkpractice, 0,
-            player.physical_damage, player.magic_damage, player.cultivation_type
+            latest.experience, latest.atkpractice, 0,
+            latest.physical_damage, latest.magic_damage, latest.cultivation_type
         )
         p_stats = CombatStats(
-            user_id=user_id, name=player.user_name or f"道友{user_id[:6]}",
+            user_id=user_id, name=latest.user_name or f"道友{user_id[:6]}",
             hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
-            exp=player.experience,
-            element=cm.get_element_from_name(player.main_technique) or cm.get_element_from_name(player.weapon),
+            exp=latest.experience,
+            element=cm.get_element_from_name(latest.main_technique) or cm.get_element_from_name(latest.weapon),
         )
         shadow_lv = max(1, rift_level)
         s_hp = int(600 * (1.2 ** (shadow_lv - 1)))
@@ -431,15 +446,35 @@ class RiftManager:
                 "👻【幽影袭来】秘境残念现身偷袭，你仓皇脱离（探索收益不受影响）！"
             )
 
-        # 幽影奖励：按幽影强度给修为 + 概率掉落引雷符/洗练石
+        # 幽影奖励：按幽影强度给修为 + 概率掉落引雷符/洗练石（单事务原子发放）
         bonus_exp = int(s_hp * 0.5)
-        await self.db.add_player_exp(user_id, bonus_exp)
         loot_note = ""
         roll = _random.random()
+        loot_item = None
         if self.storage_ring_manager and roll < 0.18:
-            item = "引雷符" if roll < 0.10 else "洗练石"
-            ok, _ = await self.storage_ring_manager.store_item(player, item, 1, silent=True)
-            loot_note = f"\n🎁 幽影遗落：【{item}】x1" + ("" if ok else "（储物戒已满，丢失）")
+            loot_item = "引雷符" if roll < 0.10 else "洗练石"
+
+        await self.db.begin_immediate()
+        try:
+            await self.db.add_player_exp(user_id, bonus_exp, commit=False)
+            loot_ok = False
+            if loot_item:
+                fresh = await self.db.get_player_by_id(user_id)
+                if fresh:
+                    loot_ok, _ = await self.storage_ring_manager.store_item(
+                        fresh, loot_item, 1, silent=True, external_transaction=True
+                    )
+                    if loot_ok:
+                        await self.db.update_player_fields(
+                            user_id, storage_ring_items=fresh.storage_ring_items, commit=False
+                        )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        if loot_item:
+            loot_note = f"\n🎁 幽影遗落：【{loot_item}】x1" + ("" if loot_ok else "（储物戒已满，丢失）")
         return (
             f"👻【幽影袭来】秘境深处的残念现身，被你一剑破灭！\n"
             f"📈 幽影馈赠：修为 +{bonus_exp:,}{loot_note}"

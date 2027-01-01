@@ -10,8 +10,6 @@
 import random
 from typing import Tuple
 
-from astrbot.api import logger
-
 from ..data.data_manager import DataBase
 from ..models import Player
 
@@ -177,10 +175,6 @@ class TreasureMapManager:
                             await self.db.update_player_fields(
                                 uid, storage_ring_items=fresh.storage_ring_items, commit=False
                             )
-                            try:
-                                player.set_storage_ring_items(fresh.get_storage_ring_items())
-                            except Exception:
-                                pass
                             stored = True
                 if not stored:
                     await self.db.add_player_gold(uid, value * 3000, commit=False)
@@ -194,6 +188,11 @@ class TreasureMapManager:
         except Exception:
             await self.db.conn.rollback()
             raise
+        fresh = await self.db.get_player_by_id(uid)
+        if fresh:
+            player.gold = fresh.gold
+            player.experience = fresh.experience
+            player.set_storage_ring_items(fresh.get_storage_ring_items())
         lines.append("━━━━━━━━━━━━━━━")
         left = await self.get_maps(uid)
         lines.append(f"🗺️ 剩余藏宝图：{left} 张 · 继续收集碎片再接再厉")

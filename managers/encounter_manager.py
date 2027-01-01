@@ -69,30 +69,35 @@ class EncounterManager:
         if random.randint(1, 100) > chance:
             return None
 
-        # 已有未结算的奇遇则不再叠加（但已过期的残留自动清除）
-        existing = await self.db.ext.get_system_config(self._storage_key(player.user_id))
-        if existing:
-            try:
-                old_payload = json.loads(existing)
-                if int(time.time()) > int(old_payload.get("expire", 0)):
-                    # 过期残留：清除并继续本次触发
-                    await self.db.ext.set_system_config(self._storage_key(player.user_id), "")
-                else:
-                    return None  # 真正未结算且未过期
-            except Exception:
-                await self.db.ext.set_system_config(self._storage_key(player.user_id), "")
-
-        # 按境界筛选可用事件
-        eligible = [ev for ev in EVENT_POOL if player.level_index >= ev.get("min_level", 0)]
-        if not eligible:
-            return None
-        event = random.choice(eligible)
-
-        payload = {
-            "key": event["key"],
-            "expire": int(time.time()) + self.CHOICE_EXPIRE,
-        }
-        await self.db.ext.set_system_config(self._storage_key(player.user_id), json.dumps(payload, ensure_ascii=False))
+        key = self._storage_key(player.user_id)
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            # 已有未结算的奇遇则不再叠加（过期残留在同一事务内被新事件覆盖）
+            existing = await self.db.ext.get_system_config(key)
+            if existing:
+                try:
+                    old_payload = json.loads(existing)
+                    if int(time.time()) <= int(old_payload.get("expire", 0)):
+                        await self.db.conn.rollback()
+                        return None  # 真正未结算且未过期
+                except Exception:
+                    pass
+            # 按境界筛选可用事件
+            eligible = [ev for ev in EVENT_POOL if player.level_index >= ev.get("min_level", 0)]
+            if not eligible:
+                await self.db.conn.rollback()
+                return None
+            event = random.choice(eligible)
+            payload = {
+                "key": event["key"],
+                "expire": int(time.time()) + self.CHOICE_EXPIRE,
+            }
+            await self.db.ext.set_system_config(key, json.dumps(payload, ensure_ascii=False), commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         option_lines = "\n".join(
             f"  [{i}] {opt['label']}" for i, opt in enumerate(event["options"], 1)
@@ -107,110 +112,151 @@ class EncounterManager:
         )
 
     async def resolve_choice(self, player: Player, choice: int) -> Tuple[bool, str]:
-        """处理玩家的奇遇选择"""
-        raw = await self.db.ext.get_system_config(self._storage_key(player.user_id))
-        if not raw:
-            return False, "❌ 你当前没有进行中的奇遇。"
-
-        key = self._storage_key(player.user_id)
+        """处理玩家的奇遇选择（v3.76.0：认领与结算单事务，事务内重读最新玩家）"""
+        uid = player.user_id
+        key = self._storage_key(uid)
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
         try:
-            payload = json.loads(raw)
-        except Exception:
-            await self.db.ext.syscfg_cas(key, "", raw)
-            return False, "❌ 奇遇数据异常，已清除。"
+            raw = await self.db.ext.get_system_config(key)
+            if not raw:
+                await self.db.conn.rollback()
+                return False, "❌ 你当前没有进行中的奇遇。"
 
-        if int(time.time()) > int(payload.get("expire", 0)):
-            await self.db.ext.syscfg_cas(key, "", raw)
-            return False, "⌛ 奇遇已消散于风中（超时未选择）。"
+            try:
+                payload = json.loads(raw)
+            except Exception:
+                await self.db.conn.execute(
+                    "DELETE FROM system_config WHERE key = ? AND value = ?", (key, raw)
+                )
+                await self.db.conn.commit()
+                return False, "❌ 奇遇数据异常，已清除。"
 
-        event = self.events.get(payload.get("key", ""))
-        if not event:
-            await self.db.ext.syscfg_cas(key, "", raw)
-            return False, "❌ 未知奇遇事件，已清除。"
+            if int(time.time()) > int(payload.get("expire", 0)):
+                await self.db.conn.execute(
+                    "DELETE FROM system_config WHERE key = ? AND value = ?", (key, raw)
+                )
+                await self.db.conn.commit()
+                return False, "⌛ 奇遇已消散于风中（超时未选择）。"
 
-        if choice < 1 or choice > len(event["options"]):
-            return False, f"❌ 请输入 1-{len(event['options'])} 的编号。"
+            event = self.events.get(payload.get("key", ""))
+            if not event:
+                await self.db.conn.execute(
+                    "DELETE FROM system_config WHERE key = ? AND value = ?", (key, raw)
+                )
+                await self.db.conn.commit()
+                return False, "❌ 未知奇遇事件，已清除。"
 
-        # v3.56.0 修复：用 CAS 原子认领（仅当值仍为本次读到的 raw 才清空），
-        # 并发两次选择只有一次成功，杜绝重复领奖；失败时也不覆盖新触发的奇遇
-        claimed = await self.db.ext.syscfg_cas(key, "", raw)
-        if not claimed:
-            return False, "⌛ 奇遇已结算，请勿重复选择。"
+            if choice < 1 or choice > len(event["options"]):
+                await self.db.conn.rollback()
+                return False, f"❌ 请输入 1-{len(event['options'])} 的编号。"
 
-        option = event["options"][choice - 1]
-        weight = option.get("weight")
-
-        # 离开类选项直接结算
-        if weight == "leave":
-            return True, "🚶 你谨慎地离开了，世间机缘，随缘而已。"
-
-        # 风险类 55% 成功；善行必成；恶行 70% 成功；稳妥类 85% 成功
-        fail = False
-        if weight == "risk":
-            fail = random.random() > 0.55
-        elif weight == "evil":
-            fail = random.random() > 0.7
-        elif weight == "safe":
-            fail = random.random() > 0.85
-        elif weight == "good":
-            fail = False
-
-        outcome = option.get("lose") if fail else option.get("win")
-        if not outcome:
-            return True, "🤔 你尝试了一番，却一无所获……"
-
-        lines = [f"🎲【{event['title']}】你选择了「{option['label']}」", "━━━━━━━━━━━━━━━"]
-
-        if fail:
-            lines.append("💀 事情朝糟糕的方向发展了...")
-        else:
-            lines.append("🎉 你的抉择带来了回报！")
-
-        scale = self._reward_scale(player)
-        # lose 中的 gold/exp 数值语义是"损失量"，失败时必须取负发放，否则输局反而发钱
-        if fail:
-            gold = -abs(int(outcome.get("gold", 0)))
-            exp = -abs(int(outcome.get("exp", 0)))
-        else:
-            gold = int(outcome.get("gold", 0) * scale)
-            exp = int(outcome.get("exp", 0) * scale)
-            # 境界封顶：单次奇遇灵石收益不超过当前境界的水位（炼气 2,800 → 满级 30,000）
-            gold = min(gold, self._level_gold_cap(player))
-        hp_pct = float(outcome.get("hp_pct", 0))
-        karma = int(outcome.get("karma", 0))
-        item = outcome.get("item")
-
-        # v3.25.5：奖励/损失全部原子记账（不再整行覆写快照）
-        if gold:
-            await self.db.add_player_gold(player.user_id, gold)
-            lines.append(f"{'获得' if gold > 0 else '损失'}灵石：{gold:+,}")
-        if exp:
-            await self.db.add_player_exp(player.user_id, exp)
-            lines.append(f"{'获得' if exp > 0 else '损失'}修为：{exp:+,}")
-        if hp_pct:
-            lost = int(player.hp * hp_pct)
-            player.hp = max(1, player.hp - lost)
-            await self.db.update_player_fields(player.user_id, hp=player.hp)
-            lines.append(f"损失气血：-{lost:,}")
-        if karma:
-            await self.db.conn.execute(
-                "UPDATE players SET karma = karma + ? WHERE user_id = ?",
-                (karma, player.user_id)
+            # 事务内 CAS 认领：仅当值仍为本次读到的 raw 才清空，
+            # 并发两次选择只有一次成功，杜绝重复领奖；失败时也不覆盖新触发的奇遇
+            cur = await self.db.conn.execute(
+                "DELETE FROM system_config WHERE key = ? AND value = ?", (key, raw)
             )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "⌛ 奇遇已结算，请勿重复选择。"
+
+            option = event["options"][choice - 1]
+            weight = option.get("weight")
+
+            # 离开类选项直接结算
+            if weight == "leave":
+                await self.db.conn.commit()
+                return True, "🚶 你谨慎地离开了，世间机缘，随缘而已。"
+
+            # 风险类 55% 成功；善行必成；恶行 70% 成功；稳妥类 85% 成功
+            fail = False
+            if weight == "risk":
+                fail = random.random() > 0.55
+            elif weight == "evil":
+                fail = random.random() > 0.7
+            elif weight == "safe":
+                fail = random.random() > 0.85
+            elif weight == "good":
+                fail = False
+
+            outcome = option.get("lose") if fail else option.get("win")
+            if not outcome:
+                await self.db.conn.commit()
+                return True, "🤔 你尝试了一番，却一无所获……"
+
+            fresh = await self.db.get_player_by_id(uid)
+            snapshot = fresh or player
+            lines = [f"🎲【{event['title']}】你选择了「{option['label']}」", "━━━━━━━━━━━━━━━"]
+
+            if fail:
+                lines.append("💀 事情朝糟糕的方向发展了...")
+            else:
+                lines.append("🎉 你的抉择带来了回报！")
+
+            scale = self._reward_scale(snapshot)
+            # lose 中的 gold/exp 数值语义是"损失量"，失败时必须取负发放，否则输局反而发钱
+            if fail:
+                gold = -abs(int(outcome.get("gold", 0)))
+                exp = -abs(int(outcome.get("exp", 0)))
+            else:
+                gold = int(outcome.get("gold", 0) * scale)
+                exp = int(outcome.get("exp", 0) * scale)
+                # 境界封顶：单次奇遇灵石收益不超过当前境界的水位（炼气 2,800 → 满级 30,000）
+                gold = min(gold, self._level_gold_cap(snapshot))
+            hp_pct = float(outcome.get("hp_pct", 0))
+            karma = int(outcome.get("karma", 0))
+            item = outcome.get("item")
+
+            # 奖励/损失在事务内统一记账，任一环节异常整体回滚
+            if gold:
+                await self.db.add_player_gold(uid, gold, commit=False)
+                lines.append(f"{'获得' if gold > 0 else '损失'}灵石：{gold:+,}")
+            if exp:
+                await self.db.add_player_exp(uid, exp, commit=False)
+                lines.append(f"{'获得' if exp > 0 else '损失'}修为：{exp:+,}")
+            if hp_pct:
+                cur_hp = int(snapshot.hp or 0)
+                lost = int(cur_hp * hp_pct)
+                new_hp = max(1, cur_hp - lost)
+                await self.db.update_player_fields(uid, hp=new_hp, commit=False)
+                lines.append(f"损失气血：-{lost:,}")
+            if karma:
+                await self.db.conn.execute(
+                    "UPDATE players SET karma = karma + ? WHERE user_id = ?",
+                    (karma, uid)
+                )
+                new_karma = (getattr(snapshot, "karma", 0) or 0) + karma
+                if karma > 0:
+                    lines.append(f"✨功德 +{karma}（当前功德 {new_karma}）：奇遇概率与突破成功率提升")
+                else:
+                    lines.append(f"🌑业力 {karma}（当前 {new_karma}）：突破成功率降低，多行善可消解")
+
+            if item and self.storage_ring_mgr and not fail:
+                item_name = item.get("name", "")
+                item_count = int(item.get("count", 1))
+                ring_owner = fresh or player
+                success, _ = await self.storage_ring_mgr.store_item(
+                    ring_owner, item_name, item_count, silent=True, external_transaction=True
+                )
+                if success:
+                    if fresh:
+                        await self.db.update_player_fields(
+                            uid, storage_ring_items=ring_owner.storage_ring_items, commit=False
+                        )
+                    lines.append(f"📦 获得物品：【{item_name}】x{item_count}（已存入储物戒）")
+                else:
+                    lines.append(f"⚠️ 获得【{item_name}】x{item_count}，但储物戒已满，物品丢失")
+
             await self.db.conn.commit()
-            player.karma = (getattr(player, "karma", 0) or 0) + karma
-            if karma > 0:
-                lines.append(f"✨功德 +{karma}（当前功德 {player.karma}）：奇遇概率与突破成功率提升")
-            else:
-                lines.append(f"🌑业力 {karma}（当前 {player.karma}）：突破成功率降低，多行善可消解")
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
-        if item and self.storage_ring_mgr and not fail:
-            item_name = item.get("name", "")
-            item_count = int(item.get("count", 1))
-            success, _ = await self.storage_ring_mgr.store_item(player, item_name, item_count, silent=True)
-            if success:
-                lines.append(f"📦 获得物品：【{item_name}】x{item_count}（已存入储物戒）")
-            else:
-                lines.append(f"⚠️ 获得【{item_name}】x{item_count}，但储物戒已满，物品丢失")
-
+        latest = await self.db.get_player_by_id(uid)
+        if latest:
+            player.gold = latest.gold
+            player.experience = latest.experience
+            player.hp = latest.hp
+            player.karma = latest.karma
+            player.set_storage_ring_items(latest.get_storage_ring_items())
         return True, "\n".join(lines)
