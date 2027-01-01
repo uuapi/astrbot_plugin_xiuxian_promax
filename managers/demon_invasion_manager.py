@@ -15,30 +15,40 @@ class DemonInvasionManager:
         self.db = db
 
     async def start_invasion(self, duration_hours: int = 24) -> Tuple[bool, str]:
-        """开启天魔入侵"""
-        is_active = await self.db.ext.get_system_config("demon_invasion_active")
-        if is_active == "1":
-            return False, "❌ 当前已有天魔入侵正在进行中。"
-            
-        # 获取全服所有玩家
-        players = await self.db.get_all_players()
-        
-        # 核心判定：参与人数必须达到 10 人及以上
-        if len(players) < 10:
-            return False, f"❌ 开启失败！当前全服修仙者仅有 {len(players)} 人。\n(天魔入侵至少需要 10 名修士参与才能开启)"
-            
-        # 随机抽取 1~2 名天魔 (10-15人抽1个，16人以上抽2个)
-        demon_count = 1 if len(players) < 16 else 2
-        demons = random.sample(players, demon_count)
-        demon_ids = [p.user_id for p in demons]
-        
-        now = int(time.time())
-        end_time = now + duration_hours * 3600
-        
-        await self.db.ext.set_system_config("demon_invasion_active", "1")
-        await self.db.ext.set_system_config("demon_invasion_end_time", str(end_time))
-        await self.db.ext.set_system_config("demon_invasion_list", json.dumps(demon_ids))
-        
+        """开启天魔入侵（事务内检查状态并原子写入活动键，防并发重复开启）"""
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            is_active = await self.db.ext.get_system_config("demon_invasion_active")
+            if is_active == "1":
+                await self.db.conn.rollback()
+                return False, "❌ 当前已有天魔入侵正在进行中。"
+
+            players = await self.db.get_all_players()
+            if len(players) < 10:
+                await self.db.conn.rollback()
+                return False, f"❌ 开启失败！当前全服修仙者仅有 {len(players)} 人。\n(天魔入侵至少需要 10 名修士参与才能开启)"
+
+            demon_count = 1 if len(players) < 16 else 2
+            demons = random.sample(players, demon_count)
+            demon_ids = [p.user_id for p in demons]
+            now = int(time.time())
+            end_time = now + duration_hours * 3600
+            for key, value in (
+                ("demon_invasion_active", "1"),
+                ("demon_invasion_end_time", str(end_time)),
+                ("demon_invasion_list", json.dumps(demon_ids)),
+            ):
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (key, value, now),
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
         return True, f"天魔已降临！{demon_count}名修士被附体。活动时长：{duration_hours}小时。"
 
     async def end_invasion(self) -> Tuple[bool, str]:
@@ -86,6 +96,15 @@ class DemonInvasionManager:
         if not demon_ids:
             return True, "天魔入侵已结束。"
         return True, f"🌑 天魔入侵结束！天魔潜伏成功（共 {len(demon_ids)} 人），每人获得丰厚奖励。\n全服正道修士获得 5000 灵石安慰奖。"
+
+    async def _sync_caller(self, player: Player) -> None:
+        """把事务内实际落库的余额/气血/储物戒同步回调用方快照"""
+        fresh = await self.db.get_player_by_id(player.user_id)
+        if not fresh:
+            return
+        for field in ("gold", "hp", "experience", "storage_ring_items"):
+            if hasattr(fresh, field):
+                setattr(player, field, getattr(fresh, field))
 
     async def catch_demon(self, player: Player, target_id: str, storage_ring_mgr) -> Tuple[bool, str]:
         """查验并捉拿天魔"""
@@ -146,6 +165,7 @@ class DemonInvasionManager:
                 )
                 await self.db.conn.commit()
                 item_taken = False  # 已提交，不再回退
+                await self._sync_caller(player)
                 return False, "💥 查验失败！对方是清清白白的正道修士。你遭到天道反噬，气血减半，照妖镜碎裂。"
 
             # CAS 从天魔名单原子摘除（基于事务内读到的原始文本）
@@ -188,7 +208,7 @@ class DemonInvasionManager:
                     pass
             raise
 
-        player.gold = getattr(player, "gold", 0) + 30000
+        await self._sync_caller(player)
         if not new_ids:
             return True, "🎉 天地震动！你一语道破天机，【最后一名天魔】被你成功揪出！天魔入侵彻底结束！你获得了 30,000 灵石奖励。"
 

@@ -69,32 +69,41 @@ class NestDefenseManager:
         return data
 
     async def start(self) -> Tuple[bool, str]:
-        """管理员开启（CAS 防重复开启）"""
-        if await self.get_active_state():
-            return False, "❌ 妖兽巢穴入侵已在进行中！/巢穴状态 查看。"
-        # v3.56.0：清理历史遗留的已结算终态键，避免旧键阻塞新事件
-        stale_raw = await self.db.ext.get_system_config(self.STATE_KEY)
-        if stale_raw:
-            try:
-                stale = json.loads(stale_raw)
-            except (json.JSONDecodeError, TypeError):
-                stale = {}
-            if isinstance(stale, dict) and stale.get("open") is False:
-                await self.db.ext.syscfg_cas(self.STATE_KEY, "", stale_raw)
-        players = await self.db.get_all_players()
-        target = max(self.MIN_TARGET, len(players) * self.PER_CAPITA)
-        state = {
-            "event_id": str(int(time.time())),
-            "monster": random.choice(self.WAVE_NAMES),
-            "end_ts": int(time.time()) + self.DURATION,
-            "target": target,
-        }
-        claimed = await self.db.ext.syscfg_cas(
-            self.STATE_KEY, json.dumps(state, ensure_ascii=False), None
-        )
-        if not claimed:
-            return False, "❌ 开启失败（并发冲突），请重试。"
-        await self.db.ext.set_system_config(self.PROGRESS_KEY, "0")
+        """管理员开启（事务内检查并原子写入状态与进度，防并发重复开启）"""
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            raw_state = await self.db.ext.get_system_config(self.STATE_KEY)
+            if raw_state:
+                try:
+                    old_state = json.loads(raw_state)
+                except (json.JSONDecodeError, TypeError):
+                    old_state = None
+                if isinstance(old_state, dict) and old_state.get("open") is not False:
+                    await self.db.conn.rollback()
+                    return False, "❌ 妖兽巢穴入侵已在进行中！/巢穴状态 查看。"
+            players = await self.db.get_all_players()
+            target = max(self.MIN_TARGET, len(players) * self.PER_CAPITA)
+            now = int(time.time())
+            state = {
+                "event_id": str(now),
+                "monster": random.choice(self.WAVE_NAMES),
+                "end_ts": now + self.DURATION,
+                "target": target,
+            }
+            for key, value in (
+                (self.STATE_KEY, json.dumps(state, ensure_ascii=False)),
+                (self.PROGRESS_KEY, "0"),
+            ):
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (key, value, now),
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, (
             "🐗【天道警示】妖兽巢穴异动，兽潮倾巢而出！\n"
             "━━━━━━━━━━━━━━━\n"
@@ -108,44 +117,59 @@ class NestDefenseManager:
         )
 
     async def _settle(self, state: dict, success: bool) -> str:
-        """CAS 抢占结算权后一次性结算（胜利发奖 / 失败洗劫）"""
-        claimed = await self.db.ext.syscfg_cas(
-            self.STATE_KEY, json.dumps({**state, "open": False}, ensure_ascii=False),
-            json.dumps(state, ensure_ascii=False),
-        )
-        if not claimed:
-            return ""
-        # v3.56.0：CAS 已将状态置为 open=False（终态保留，便于查询且防止重复结算）
-        event_id = state["event_id"]
-        prefix = self._dmg_prefix(event_id)
-
-        # 读取贡献榜（同时收集贡献者）
-        ranking = []
+        """抢占结算权并原子完成发奖/洗劫与状态清理"""
+        await self.db.ext.ensure_system_config_table()
+        old_raw = json.dumps(state, ensure_ascii=False)
+        new_raw = json.dumps({**state, "open": False}, ensure_ascii=False)
+        await self.db.begin_immediate()
         try:
+            cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = ?, updated_at = ? "
+                "WHERE key = ? AND value = ?",
+                (new_raw, int(time.time()), self.STATE_KEY, old_raw),
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return ""
+            event_id = state["event_id"]
+            prefix = self._dmg_prefix(event_id)
+            ranking = []
             async with self.db.conn.execute(
-                "SELECT key, value FROM system_config WHERE key LIKE ?", (prefix + "%",)
+                "SELECT key, value FROM system_config WHERE key GLOB ?", (prefix + "*",)
             ) as cursor:
                 rows = await cursor.fetchall()
             for key, value in rows:
+                if not key or not key.startswith(prefix):
+                    continue
                 uid = key[len(prefix):]
                 try:
                     ranking.append((uid, int(value)))
                 except (TypeError, ValueError):
                     continue
             ranking.sort(key=lambda x: -x[1])
-        except Exception as e:
-            logger.error(f"[巢穴] 贡献榜读取失败: {e}")
 
-        if success:
-            # 全服奖励
-            try:
+            if success:
                 await self.db.conn.execute(
                     "UPDATE players SET gold = gold + ?, experience = experience + ?",
-                    (self.VICTORY_GOLD, self.VICTORY_EXP)
+                    (self.VICTORY_GOLD, self.VICTORY_EXP),
                 )
-                await self.db.conn.commit()
-            except Exception as e:
-                logger.error(f"[巢穴] 全服发奖失败: {e}")
+            else:
+                await self.db.conn.execute(
+                    "UPDATE players SET gold = MAX(?, gold - CAST(gold * ? AS INTEGER))",
+                    (self.MIN_KEEP, self.RAID_LOSS_RATE),
+                )
+            await self.db.conn.execute(
+                "DELETE FROM system_config WHERE key GLOB ?", (prefix + "*",)
+            )
+            await self.db.conn.execute(
+                "DELETE FROM system_config WHERE key = ?", (self.PROGRESS_KEY,)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        if success:
             extra = []
             medals = {0: ("🥇", 2), 1: ("🥈", 1), 2: ("🥉", 1)}
             for i, (uid, dmg) in enumerate(ranking[:3]):
@@ -153,14 +177,13 @@ class NestDefenseManager:
                 if self.storage_ring_mgr:
                     p = await self.db.get_player_by_id(uid)
                     if p:
-                        await self.storage_ring_mgr.store_item(p, "洗练石", stones, silent=True)
+                        try:
+                            await self.storage_ring_mgr.store_item(p, "洗练石", stones, silent=True)
+                        except Exception as e:
+                            logger.error(f"[巢穴] Top{i + 1} 洗练石发放失败: {e}")
                 p = await self.db.get_player_by_id(uid)
                 name = (p.user_name if p and p.user_name else uid[:8])
                 extra.append(f"{medals[i][0]} {name}：镇压 {dmg:,} → 洗练石x{stones}")
-            # 清理贡献键
-            for uid, _ in ranking:
-                await self.db.ext.delete_system_config(prefix + uid)
-            await self.db.ext.delete_system_config(self.PROGRESS_KEY)
             lines = [
                 "🎉【兽潮平定】全服修士同心，妖兽巢穴被彻底荡平！",
                 f"🏆 全服每位修士获得：{self.VICTORY_GOLD:,} 灵石 + {self.VICTORY_EXP:,} 修为",
@@ -169,18 +192,6 @@ class NestDefenseManager:
             lines.append("💡 妖兽余孽已远遁，感谢每一位驰援的道友！")
             return "\n".join(lines)
 
-        # 失败：全服洗劫（灵石 -5%，保底 1000）
-        try:
-            await self.db.conn.execute(
-                "UPDATE players SET gold = MAX(?, gold - CAST(gold * ? AS INTEGER))",
-                (self.MIN_KEEP, self.RAID_LOSS_RATE)
-            )
-            await self.db.conn.commit()
-        except Exception as e:
-            logger.error(f"[巢穴] 洗劫结算失败: {e}")
-        for uid, _ in ranking:
-            await self.db.ext.delete_system_config(prefix + uid)
-        await self.db.ext.delete_system_config(self.PROGRESS_KEY)
         return (
             f"💀【妖兽洗劫】镇压失败！{state['monster']} 率兽潮洗劫了修仙界……\n"
             f"💸 全服修士灵石损失 {int(self.RAID_LOSS_RATE * 100)}%（保底留存 {self.MIN_KEEP:,}）\n"
@@ -254,8 +265,48 @@ class NestDefenseManager:
             )
 
         damage = max(1, int(wave_hp * 1.2))
-        new_progress = await self.db.ext.syscfg_adjust_number(self.PROGRESS_KEY, damage)
-        my_total = await self.db.ext.syscfg_adjust_number(self._dmg_prefix(event_id) + uid, damage)
+        dmg_key = self._dmg_prefix(event_id) + uid
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            raw_state = await self.db.ext.get_system_config(self.STATE_KEY)
+            try:
+                current_state = json.loads(raw_state) if raw_state else None
+            except (json.JSONDecodeError, TypeError):
+                current_state = None
+            if (
+                not isinstance(current_state, dict)
+                or current_state.get("open") is False
+                or str(current_state.get("event_id")) != str(event_id)
+            ):
+                await self.db.conn.rollback()
+                return True, "🌫 本次妖兽巢穴入侵已结算，敬请期待下一次开启！"
+            raw_progress = await self.db.ext.get_system_config(self.PROGRESS_KEY)
+            try:
+                old_progress = int(raw_progress) if raw_progress not in (None, "") else 0
+            except (TypeError, ValueError):
+                old_progress = 0
+            raw_dmg = await self.db.ext.get_system_config(dmg_key)
+            try:
+                old_dmg = int(raw_dmg) if raw_dmg not in (None, "") else 0
+            except (TypeError, ValueError):
+                old_dmg = 0
+            new_progress = old_progress + damage
+            my_total = old_dmg + damage
+            now = int(time.time())
+            for key, value in (
+                (self.PROGRESS_KEY, str(new_progress)),
+                (dmg_key, str(my_total)),
+            ):
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (key, value, now),
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         remain = max(0, target - new_progress)
 
         lines = [
@@ -268,6 +319,11 @@ class NestDefenseManager:
         if new_progress >= target:
             settle_msg = await self._settle(state, True)
             if settle_msg:
+                fresh = await self.db.get_player_by_id(uid)
+                if fresh:
+                    for field in ("gold", "experience", "storage_ring_items"):
+                        if hasattr(fresh, field):
+                            setattr(player, field, getattr(fresh, field))
                 lines.append(settle_msg)
                 return True, "\n".join(lines)
         pct = min(100.0, new_progress * 100.0 / max(1, target))

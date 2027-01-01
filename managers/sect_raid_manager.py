@@ -93,31 +93,87 @@ class SectRaidManager:
     # ===== 召唤 =====
 
     async def summon(self, player: Player, sect) -> Tuple[bool, str]:
-        """宗主/长老消耗资材召唤秘境妖王"""
+        """宗主/长老消耗资材召唤秘境妖王（状态/资材/血量单事务原子提交）"""
         sect_id = sect.sect_id
-        active_state = await self.get_active(sect_id)
-        if active_state and await self._clear_expired(sect_id, active_state):
-            active_state = None
-        if active_state:
-            return False, "❌ 本宗秘境妖王已在肆虐，先讨伐它！/讨伐宗门Boss"
-        if int(getattr(sect, "sect_materials", 0) or 0) < self.SUMMON_COST:
-            return False, f"❌ 宗门资材不足！召唤需要 {self.SUMMON_COST:,} 资材（/宗门捐献 积累）。"
+        active_key = self._active_key(sect_id)
+        hp_key = self._hp_key(sect_id)
+        dmg_prefix = self._dmg_prefix(sect_id)
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            raw_active = await self.db.ext.get_system_config(active_key)
+            if raw_active:
+                try:
+                    active_state = json.loads(raw_active)
+                except (json.JSONDecodeError, TypeError):
+                    active_state = None
+                if not isinstance(active_state, dict):
+                    await self.db.conn.rollback()
+                    return False, "❌ 本宗秘境妖王已在肆虐，先讨伐它！/讨伐宗门Boss"
+                try:
+                    end_ts = int(active_state.get("end_ts", 0) or 0)
+                except (TypeError, ValueError):
+                    end_ts = 0
+                if not end_ts or time.time() <= end_ts:
+                    await self.db.conn.rollback()
+                    return False, "❌ 本宗秘境妖王已在肆虐，先讨伐它！/讨伐宗门Boss"
+                await self.db.conn.execute(
+                    "DELETE FROM system_config WHERE key IN (?, ?)", (active_key, hp_key)
+                )
+                await self.db.conn.execute(
+                    "DELETE FROM system_config WHERE key GLOB ?", (dmg_prefix + "*",)
+                )
 
-        # CAS 抢占召唤权（两位长老并发召唤只成功一次）
-        rng = __import__("random")
-        name = rng.choice(self.RAID_NAMES)
-        members = await self.db.ext.get_sect_members(sect_id)
-        member_count = max(1, len(members))
-        max_hp = 40000 + 25000 * member_count
-        state = {"name": name, "max_hp": max_hp, "end_ts": int(time.time()) + self.DURATION}
-        claimed = await self.db.ext.syscfg_cas(
-            self._active_key(sect_id), json.dumps(state, ensure_ascii=False), None
-        )
-        if not claimed:
-            return False, "❌ 妖王已被其他宗门管理者抢先召唤！"
-        await self.db.ext.update_sect_materials(sect_id, self.SUMMON_COST, 2)
+            async with self.db.conn.execute(
+                "SELECT sect_materials FROM sects WHERE sect_id = ?", (sect_id,)
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                table_materials = int(row[0] or 0)
+                if table_materials < self.SUMMON_COST:
+                    await self.db.conn.rollback()
+                    return False, f"❌ 宗门资材不足！召唤需要 {self.SUMMON_COST:,} 资材（/宗门捐献 积累）。"
+                upd = await self.db.conn.execute(
+                    "UPDATE sects SET sect_materials = sect_materials - ? "
+                    "WHERE sect_id = ? AND sect_materials >= ?",
+                    (self.SUMMON_COST, sect_id, self.SUMMON_COST),
+                )
+                if upd.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, f"❌ 宗门资材不足！召唤需要 {self.SUMMON_COST:,} 资材（/宗门捐献 积累）。"
+                new_materials = table_materials - self.SUMMON_COST
+            else:
+                passed_materials = int(getattr(sect, "sect_materials", 0) or 0)
+                if passed_materials < self.SUMMON_COST:
+                    await self.db.conn.rollback()
+                    return False, f"❌ 宗门资材不足！召唤需要 {self.SUMMON_COST:,} 资材（/宗门捐献 积累）。"
+                new_materials = passed_materials - self.SUMMON_COST
 
-        await self.db.ext.set_system_config(self._hp_key(sect_id), str(max_hp))
+            rng = __import__("random")
+            name = rng.choice(self.RAID_NAMES)
+            members = await self.db.ext.get_sect_members(sect_id)
+            member_count = max(1, len(members))
+            max_hp = 40000 + 25000 * member_count
+            state = {"name": name, "max_hp": max_hp, "end_ts": int(time.time()) + self.DURATION}
+            now = int(time.time())
+            for key, value in (
+                (active_key, json.dumps(state, ensure_ascii=False)),
+                (hp_key, str(max_hp)),
+            ):
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (key, value, now),
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        try:
+            sect.sect_materials = new_materials
+        except Exception:
+            pass
         return True, (
             f"🐉【宗门秘境】开启！\n"
             "━━━━━━━━━━━━━━━\n"
@@ -192,10 +248,31 @@ class SectRaidManager:
         except (TypeError, ValueError):
             raw_damage = 0
 
-        # 原子扣血池（事务内完成"读 → 扣 → 记账"，实际生效伤害 = 扣减前后差值）
+        # 原子扣血池并记录个人伤害（单事务内完成"校验状态 → 扣血 → 记账"）
         hp_key = self._hp_key(sect_id)
+        dmg_key = self._dmg_prefix(sect_id) + uid
+        await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            raw_active = await self.db.ext.get_system_config(self._active_key(sect_id))
+            try:
+                active_now = json.loads(raw_active) if raw_active else None
+            except (json.JSONDecodeError, TypeError):
+                active_now = None
+            if not isinstance(active_now, dict):
+                await self.db.conn.rollback()
+                return False, "❌ 本宗当前没有秘境妖王。请宗主/长老 /召唤宗门Boss。", False
+            try:
+                now_end = int(active_now.get("end_ts", 0) or 0)
+            except (TypeError, ValueError):
+                now_end = 0
+            if now_end and time.time() > now_end:
+                await self.db.conn.rollback()
+                await self._clear_expired(sect_id, active_now)
+                return False, "⌛ 妖王已遁走（本宗未能及时斩杀）。宗主可再次召唤。", False
+            if active_now != state:
+                await self.db.conn.rollback()
+                return False, "❌ 本宗秘境妖王状态已变更，请重新查看 /宗门秘境。", False
             async with self.db.conn.execute(
                 "SELECT value FROM system_config WHERE key = ?", (hp_key,)
             ) as cur:
@@ -205,23 +282,32 @@ class SectRaidManager:
             except (TypeError, ValueError):
                 before = 0
             after = max(0, before - raw_damage)
+            applied = before - after
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (dmg_key,)
+            ) as cur:
+                row = await cur.fetchone()
+            try:
+                old_dmg = max(0, int(row[0])) if row and row[0] not in (None, "") else 0
+            except (TypeError, ValueError):
+                old_dmg = 0
+            my_total = old_dmg + applied
+            now = int(time.time())
             await self.db.conn.execute(
                 "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                (hp_key, str(after), int(time.time()))
+                (hp_key, str(after), now)
             )
+            if applied > 0:
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (dmg_key, str(my_total), now)
+                )
             await self.db.conn.commit()
         except Exception:
             await self.db.conn.rollback()
             raise
-        applied = before - after
-
-        # 记录个人伤害（仅正伤害入榜并原子累加，0 伤害不建键、不占排行）
-        dmg_key = self._dmg_prefix(sect_id) + uid
-        if applied > 0:
-            my_total = await self.db.ext.syscfg_adjust_number(dmg_key, applied)
-        else:
-            my_total = await self.db.ext.syscfg_get_number(dmg_key)
 
         lines = [
             f"⚔️【讨伐秘境妖王】{state['name']}",
@@ -234,33 +320,39 @@ class SectRaidManager:
         # 斩杀判定：血池归零且此前未归零（并发下只有一个协程看到 after==0 且 before>0）
         if after <= 0 and before > 0:
             settle_msg = await self._settle(sect_id, state, uid)
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh:
+                for field in ("gold", "experience", "storage_ring_items"):
+                    if hasattr(fresh, field):
+                        setattr(player, field, getattr(fresh, field))
             lines.append(settle_msg)
             return True, "\n".join(lines), True
         lines.append("💡 血量归零时触发全宗结算，Top 伤害追加洗练石！")
         return True, "\n".join(lines), False
 
     async def _settle(self, sect_id: int, state: dict, killer_id: str) -> str:
-        """斩杀结算：全宗发奖 + 伤害榜 Top3 追加"""
-        # 抢占结算权：CAS 把 active 状态清掉
-        claimed = await self.db.ext.syscfg_cas(self._active_key(sect_id), "", json.dumps(state, ensure_ascii=False))
-        if not claimed:
-            return ""
-        await self.db.ext.delete_system_config(self._hp_key(sect_id))
-
-        SETTLE_GOLD, SETTLE_EXP = 3000, 8000
-        try:
-            await self.db.conn.execute(
-                "UPDATE players SET gold = gold + ?, experience = experience + ? WHERE sect_id = ?",
-                (SETTLE_GOLD, SETTLE_EXP, sect_id)
-            )
-            await self.db.conn.commit()
-        except Exception as e:
-            logger.error(f"[宗门秘境] 全宗发奖失败: {e}")
-
-        # 伤害榜（GLOB 精确前缀匹配，避免 LIKE 中 _ 通配符跨宗门串榜）
+        """斩杀结算：抢占结算权并原子发放全宗奖励/伤害榜奖励与清理"""
+        await self.db.ext.ensure_system_config_table()
+        active_key = self._active_key(sect_id)
+        hp_key = self._hp_key(sect_id)
         prefix = self._dmg_prefix(sect_id)
-        ranking = []
+        old_raw = json.dumps(state, ensure_ascii=False)
+        SETTLE_GOLD, SETTLE_EXP = 3000, 8000
+        medals = {0: ("🥇", 2, 5000), 1: ("🥈", 1, 3000), 2: ("🥉", 1, 2000)}
+        await self.db.begin_immediate()
         try:
+            cur = await self.db.conn.execute(
+                "UPDATE system_config SET value = '', updated_at = ? "
+                "WHERE key = ? AND value = ?",
+                (int(time.time()), active_key, old_raw),
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return ""
+            await self.db.conn.execute(
+                "DELETE FROM system_config WHERE key = ?", (hp_key,)
+            )
+            ranking = []
             async with self.db.conn.execute(
                 "SELECT key, value FROM system_config WHERE key GLOB ?", (prefix + "*",)
             ) as cursor:
@@ -276,27 +368,34 @@ class SectRaidManager:
                 if dmg > 0:
                     ranking.append((uid, dmg))
             ranking.sort(key=lambda x: -x[1])
-        except Exception as e:
-            logger.error(f"[宗门秘境] 伤害榜读取失败: {e}")
 
-        # 清理本宗全部个人伤害键（含 0 伤害/异常键，防泄漏；GLOB 只匹配本宗前缀）
-        try:
+            await self.db.conn.execute(
+                "UPDATE players SET gold = gold + ?, experience = experience + ? WHERE sect_id = ?",
+                (SETTLE_GOLD, SETTLE_EXP, sect_id),
+            )
+            for i, (uid, _dmg) in enumerate(ranking[:3]):
+                _medal, _stones, gold = medals[i]
+                await self.db.conn.execute(
+                    "UPDATE players SET gold = gold + ? WHERE user_id = ?", (gold, uid)
+                )
             await self.db.conn.execute(
                 "DELETE FROM system_config WHERE key GLOB ?", (prefix + "*",)
             )
             await self.db.conn.commit()
-        except Exception as e:
-            logger.error(f"[宗门秘境] 清理伤害键失败: {e}")
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         extra_lines = []
-        medals = {0: ("🥇", 2, 5000), 1: ("🥈", 1, 3000), 2: ("🥉", 1, 2000)}
         for i, (uid, dmg) in enumerate(ranking[:3]):
             _, stones, gold = medals[i]
             if self.storage_ring_mgr:
                 p = await self.db.get_player_by_id(uid)
                 if p:
-                    await self.storage_ring_mgr.store_item(p, "洗练石", stones, silent=True)
-            await self.db.add_player_gold(uid, gold)
+                    try:
+                        await self.storage_ring_mgr.store_item(p, "洗练石", stones, silent=True)
+                    except Exception as e:
+                        logger.error(f"[宗门秘境] Top{i + 1} 洗练石发放失败: {e}")
             p = await self.db.get_player_by_id(uid)
             name = (p.user_name if p and p.user_name else uid[:8])
             extra_lines.append(f"{medals[i][0]} {name}：伤害 {dmg:,} → 洗练石x{stones} + {gold:,} 灵石")

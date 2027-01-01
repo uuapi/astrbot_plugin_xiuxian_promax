@@ -39,22 +39,38 @@ class CalamityManager:
             return False
 
     async def start_tide(self, hours: int = 12) -> Tuple[bool, str]:
-        """管理员开启魔潮"""
-        if await self.is_tide_active():
-            return False, "❌ 魔潮已在肆虐中！"
+        """管理员开启魔潮（事务内检查状态并写入全部活动键，防并发重复开启）"""
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            raw_active = await self.db.ext.get_system_config(self.KEY_ACTIVE)
+            if raw_active == "1":
+                await self.db.conn.rollback()
+                return False, "❌ 魔潮已在肆虐中！"
 
-        players = await self.db.get_all_players()
-        if len(players) < 3:
-            return False, f"❌ 全服至少需要 3 名修士才能掀起魔潮（当前 {len(players)} 人）。"
+            players = await self.db.get_all_players()
+            if len(players) < 3:
+                await self.db.conn.rollback()
+                return False, f"❌ 全服至少需要 3 名修士才能掀起魔潮（当前 {len(players)} 人）。"
 
-        target = max(50000, len(players) * 10000)
-        now = int(time.time())
-        end_time = now + hours * 3600
-
-        await self.db.ext.set_system_config(self.KEY_ACTIVE, "1")
-        await self.db.ext.set_system_config(self.KEY_END, str(end_time))
-        await self.db.ext.set_system_config(self.KEY_TARGET, str(target))
-        await self.db.ext.set_system_config(self.KEY_PROGRESS, "0")
+            target = max(50000, len(players) * 10000)
+            now = int(time.time())
+            end_time = now + hours * 3600
+            for key, value in (
+                (self.KEY_ACTIVE, "1"),
+                (self.KEY_END, str(end_time)),
+                (self.KEY_TARGET, str(target)),
+                (self.KEY_PROGRESS, "0"),
+            ):
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (key, value, now),
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         return True, (
             f"🌑【天道天灾】魔潮降临！\n"
@@ -99,38 +115,69 @@ class CalamityManager:
         )
 
     async def resist(self, player: Player, amount: int) -> Tuple[bool, str]:
-        """玩家捐献灵石抵御魔潮"""
-        if not await self.is_tide_active():
-            return False, "❌ 当前没有魔潮，无需抵御。"
+        """玩家捐献灵石抵御魔潮（扣款/进度/个人贡献单事务，并同步调用方余额）"""
         if amount <= 0:
             return False, "❌ 请输入有效的捐献金额。"
         if amount > 500000:
             return False, "❌ 单次捐献上限 500,000 灵石，量力而行。"
-        if player.gold < amount:
-            return False, f"❌ 灵石不足！你当前持有 {player.gold:,}。"
 
-        # v3.25.5：条件原子扣款（防快照过期透支），不再整行覆写玩家快照
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (amount, player.user_id, amount)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            return False, f"❌ 灵石不足！你当前持有 {player.gold:,}。"
+        await self.db.ext.ensure_system_config_table()
+        caller = player
+        contrib_key = f"tide_contrib_{caller.user_id}"
+        await self.db.begin_immediate()
+        try:
+            raw_active = await self.db.ext.get_system_config(self.KEY_ACTIVE)
+            if raw_active != "1":
+                await self.db.conn.rollback()
+                return False, "❌ 当前没有魔潮，无需抵御。"
+            fresh = await self.db.get_player_by_id(caller.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (amount, caller.user_id, amount),
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！你当前持有 {int(fresh.gold or 0):,}。"
 
-        # v3.25.5：进度与个人贡献改用原子数值累加（原读-改-写有并发丢更新窗口，
-        # 且旧键残留 "" 时 int("") 崩溃；syscfg_adjust_number 内部 CAST 对空串按 0 处理）
-        progress = await self.db.ext.syscfg_adjust_number(self.KEY_PROGRESS, amount)
+            now = int(time.time())
+            raw_progress = await self.db.ext.get_system_config(self.KEY_PROGRESS)
+            try:
+                old_progress = int(raw_progress) if raw_progress not in (None, "") else 0
+            except (TypeError, ValueError):
+                old_progress = 0
+            progress = old_progress + amount
+            raw_contrib = await self.db.ext.get_system_config(contrib_key)
+            try:
+                old_contrib = int(raw_contrib) if raw_contrib not in (None, "") else 0
+            except (TypeError, ValueError):
+                old_contrib = 0
+            for key, value in (
+                (self.KEY_PROGRESS, str(progress)),
+                (contrib_key, str(old_contrib + amount)),
+            ):
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (key, value, now),
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        caller.gold = max(0, int(fresh.gold or 0) - amount)
         target = int(await self._get(self.KEY_TARGET, "0"))
-
-        # 记录个人贡献，结算时返还奖励
-        contrib_key = f"tide_contrib_{player.user_id}"
-        await self.db.ext.syscfg_adjust_number(contrib_key, amount)
 
         if progress >= target:
             settled, settle_msg = await self._settle_success()
             if not settled:
                 settle_msg = "🌟 魔潮已被其他道友抢先平定，奖励正在发放中。"
+            fresh_after = await self.db.get_player_by_id(caller.user_id)
+            if fresh_after:
+                caller.gold = fresh_after.gold
             return True, settle_msg + f"\n\n💰 你本次捐献：{amount:,} 灵石"
 
         pct = min(100.0, progress * 100.0 / max(1, target))
