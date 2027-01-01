@@ -135,16 +135,42 @@ class HuntManager:
         return seen
 
     async def maybe_claim_bestiary(self, player: Player) -> str:
-        """图鉴集齐时原子领取奖励；返回奖励提示（未集齐/已领取返回空串）"""
+        """图鉴集齐时事务内认领并发奖；返回奖励提示（未集齐/已领取返回空串）"""
         uid = player.user_id
         seen = await self._load_seen_bodies(uid)
         if len(seen) < len(self.BODIES):
             return ""
-        claimed = await self.db.ext.syscfg_claim_slot(f"bestiary_done_{uid}", 1)
-        if claimed:
-            await self.db.add_player_gold(uid, self.BESTIARY_REWARD)
-            return f"🎉 图鉴集齐！天道嘉奖 {self.BESTIARY_REWARD:,} 灵石（已发放）"
-        return "🎉 图鉴已集齐，奖励已领取"
+        claim_key = f"bestiary_done_{uid}"
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            if await self.db.ext.get_system_config(claim_key):
+                await self.db.conn.rollback()
+                return "🎉 图鉴已集齐，奖励已领取"
+            now = int(__import__("time").time())
+            cur = await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '1', ?) "
+                "ON CONFLICT(key) DO NOTHING",
+                (claim_key, now),
+            )
+            if cur.rowcount == 0:
+                await self.db.conn.rollback()
+                return "🎉 图鉴已集齐，奖励已领取"
+            updated = await self.db.conn.execute(
+                "UPDATE players SET gold = gold + ? WHERE user_id = ?",
+                (self.BESTIARY_REWARD, uid),
+            )
+            if updated.rowcount == 0:
+                await self.db.conn.rollback()
+                return ""
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        fresh = await self.db.get_player_by_id(uid)
+        if fresh:
+            player.gold = fresh.gold
+        return f"🎉 图鉴集齐！天道嘉奖 {self.BESTIARY_REWARD:,} 灵石（已发放）"
 
     async def bestiary_items(self, player: Player) -> dict:
         """v3.52.6 妖兽图鉴结构化数据：供图片卡片网格渲染。"""
@@ -301,13 +327,26 @@ class HuntManager:
             # v3.45.0 藏宝图碎片：胜利 15% 掉落
             if await self._drop_map_fragment(uid):
                 lines.append("🧩 你在妖兽巢穴中发现了【藏宝图碎片】！（/藏宝图 查看）")
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh:
+                player.gold = fresh.gold
+                player.experience = fresh.experience
+                player.hp = fresh.hp
             return True, "\n".join(lines), True
 
         # 战败：气血大损 + 保底
         lose_exp = int(m_hp * 0.035)
         await self.db.add_player_exp(uid, lose_exp)
-        new_hp = max(1, player.hp // 3)
-        await self.db.update_player_fields(uid, hp=new_hp)
+        await self.db.conn.execute(
+            "UPDATE players SET hp = MAX(1, CAST(hp / 3 AS INTEGER)) WHERE user_id = ?",
+            (uid,),
+        )
+        await self.db.conn.commit()
+        fresh = await self.db.get_player_by_id(uid)
+        new_hp = fresh.hp if fresh else max(1, player.hp // 3)
+        if fresh:
+            player.experience = fresh.experience
+            player.hp = fresh.hp
         # v3.57.1 修复：战败同样收录图鉴（与"无论胜负，遭遇即收录"一致）
         new_species, body = await self.record_species(uid, name)
         species_line = f"\n📚 图鉴收录新物种：【{body}】" if new_species else ""

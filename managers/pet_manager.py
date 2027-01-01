@@ -54,39 +54,40 @@ class PetManager:
             return None
 
     async def adopt_pet(self, player: Player, pet_name: str) -> Tuple[bool, str]:
-        """孵化/捕捉灵兽"""
+        """孵化/捕捉灵兽（单事务完成占坑与条件扣款，并同步调用方余额）"""
         if pet_name not in self.PET_TYPES:
             return False, f"❌ 未知的灵兽种类！可用灵兽：{', '.join(self.PET_TYPES.keys())}"
 
         cost = 100000
-        if player.gold < cost:
-            return False, f"❌ 捕捉【{pet_name}】需要 {cost:,} 灵石。"
-
-        # v3.25.5 修复落库顺序：先 INSERT 占坑（UNIQUE 冲突→友好提示已有灵兽），
-        # 再条件原子扣款（防透支）；原顺序先扣款后 INSERT，并发双契约时第二条
-        # 撞 UNIQUE 直接抛异常，10 万灵石已扣而宠物没有
+        await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            async with self.db.conn.execute(
+                "SELECT 1 FROM player_pets WHERE user_id = ?", (player.user_id,)
+            ) as cur:
+                if await cur.fetchone():
+                    await self.db.conn.rollback()
+                    return False, "❌ 你已经契约了灵兽，无法携带第二只。\n💡 如果需要更换，请先使用 /放生灵兽 或 /吞噬灵兽。"
+            cursor = await self.db.conn.execute(
+                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
+                (cost, player.user_id, cost),
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！捕捉【{pet_name}】需要 {cost:,} 灵石（当前持有 {int(fresh.gold or 0):,}）。"
             await self.db.conn.execute(
                 "INSERT INTO player_pets (user_id, pet_name, pet_type, level, exp) VALUES (?, ?, ?, 1, 0)",
-                (player.user_id, pet_name, pet_name)
+                (player.user_id, pet_name, pet_name),
             )
             await self.db.conn.commit()
-        except Exception as e:
-            if "UNIQUE" in str(e):
-                return False, "❌ 你已经契约了灵兽，无法携带第二只。\n💡 如果需要更换，请先使用 /放生灵兽 或 /吞噬灵兽。"
+        except Exception:
+            await self.db.conn.rollback()
             raise
 
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (cost, player.user_id, cost)
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            # 扣款失败：释放占坑
-            await self.db.conn.execute("DELETE FROM player_pets WHERE user_id = ?", (player.user_id,))
-            await self.db.conn.commit()
-            return False, f"❌ 灵石不足！捕捉【{pet_name}】需要 {cost:,} 灵石。"
-
+        player.gold = max(0, int(fresh.gold or 0) - cost)
         await self._clear_awaken(player.user_id)
         await self._clear_breed(player.user_id)
         pet_info = self.PET_TYPES[pet_name]
@@ -155,14 +156,6 @@ class PetManager:
 
         if pet["level"] >= 50:
             return False, "❌ 你的灵兽已经满级（Lv.50）。"
-
-        # 预检（事务内还会再校验一次）
-        pre_gold = int(pet["level"] * 1000 * cost_mult)
-        pre_exp = int(pet["level"] * 500 * cost_mult)
-        if player.gold < pre_gold:
-            return False, f"❌ 灵石不足，喂养需要 {pre_gold:,} 灵石。"
-        if player.experience < pre_exp:
-            return False, f"❌ 修为不足，喂养需要 {pre_exp:,} 修为（灵兽会吞噬你的修为）。"
 
         fresh_player = None
         await self.db.begin_immediate()
@@ -244,100 +237,140 @@ class PetManager:
             return None
 
     async def start_expedition(self, player: Player, dest: str = "") -> Tuple[bool, str]:
-        """派遣灵兽外出探险（8小时，随机或指定地点）"""
+        """派遣灵兽外出探险（8小时，随机或指定地点；事务内占位防并发覆盖）"""
         import json as _json
         import random as _random
 
-        pet = await self.get_pet(player.user_id)
-        if not pet:
-            return False, "❌ 你还没有灵兽，先 /孵化灵兽 <名> 契约一只。"
-
-        existing = await self.get_expedition(player.user_id)
-        now = int(time.time())
-        if existing:
-            if now < int(existing.get("end_ts", 0)):
-                remain = int(existing["end_ts"]) - now
-                return False, (
-                    f"❌ 【{existing['pet_name']}】正在【{existing['dest']}】探险，"
-                    f"还需 {remain // 3600} 小时 {(remain % 3600) // 60} 分钟。\n💡 /灵兽归来 到期收取"
-                )
-            return False, "⚠️ 上一次探险已结束，先 /灵兽归来 收取成果再派遣！"
-
         if dest and dest not in self.EXP_DESTS:
             return False, "❌ 未知探险地点。可选：" + " / ".join(self.EXP_DESTS.keys())
-        dest = dest or _random.choice(list(self.EXP_DESTS.keys()))
 
-        state = {
-            "pet_name": pet["pet_name"],
-            "pet_type": pet["pet_type"],
-            "pet_level": pet["level"],
-            "dest": dest,
-            "start_ts": now,
-            "end_ts": now + self.EXPEDITION_HOURS * 3600,
-        }
-        await self.db.ext.set_system_config(
-            self._exp_key(player.user_id), _json.dumps(state, ensure_ascii=False)
-        )
+        await self.db.ext.ensure_system_config_table()
+        exp_key = self._exp_key(player.user_id)
+        now = int(time.time())
+        await self.db.begin_immediate()
+        try:
+            pet = await self.get_pet(player.user_id)
+            if not pet:
+                await self.db.conn.rollback()
+                return False, "❌ 你还没有灵兽，先 /孵化灵兽 <名> 契约一只。"
+
+            raw = await self.db.ext.get_system_config(exp_key)
+            existing = None
+            if raw:
+                try:
+                    existing = _json.loads(raw)
+                except Exception:
+                    existing = None
+            if isinstance(existing, dict):
+                if now < int(existing.get("end_ts", 0) or 0):
+                    remain = int(existing["end_ts"]) - now
+                    await self.db.conn.rollback()
+                    return False, (
+                        f"❌ 【{existing['pet_name']}】正在【{existing['dest']}】探险，"
+                        f"还需 {remain // 3600} 小时 {(remain % 3600) // 60} 分钟。\n💡 /灵兽归来 到期收取"
+                    )
+                await self.db.conn.rollback()
+                return False, "⚠️ 上一次探险已结束，先 /灵兽归来 收取成果再派遣！"
+
+            chosen = dest or _random.choice(list(self.EXP_DESTS.keys()))
+            state = {
+                "pet_name": pet["pet_name"],
+                "pet_type": pet["pet_type"],
+                "pet_level": pet["level"],
+                "dest": chosen,
+                "start_ts": now,
+                "end_ts": now + self.EXPEDITION_HOURS * 3600,
+            }
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (exp_key, _json.dumps(state, ensure_ascii=False), now),
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
         return True, (
             f"🐾【灵兽探险】出发！\n"
             f"━━━━━━━━━━━━━━━\n"
             f"灵兽：【{pet['pet_name']}】(Lv.{pet['level']})\n"
-            f"目的地：【{dest}】\n"
+            f"目的地：【{chosen}】\n"
             f"时长：{self.EXPEDITION_HOURS} 小时\n"
             f"━━━━━━━━━━━━━━━\n"
             f"💡 到期后发送 /灵兽归来 收取收获（不同地点收益侧重不同）"
         )
 
     async def collect_expedition(self, player: Player) -> Tuple[bool, str]:
-        """收取探险成果：灵石+修为（随宠物等级成长）+ 灵兽经验 + 概率物品"""
+        """收取探险成果：单事务内消费状态并发放灵石/修为/灵兽经验，并同步调用方"""
+        import json as _json
         import random as _random
 
         exp_key = self._exp_key(player.user_id)
-        raw_state = await self.db.ext.get_system_config(exp_key)
-        state = await self.get_expedition(player.user_id)
-        if not state or not raw_state:
-            return False, "❌ 你的灵兽没有在外探险。先 /灵兽派遣 出发！"
+        await self.db.ext.ensure_system_config_table()
         now = int(time.time())
-        if now < int(state.get("end_ts", 0)):
-            remain = int(state["end_ts"]) - now
-            return False, f"⏳ 【{state['pet_name']}】还在【{state['dest']}】游历，还需 {remain // 3600} 小时 {(remain % 3600) // 60} 分钟。"
+        await self.db.begin_immediate()
+        try:
+            raw_state = await self.db.ext.get_system_config(exp_key)
+            state = None
+            if raw_state:
+                try:
+                    state = _json.loads(raw_state)
+                except Exception:
+                    state = None
+            if not isinstance(state, dict):
+                await self.db.conn.rollback()
+                return False, "❌ 你的灵兽没有在外探险。先 /灵兽派遣 出发！"
+            if now < int(state.get("end_ts", 0) or 0):
+                remain = int(state["end_ts"]) - now
+                await self.db.conn.rollback()
+                return False, f"⏳ 【{state['pet_name']}】还在【{state['dest']}】游历，还需 {remain // 3600} 小时 {(remain % 3600) // 60} 分钟。"
 
-        # v3.56.0 修复：CAS 原子认领探险成果（原实现先删键再发奖，并发 /灵兽归来 双领）
-        if not await self.db.ext.syscfg_cas(exp_key, "", raw_state):
-            return False, "🐾 探险成果已被收取，请勿重复领取。"
+            # 事务内消费探险状态（并发第二次进入会读不到状态）
+            await self.db.conn.execute(
+                "DELETE FROM system_config WHERE key = ?", (exp_key,)
+            )
+            dest_cfg = self.EXP_DESTS.get(state.get("dest"), self.EXP_DESTS["万妖山脉"])
+            level = int(state.get("pet_level", 1) or 1)
+            lv_mult = 1.0 + (level - 1) * 0.15
+            gold = int(_random.randint(*dest_cfg["gold"]) * lv_mult)
+            exp = int(_random.randint(*dest_cfg["exp"]) * lv_mult)
+            await self.db.add_player_gold(player.user_id, gold, commit=False)
+            await self.db.add_player_exp(player.user_id, exp, commit=False)
 
-        dest_cfg = self.EXP_DESTS.get(state["dest"], self.EXP_DESTS["万妖山脉"])
-        level = int(state.get("pet_level", 1))
-        lv_mult = 1.0 + (level - 1) * 0.15  # 灵兽等级提升收获
+            pet_note = ""
+            pet = await self.get_pet(player.user_id)
+            if pet and pet["pet_name"] == state.get("pet_name"):
+                new_exp = int(pet["exp"] or 0) + 100
+                new_level = int(pet["level"] or 1)
+                if new_exp >= new_level * 500:
+                    new_level += 1
+                    new_exp = 0
+                await self.db.conn.execute(
+                    "UPDATE player_pets SET level = ?, exp = ? WHERE user_id = ?",
+                    (new_level, new_exp, player.user_id),
+                )
+                if new_level > int(pet["level"] or 1):
+                    pet_note = f"🎉 灵兽历练有成，升级至 Lv.{new_level}！"
+                else:
+                    pet_note = f"🐾 灵兽经验 +100（{new_exp}/{new_level*500}）"
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
-        gold = int(_random.randint(*dest_cfg["gold"]) * lv_mult)
-        exp = int(_random.randint(*dest_cfg["exp"]) * lv_mult)
-        await self.db.add_player_gold(player.user_id, gold)
-        await self.db.add_player_exp(player.user_id, exp)
+        fresh = await self.db.get_player_by_id(player.user_id)
+        if fresh:
+            player.gold = fresh.gold
+            player.experience = fresh.experience
+
         # v3.49.0 周报记录
         try:
-            await self.db.ext.syscfg_adjust_number(f"weekly_expedition_{player.user_id}_{time.strftime('%G-W%V')}", 1)
+            await self.db.ext.syscfg_adjust_number(
+                f"weekly_expedition_{player.user_id}_{time.strftime('%G-W%V')}", 1
+            )
         except Exception:
             pass
-
-        # 灵兽经验 +100（与喂养一致，就地升级）
-        pet = await self.get_pet(player.user_id)
-        pet_note = ""
-        if pet and pet["pet_name"] == state.get("pet_name"):
-            new_exp = pet["exp"] + 100
-            new_level = pet["level"]
-            if new_exp >= new_level * 500:
-                new_level += 1
-                new_exp = 0
-            await self.db.conn.execute(
-                "UPDATE player_pets SET level = ?, exp = ? WHERE user_id = ?",
-                (new_level, new_exp, player.user_id)
-            )
-            await self.db.conn.commit()
-            if new_level > pet["level"]:
-                pet_note = f"\n🎉 灵兽历练有成，升级至 Lv.{new_level}！"
-            else:
-                pet_note = f"\n🐾 灵兽经验 +100（{new_exp}/{new_level*500}）"
 
         lines = [
             f"🐾【灵兽归来】{state['pet_name']} 自【{state['dest']}】满载而归！",
@@ -346,8 +379,7 @@ class PetManager:
             f"📈 修为：+{exp:,}",
         ]
         if pet_note:
-            lines.append(pet_note.strip())
-        # 概率物品
+            lines.append(pet_note)
         item_name, chance = dest_cfg["item"]
         ring = getattr(self, "storage_ring_mgr", None)
         if _random.random() < chance and ring:

@@ -226,13 +226,26 @@ class TowerManager:
                 await self.db.ext.syscfg_adjust_number(f"weekly_tower_{uid}_{__import__('time').strftime('%G-W%V')}", 1)
             except Exception:
                 pass
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh:
+                player.gold = fresh.gold
+                player.experience = fresh.experience
+                player.hp = fresh.hp
             return True, "\n".join(lines), new_record
 
         # 挑战失败：保底安慰奖 + 气血受创
         lose_exp = int(exp_reward * 0.2)
         await self.db.add_player_exp(uid, lose_exp)
-        new_hp = max(1, player.hp // 3)
-        await self.db.update_player_fields(uid, hp=new_hp)
+        await self.db.conn.execute(
+            "UPDATE players SET hp = MAX(1, CAST(hp / 3 AS INTEGER)) WHERE user_id = ?",
+            (uid,),
+        )
+        await self.db.conn.commit()
+        fresh = await self.db.get_player_by_id(uid)
+        new_hp = fresh.hp if fresh else max(1, player.hp // 3)
+        if fresh:
+            player.experience = fresh.experience
+            player.hp = fresh.hp
 
         lines = [
             f"🗼【镇妖塔】第 {target} 层挑战失败",
@@ -267,6 +280,10 @@ class TowerManager:
             pass
         await self.db.add_player_exp(uid, exp_reward)
         await self.db.add_player_gold(uid, gold_reward)
+        fresh = await self.db.get_player_by_id(uid)
+        if fresh:
+            player.gold = fresh.gold
+            player.experience = fresh.experience
 
         remain = self.DAILY_SWEEPS - await self.db.ext.syscfg_get_number(self._sweep_key(uid))
         return True, (
