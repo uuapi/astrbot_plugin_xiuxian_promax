@@ -62,9 +62,20 @@ class CoupleQuestManager:
         )
 
     async def _ensure_quest(self, uid: str, npc_name: str) -> Dict:
-        """取当周任务，不存在则从任务池随机一个"""
-        quest = await self._load_quest(uid)
-        if not quest:
+        """取当周任务，不存在则从任务池随机一个（事务内创建防并发覆盖）"""
+        key = self._quest_key(uid)
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            raw = await self.db.ext.get_system_config(key)
+            if raw:
+                try:
+                    quest = json.loads(raw)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    quest = None
+                if isinstance(quest, dict):
+                    await self.db.conn.rollback()
+                    return quest
             task = random.choice(COUPLE_QUEST_POOL)
             quest = {
                 "action": task["action"],
@@ -74,7 +85,15 @@ class CoupleQuestManager:
                 "claimed": False,
                 "npc": npc_name,
             }
-            await self._save_quest(uid, quest)
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (key, json.dumps(quest, ensure_ascii=False), int(time.time())),
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return quest
 
     async def get_companion_name(self, uid: str) -> Optional[str]:
@@ -92,20 +111,61 @@ class CoupleQuestManager:
     # ===== 公开方法 =====
 
     async def record_action(self, player: Player, action: str, count: int = 1):
-        """回调点：历练/签到/双修结算时由主控调用。无副作用、异常安全"""
+        """回调点：历练/签到/双修结算时由主控调用。事务内更新进度，异常安全"""
         try:
             if action not in ("adventure", "checkin", "dual") or count <= 0:
                 return
             uid = player.user_id
-            quest = await self._load_quest(uid)
-            if not quest or quest.get("claimed"):
-                return
-            if quest.get("action") != action:
-                return
-            if quest.get("progress", 0) >= quest.get("target", 1):
-                return
-            quest["progress"] = min(quest.get("target", 1), quest.get("progress", 0) + count)
-            await self._save_quest(uid, quest)
+            key = self._quest_key(uid)
+            await self.db.ext.ensure_system_config_table()
+            await self.db.begin_immediate()
+            try:
+                async with self.db.conn.execute(
+                    "SELECT npc_id FROM npc_partners WHERE user_id = ?", (uid,)
+                ) as cur:
+                    npc_row = await cur.fetchone()
+                if not npc_row:
+                    await self.db.conn.rollback()
+                    return
+                raw = await self.db.ext.get_system_config(key)
+                quest = None
+                if raw:
+                    try:
+                        parsed = json.loads(raw)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        quest = parsed
+                if not quest:
+                    task = random.choice(COUPLE_QUEST_POOL)
+                    quest = {
+                        "action": task["action"],
+                        "target": task["target"],
+                        "text": task["text"],
+                        "progress": 0,
+                        "claimed": False,
+                        "npc": npc_row[0],
+                    }
+                if (
+                    quest.get("claimed")
+                    or quest.get("action") != action
+                    or int(quest.get("progress", 0) or 0) >= int(quest.get("target", 1) or 1)
+                ):
+                    await self.db.conn.rollback()
+                    return
+                quest["progress"] = min(
+                    int(quest.get("target", 1) or 1),
+                    int(quest.get("progress", 0) or 0) + count,
+                )
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (key, json.dumps(quest, ensure_ascii=False), int(time.time())),
+                )
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
         except Exception as e:
             logger.error(f"[道侣试炼] 记录进度失败: {e}")
 
@@ -175,6 +235,10 @@ class CoupleQuestManager:
                 await self.db.conn.rollback()
                 raise
 
+            fresh_after = await self.db.get_player_by_id(uid)
+            if fresh_after:
+                player.gold = fresh_after.gold
+                player.experience = fresh_after.experience
             return True, (
                 f"💞 道侣试炼完成！\n"
                 f"━━━━━━━━━━━━━━━\n"

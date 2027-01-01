@@ -42,21 +42,29 @@ MP加成：{impart_info.impart_mp_per * 100:.1f}%
         更新传承属性（通常由物品使用或事件触发）
         type_name: hp/mp/atk/know/burst
         """
-        impart_info = await self.db.ext.get_impart_info(user_id)
-        if not impart_info:
-            await self.db.ext.create_impart_info(user_id)
-            impart_info = await self.db.ext.get_impart_info(user_id)
-            
-        if type_name == "hp":
-            impart_info.impart_hp_per += value
-        elif type_name == "mp":
-            impart_info.impart_mp_per += value
-        elif type_name == "atk":
-            impart_info.impart_atk_per += value
-        elif type_name == "know":
-            impart_info.impart_know_per += value
-        elif type_name == "burst":
-            impart_info.impart_burst_per += value
-            
-        await self.db.ext.update_impart_info(impart_info)
+        column_map = {
+            "hp": "impart_hp_per",
+            "mp": "impart_mp_per",
+            "atk": "impart_atk_per",
+            "know": "impart_know_per",
+            "burst": "impart_burst_per",
+        }
+        column = column_map.get(type_name)
+        if not column:
+            return False, "❌ 未知的传承属性类型。"
+        await self.db.begin_immediate()
+        try:
+            await self.db.conn.execute(
+                "INSERT OR IGNORE INTO impart_info (user_id, impart_hp_per, impart_mp_per, impart_atk_per, "
+                "impart_know_per, impart_burst_per) VALUES (?, 0.0, 0.0, 0.0, 0.0, 0.0)",
+                (user_id,),
+            )
+            await self.db.conn.execute(
+                f"UPDATE impart_info SET {column} = {column} + ? WHERE user_id = ?",
+                (value, user_id),
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, f"✨ 你的{type_name}传承属性增加了 {value*100:.1f}%！"

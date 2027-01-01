@@ -149,73 +149,135 @@ class DualCultivationManager:
         )
     
     async def accept_request(self, acceptor: Player) -> Tuple[bool, str]:
-        """接受双修请求"""
-        # 仙灵道侣互斥：接受方结缘仙灵则请求作废
-        try:
-            async with self.db.conn.execute(
-                "SELECT npc_id FROM npc_partners WHERE user_id = ?", (acceptor.user_id,)
-            ) as cursor:
-                row = await cursor.fetchone()
-            if row:
-                pending = await self._get_pending_request(acceptor.user_id)
-                if pending:
-                    await self._delete_request(pending["id"])
-                return False, f"❌ 你已与仙灵【{row[0]}】结缘，双修请求已自动婉拒。"
-        except Exception:
-            pass
-
+        """接受双修请求（单事务校验请求/状态/冷却并原子占位、发奖、删请求）"""
+        now = int(time.time())
         request = await self._get_pending_request(acceptor.user_id)
         if not request:
             return False, "❌ 没有待处理的双修请求。"
-        
-        initiator = await self.db.get_player_by_id(request["from_id"])
-        if not initiator:
-            await self._delete_request(request["id"])
-            return False, "❌ 请求发起者数据异常。"
-        
-        # 再次检查修为差距
-        exp_ratio = max(initiator.experience, acceptor.experience) / max(min(initiator.experience, acceptor.experience), 1)
-        if exp_ratio > DUAL_CULT_MAX_EXP_RATIO:
-            await self._delete_request(request["id"])
-            return False, "❌ 双方修为差距已超过限制，双修取消。"
-        
-        now = int(time.time())
 
-        # 检查双方冷却时间（防止请求期间冷却尚未结束）
-        acceptor_last_dual = await self._get_last_dual_time(acceptor.user_id)
-        if acceptor_last_dual and (now - acceptor_last_dual) < DUAL_CULT_COOLDOWN:
-            await self._delete_request(request["id"])
-            remaining = DUAL_CULT_COOLDOWN - (now - acceptor_last_dual)
-            return False, f"❌ 你的双修冷却中，还需 {remaining // 60} 分钟。"
+        await self.db.begin_immediate()
+        try:
+            async with self.db.conn.execute(
+                "SELECT id, from_id, from_name, target_id, created_at, expires_at "
+                "FROM dual_cultivation_requests WHERE id = ? AND target_id = ? AND expires_at > ?",
+                (request["id"], acceptor.user_id, now),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if not row:
+                await self.db.conn.rollback()
+                return False, "❌ 没有待处理的双修请求。"
+            request = {
+                "id": row[0], "from_id": row[1], "from_name": row[2],
+                "target_id": row[3], "created_at": row[4], "expires_at": row[5],
+            }
 
-        initiator_last_dual = await self._get_last_dual_time(initiator.user_id)
-        if initiator_last_dual and (now - initiator_last_dual) < DUAL_CULT_COOLDOWN:
-            await self._delete_request(request["id"])
-            remaining = DUAL_CULT_COOLDOWN - (now - initiator_last_dual)
-            return False, f"❌ 对方仍在双修冷却，还需 {remaining // 60} 分钟。"
+            # 仙灵道侣互斥：双方任一结缘仙灵则请求作废
+            async with self.db.conn.execute(
+                "SELECT npc_id FROM npc_partners WHERE user_id = ?", (acceptor.user_id,)
+            ) as cursor:
+                npc_row = await cursor.fetchone()
+            if npc_row:
+                await self.db.conn.execute(
+                    "DELETE FROM dual_cultivation_requests WHERE id = ?", (request["id"],)
+                )
+                await self.db.conn.commit()
+                return False, f"❌ 你已与仙灵【{npc_row[0]}】结缘，双修请求已自动婉拒。"
+            async with self.db.conn.execute(
+                "SELECT npc_id FROM npc_partners WHERE user_id = ?", (request["from_id"],)
+            ) as cursor:
+                npc_row = await cursor.fetchone()
+            if npc_row:
+                await self.db.conn.execute(
+                    "DELETE FROM dual_cultivation_requests WHERE id = ?", (request["id"],)
+                )
+                await self.db.conn.commit()
+                return False, f"❌ 对方已与仙灵【{npc_row[0]}】结缘，双修取消。"
 
-        # 计算双修收益
-        init_exp_gain = int(acceptor.experience * DUAL_CULT_EXP_BONUS)
-        accept_exp_gain = int(initiator.experience * DUAL_CULT_EXP_BONUS)
+            initiator = await self.db.get_player_by_id(request["from_id"])
+            if not initiator:
+                await self.db.conn.execute(
+                    "DELETE FROM dual_cultivation_requests WHERE id = ?", (request["id"],)
+                )
+                await self.db.conn.commit()
+                return False, "❌ 请求发起者数据异常。"
+            fresh_acceptor = await self.db.get_player_by_id(acceptor.user_id)
+            if not fresh_acceptor:
+                await self.db.conn.rollback()
+                return False, "❌ 你的修仙档案不存在。"
 
-        # v3.25.5：原子占用双方冷却位（原"先查后写"在多人并发接受同一发起者的请求时，
-        # 每人都能通过检查并白吃发起者 10% 修为）；任一方占用失败即取消并回滚
-        if not await self._claim_dual_slot(acceptor.user_id, now, DUAL_CULT_COOLDOWN):
-            await self._delete_request(request["id"])
-            return False, "❌ 你的双修冷却中，请稍后再试。"
-        if not await self._claim_dual_slot(initiator.user_id, now, DUAL_CULT_COOLDOWN):
-            # 回滚接收方刚占用的冷却位（恢复原值，无历史则归 0）
-            await self._set_last_dual_time(acceptor.user_id, acceptor_last_dual or 0)
-            await self._delete_request(request["id"])
-            remaining = DUAL_CULT_COOLDOWN - (now - (initiator_last_dual or 0))
-            return False, f"❌ 对方仍在双修冷却，还需 {remaining // 60} 分钟。"
+            exp_ratio = max(initiator.experience, fresh_acceptor.experience) / max(
+                min(initiator.experience, fresh_acceptor.experience), 1
+            )
+            if exp_ratio > DUAL_CULT_MAX_EXP_RATIO:
+                await self.db.conn.execute(
+                    "DELETE FROM dual_cultivation_requests WHERE id = ?", (request["id"],)
+                )
+                await self.db.conn.commit()
+                return False, "❌ 双方修为差距已超过限制，双修取消。"
 
-        # 应用收益（v3.25.5：改原子记账，不再整行覆写玩家快照）
-        await self.db.add_player_exp(initiator.user_id, init_exp_gain)
-        await self.db.add_player_exp(acceptor.user_id, accept_exp_gain)
+            async with self.db.conn.execute(
+                "SELECT last_dual_time FROM dual_cultivation WHERE user_id = ?", (acceptor.user_id,)
+            ) as cursor:
+                r = await cursor.fetchone()
+            acceptor_last_dual = r[0] if r else None
+            if acceptor_last_dual and (now - acceptor_last_dual) < DUAL_CULT_COOLDOWN:
+                await self.db.conn.execute(
+                    "DELETE FROM dual_cultivation_requests WHERE id = ?", (request["id"],)
+                )
+                await self.db.conn.commit()
+                remaining = DUAL_CULT_COOLDOWN - (now - acceptor_last_dual)
+                return False, f"❌ 你的双修冷却中，还需 {remaining // 60} 分钟。"
 
-        # 清除请求
-        await self._delete_request(request["id"])
+            async with self.db.conn.execute(
+                "SELECT last_dual_time FROM dual_cultivation WHERE user_id = ?", (initiator.user_id,)
+            ) as cursor:
+                r = await cursor.fetchone()
+            initiator_last_dual = r[0] if r else None
+            if initiator_last_dual and (now - initiator_last_dual) < DUAL_CULT_COOLDOWN:
+                await self.db.conn.execute(
+                    "DELETE FROM dual_cultivation_requests WHERE id = ?", (request["id"],)
+                )
+                await self.db.conn.commit()
+                remaining = DUAL_CULT_COOLDOWN - (now - initiator_last_dual)
+                return False, f"❌ 对方仍在双修冷却，还需 {remaining // 60} 分钟。"
+
+            # 原子占用双方冷却位（同一事务内，任一失败整体回滚）
+            for uid in (acceptor.user_id, initiator.user_id):
+                cur = await self.db.conn.execute(
+                    "INSERT INTO dual_cultivation (user_id, last_dual_time) VALUES (?, ?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET last_dual_time = excluded.last_dual_time "
+                    "WHERE dual_cultivation.last_dual_time < ?",
+                    (uid, now, now - DUAL_CULT_COOLDOWN),
+                )
+                if cur.rowcount == 0:
+                    await self.db.conn.rollback()
+                    await self._delete_request(request["id"])
+                    if uid == acceptor.user_id:
+                        return False, "❌ 你的双修冷却中，请稍后再试。"
+                    remaining = DUAL_CULT_COOLDOWN - (now - (initiator_last_dual or 0))
+                    return False, f"❌ 对方仍在双修冷却，还需 {remaining // 60} 分钟。"
+
+            init_exp_gain = int(fresh_acceptor.experience * DUAL_CULT_EXP_BONUS)
+            accept_exp_gain = int(initiator.experience * DUAL_CULT_EXP_BONUS)
+            await self.db.conn.execute(
+                "UPDATE players SET experience = experience + ? WHERE user_id = ?",
+                (init_exp_gain, initiator.user_id),
+            )
+            await self.db.conn.execute(
+                "UPDATE players SET experience = experience + ? WHERE user_id = ?",
+                (accept_exp_gain, acceptor.user_id),
+            )
+            await self.db.conn.execute(
+                "DELETE FROM dual_cultivation_requests WHERE id = ?", (request["id"],)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+
+        fresh_after = await self.db.get_player_by_id(acceptor.user_id)
+        if fresh_after:
+            acceptor.experience = fresh_after.experience
 
         # v3.19.0 道侣周任务：双修计数（双方各记一次，异常安全）
         try:

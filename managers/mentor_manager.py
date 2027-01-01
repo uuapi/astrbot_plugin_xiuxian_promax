@@ -35,27 +35,70 @@ class MentorManager:
     async def transfer(self, db: DataBase, mentor, junior) -> Tuple[bool, str]:
         mentor_id = mentor.user_id
         junior_id = junior.user_id
+        if mentor_id == junior_id:
+            return False, "❌ 不能给自己传功。"
+        mkey = self._mentor_key(mentor_id)
+        jkey = self._junior_key(junior_id)
+        await db.ext.ensure_system_config_table()
+        await db.begin_immediate()
+        try:
+            fresh_mentor = await db.get_player_by_id(mentor_id)
+            fresh_junior = await db.get_player_by_id(junior_id)
+            check_mentor = fresh_mentor or mentor
+            check_junior = fresh_junior or junior
+            if check_mentor.level_index < self.MENTOR_MIN_LEVEL:
+                await db.conn.rollback()
+                return False, f"❌ 传功需自身境界 ≥ {self.MENTOR_MIN_LEVEL}（当前 {check_mentor.level_index}）——自身道行不足，难以度人。"
+            if check_junior.level_index > self.JUNIOR_MAX_LEVEL:
+                await db.conn.rollback()
+                return False, f"❌ 受功者境界需 ≤ {self.JUNIOR_MAX_LEVEL}（对方 {check_junior.level_index}），后辈根骨方能承接。"
+            if not fresh_mentor or not fresh_junior:
+                await db.conn.rollback()
+                return False, "❌ 传功双方有人还未踏入修仙之路。"
 
-        if mentor.level_index < self.MENTOR_MIN_LEVEL:
-            return False, f"❌ 传功需自身境界 ≥ {self.MENTOR_MIN_LEVEL}（当前 {mentor.level_index}）——自身道行不足，难以度人。"
-        if junior.level_index > self.JUNIOR_MAX_LEVEL:
-            return False, f"❌ 受功者境界需 ≤ {self.JUNIOR_MAX_LEVEL}（对方 {junior.level_index}），后辈根骨方能承接。"
+            now = int(time.time())
+            for key, limit, fail_msg in (
+                (mkey, self.MENTOR_DAILY, f"❌ 你今日传功次数已用尽（每日 {self.MENTOR_DAILY} 次），功德也不可急于一日。"),
+                (jkey, self.JUNIOR_DAILY, "❌ 对方今日已受过一次传功，明日再来。"),
+            ):
+                await db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, '0', ?) "
+                    "ON CONFLICT(key) DO NOTHING",
+                    (key, now),
+                )
+                cur = await db.conn.execute(
+                    "UPDATE system_config SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = ? "
+                    "WHERE key = ? AND CAST(value AS INTEGER) < ?",
+                    (now, key, limit),
+                )
+                if cur.rowcount == 0:
+                    await db.conn.rollback()
+                    return False, fail_msg
 
-        if not await db.ext.syscfg_claim_slot(self._mentor_key(mentor_id), self.MENTOR_DAILY):
-            return False, f"❌ 你今日传功次数已用尽（每日 {self.MENTOR_DAILY} 次），功德也不可急于一日。"
-        if not await db.ext.syscfg_claim_slot(self._junior_key(junior_id), self.JUNIOR_DAILY):
-            await db.ext.syscfg_adjust_number(self._mentor_key(mentor_id), -1)  # 退回名额
-            return False, "❌ 对方今日已受过一次传功，明日再来。"
+            exp_gain = self.EXP_PER_LEVEL * int(fresh_mentor.level_index or 0)
+            await db.conn.execute(
+                "UPDATE players SET experience = experience + ? WHERE user_id = ?",
+                (exp_gain, junior_id),
+            )
+            await db.conn.execute(
+                "UPDATE players SET karma = karma + 1 WHERE user_id = ?", (mentor_id,)
+            )
+            await db.conn.commit()
+        except Exception:
+            await db.conn.rollback()
+            raise
 
-        exp_gain = self.EXP_PER_LEVEL * mentor.level_index
-        await db.add_player_exp(junior_id, exp_gain)
-        await db.conn.execute(
-            "UPDATE players SET karma = karma + 1 WHERE user_id = ?", (mentor_id,)
-        )
-        await db.conn.commit()
+        fresh_mentor_after = await db.get_player_by_id(mentor_id)
+        if fresh_mentor_after:
+            mentor.karma = fresh_mentor_after.karma
+            mentor.experience = fresh_mentor_after.experience
+        fresh_junior_after = await db.get_player_by_id(junior_id)
+        if fresh_junior_after:
+            junior.experience = fresh_junior_after.experience
+            junior.karma = fresh_junior_after.karma
 
-        mname = mentor.user_name or mentor_id[:8]
-        jname = junior.user_name or junior_id[:8]
+        mname = fresh_mentor.user_name or mentor_id[:8]
+        jname = fresh_junior.user_name or junior_id[:8]
         return True, (
             f"🏮【仙府传功】{mname} 指点 {jname} 修行！\n"
             "━━━━━━━━━━━━━━━\n"
