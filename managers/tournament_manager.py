@@ -96,14 +96,15 @@ class TournamentManager:
                 await self.db.conn.rollback()
                 return False, f"❌ 报名已满（上限 {self.MAX_PLAYERS} 人）。"
 
-            # 条件原子扣报名费（防透支/防超扣）
-            cursor = await self.db.conn.execute(
-                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-                (self.ENTRY_FEE, player.user_id, self.ENTRY_FEE),
-            )
-            if cursor.rowcount == 0:
+            # 条件原子扣报名费（防透支/防超扣）；余额提示按事务内最新 DB 值
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
                 await self.db.conn.rollback()
-                return False, f"❌ 报名费 {self.ENTRY_FEE:,} 灵石不足（当前持有 {player.gold:,}）。"
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            if not await self.db.deduct_player_gold_if(player.user_id, self.ENTRY_FEE, commit=False):
+                balance = int(fresh.gold or 0)
+                await self.db.conn.rollback()
+                return False, f"❌ 报名费 {self.ENTRY_FEE:,} 灵石不足（当前持有 {balance:,}）。"
 
             new_state = dict(state)
             new_state["players"] = players + [player.user_id]
@@ -114,7 +115,11 @@ class TournamentManager:
         except Exception:
             await self.db.conn.rollback()
             raise
-        player.gold = max(0, int(getattr(player, "gold", 0) or 0) - self.ENTRY_FEE)
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        if fresh_after:
+            player.gold = int(fresh_after.gold or 0)
+        else:
+            player.gold = max(0, int(fresh.gold or 0) - self.ENTRY_FEE)
         return True, (
             f"⚔️ 报名成功！本届斗法台已有 {len(new_state['players'])}/{self.MAX_PLAYERS} 人。\n"
             f"━━━━━━━━━━━━━━━\n"

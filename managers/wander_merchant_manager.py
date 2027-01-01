@@ -100,46 +100,82 @@ class WanderMerchantManager:
         if not target:
             return False, "❌ 无效的编号。发 /云游商人 查看当前货品。"
 
-        # 原子限购（每期每人每件 1 份）
-        if not await self.db.ext.syscfg_claim_slot(self._limit_key(player.user_id, idx), 1):
-            return False, "❌ 这件特惠你本期限购的 1 份已经买走了。等下一批货吧。"
-
-        # 条件原子扣款
-        cursor = await self.db.conn.execute(
-            "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-            (target["price"], player.user_id, target["price"])
-        )
-        await self.db.conn.commit()
-        if cursor.rowcount == 0:
-            await self.db.ext.syscfg_adjust_number(self._limit_key(player.user_id, idx), -1)  # 释放限购
-            return False, f"❌ 灵石不足！需要 {target['price']:,} 灵石。"
-
-        # 发货：丹药入丹药背包，其余入储物戒
+        uid = player.user_id
+        limit_key = self._limit_key(uid, idx)
+        await self.db.ext.ensure_system_config_table()
         try:
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[云游商人] 开启购买事务失败: {e}")
+            return False, "❌ 云游商人正忙，请稍后再试。"
+
+        try:
+            raw_limit = await self.db.ext.get_system_config(limit_key)
+            try:
+                used = int(raw_limit) if raw_limit and str(raw_limit).lstrip("-").isdigit() else 0
+            except (TypeError, ValueError):
+                used = 0
+            if used >= 1:
+                await self.db.conn.rollback()
+                return False, "❌ 这件特惠你本期限购的 1 份已经买走了。等下一批货吧。"
+
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+
+            # v3.82.0：限购占用、条件扣款与发货合并单事务，任一步失败整体回滚
+            if not await self.db.deduct_player_gold_if(uid, target["price"], commit=False):
+                balance = int(fresh.gold or 0)
+                await self.db.conn.rollback()
+                return False, f"❌ 灵石不足！需要 {target['price']:,} 灵石（当前持有 {balance:,}）。"
+            await self.db.ext.set_system_config(limit_key, "1", commit=False)
+
             if target["type"] == "pill" and self.pill_manager:
-                await self.pill_manager.add_pill_to_inventory(player, target["name"], 1)
+                pills = fresh.get_pills_inventory()
+                if not isinstance(pills, dict):
+                    pills = {}
+                pills[target["name"]] = int(pills.get(target["name"], 0) or 0) + 1
+                fresh.set_pills_inventory(pills)
+                await self.db.update_player_fields(
+                    uid, pills_inventory=fresh.pills_inventory, commit=False
+                )
                 where = "（已放入丹药背包）"
             elif self.storage_ring_mgr:
-                ok, msg = await self.storage_ring_mgr.store_item(player, target["name"], 1, silent=True)
+                ok, msg = await self.storage_ring_mgr.store_item(
+                    fresh, target["name"], 1, silent=True, external_transaction=True
+                )
                 if not ok:
-                    # 退款
-                    await self.db.add_player_gold(player.user_id, target["price"])
-                    await self.db.ext.syscfg_adjust_number(self._limit_key(player.user_id, idx), -1)
+                    await self.db.conn.rollback()
                     return False, f"❌ 储物戒已满，无法交付（{msg}）。灵石已退还。"
+                await self.db.update_player_fields(
+                    uid, storage_ring_items=fresh.storage_ring_items, commit=False
+                )
                 where = "（已存入储物戒）"
             else:
-                await self.db.add_player_gold(player.user_id, target["price"])
-                await self.db.ext.syscfg_adjust_number(self._limit_key(player.user_id, idx), -1)
+                await self.db.conn.rollback()
                 return False, "❌ 交付系统未加载，灵石已退还。"
+
+            await self.db.conn.commit()
         except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
             logger.error(f"[云游商人] 交付异常: {e}")
-            await self.db.add_player_gold(player.user_id, target["price"])
-            await self.db.ext.syscfg_adjust_number(self._limit_key(player.user_id, idx), -1)
             return False, "❌ 交付异常，灵石已退还。"
 
-        fresh = await self.db.get_player_by_id(player.user_id)
-        if fresh:
-            player.gold = max(0, int(fresh.gold or 0))
+        fresh_after = await self.db.get_player_by_id(uid)
+        if fresh_after:
+            player.gold = int(fresh_after.gold or 0)
+            try:
+                player.set_storage_ring_items(fresh_after.get_storage_ring_items())
+            except Exception:
+                pass
+            try:
+                player.set_pills_inventory(fresh_after.get_pills_inventory())
+            except Exception:
+                pass
         return True, (
             f"🧳 成交！【{target['name']}】x1 {where}\n"
             f"💰 支付 {target['price']:,} 灵石（原价 {target['base']:,}，省下 {target['base'] - target['price']:,}）"

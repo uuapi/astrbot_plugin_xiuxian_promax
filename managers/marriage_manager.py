@@ -271,17 +271,11 @@ class MarriageManager:
             marriage = await self._load_marriage(me)
             if not marriage:
                 return False, "❌ 你尚未与任何道侣结契。"
-            if player.gold < DIVORCE_COST:
-                return False, (
-                    f"❌ 解除结契需 {DIVORCE_COST:,} 灵石分手费，"
-                    f"你当前持有 {player.gold:,}，灵石不足。"
-                )
-
             # v3.56.0 修复：事务内重读婚契、条件扣费并原子清除双方婚契
             # （原实现用旧快照直接扣款+无条件清键：并发 /解除结契 可重复扣费，
             #  且对方若已另结新缘会被误清；中途失败导致扣了钱婚契还在）
+            # v3.82.0：移除过期余额预检，余额与提示统一按事务内最新 DB 值
             await self.db.ext.ensure_system_config_table()
-            now = int(time.time())
             fresh_player = None
             await self.db.begin_immediate()
             try:
@@ -330,7 +324,11 @@ class MarriageManager:
             except Exception:
                 await self.db.conn.rollback()
                 raise
-            player.gold = max(0, int(fresh_player.gold or 0) - DIVORCE_COST) if fresh_player else max(0, int(player.gold or 0) - DIVORCE_COST)
+            fresh_after = await self.db.get_player_by_id(me)
+            if fresh_after:
+                player.gold = int(fresh_after.gold or 0)
+            elif fresh_player:
+                player.gold = max(0, int(fresh_player.gold or 0) - DIVORCE_COST)
 
             return True, (
                 f"💔 缘尽情断，结契已解除。\n"
@@ -420,29 +418,29 @@ class MarriageManager:
         if not item_name:
             return False, "❌ 请指定要赠予的物品：/仙侣送礼 <物品名>（从你的储物戒赠出）"
 
-        if not await self.db.ext.syscfg_claim_slot(self._gift_key(me), self.GIFT_DAILY):
-            return False, "❌ 今日已赠过仙礼——情意贵在长久，明日再送。"
-
-        partner = await self.db.get_player_by_id(partner_id)
-        if not partner:
-            await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
-            return False, "❌ 道侣数据异常，送礼失败（名额已退回）。"
-
         if not storage_ring_mgr:
-            await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
             return False, "❌ 储物戒系统未加载，送礼失败（名额已退回）。"
 
-        # v3.56.0 修复：扣除送礼者物品与存入道侣储物戒放进同一事务
-        # （原实现两次独立提交，中途失败或并发会丢物品/复制物品）
+        # v3.82.0：每日名额占用、物品转移与落库合并单事务，失败整体回滚
+        await self.db.ext.ensure_system_config_table()
+        gift_key = self._gift_key(me)
+        try:
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[玩家结契] 开启送礼事务失败: {e}")
+            return False, "❌ 送礼系统正忙，请稍后再试。"
         ext_ok = False
         item_taken = False
-        await self.db.begin_immediate()
         try:
+            raw_gift = await self.db.ext.get_system_config(gift_key)
+            used = int(raw_gift) if raw_gift and str(raw_gift).lstrip("-").isdigit() else 0
+            if used >= self.GIFT_DAILY:
+                await self.db.conn.rollback()
+                return False, "❌ 今日已赠过仙礼——情意贵在长久，明日再送。"
             fresh_me = await self.db.get_player_by_id(me)
             fresh_partner = await self.db.get_player_by_id(partner_id)
             if not fresh_me or not fresh_partner:
                 await self.db.conn.rollback()
-                await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
                 return False, "❌ 道侣数据异常，送礼失败（名额已退回）。"
             try:
                 ok, msg = await storage_ring_mgr.retrieve_item(
@@ -454,7 +452,6 @@ class MarriageManager:
                 ok, msg = await storage_ring_mgr.retrieve_item(fresh_me, item_name, 1)
             if not ok:
                 await self.db.conn.rollback()
-                await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
                 return False, f"❌ 赠送失败：你的储物戒里没有【{item_name}】x1。"
             item_taken = True
             ok2, msg2 = await storage_ring_mgr.store_item(
@@ -464,7 +461,6 @@ class MarriageManager:
                 await self.db.conn.rollback()
                 if item_taken and not ext_ok:
                     await storage_ring_mgr.store_item(player, item_name, 1, silent=True)
-                await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
                 return False, f"❌ 道侣储物戒已满，礼物已退回（{msg2}）"
             await self.db.update_player_fields(
                 fresh_me.user_id, storage_ring_items=fresh_me.storage_ring_items, commit=False
@@ -472,16 +468,20 @@ class MarriageManager:
             await self.db.update_player_fields(
                 fresh_partner.user_id, storage_ring_items=fresh_partner.storage_ring_items, commit=False
             )
+            await self.db.ext.set_system_config(gift_key, str(used + 1), commit=False)
             await self.db.conn.commit()
         except Exception:
-            await self.db.conn.rollback()
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
             if item_taken and not ext_ok:
                 try:
                     await storage_ring_mgr.store_item(player, item_name, 1, silent=True)
                 except Exception:
                     pass
-            await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
             raise
+        partner = fresh_partner
         try:
             player.set_storage_ring_items(fresh_me.get_storage_ring_items())
             partner.set_storage_ring_items(fresh_partner.get_storage_ring_items())

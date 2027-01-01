@@ -380,42 +380,70 @@ class SocialManager:
 
     async def graduation_trial(self, disciple: Player) -> Tuple[bool, str]:
         """心魔试炼（出师考）：弟子每日 1 次挑战自身心魔，
-        通过后获得出师考通过标记——出师时师徒奖励翻倍。"""
+        通过后获得出师考通过标记——出师时师徒奖励翻倍。
+        v3.82.0：通过标记校验、每日次数占用、战果落盘合并单事务。"""
         uid = disciple.user_id
         rel = await self.get_master_of(uid)
         if not rel:
             return False, "❌ 你尚未拜师，无需出师考。先 /拜师 @高境界道友。"
-        if disciple.level_index < 2:
+        if int(disciple.level_index or 0) < 2:
             return False, "❌ 心魔试炼需至少达到境界 2（练气后期）——根基太浅，心魔难防。"
-        if not await self.db.ext.syscfg_claim_slot(self._chukao_cnt_key(uid), 1):
-            return False, "❌ 今日心魔试炼已挑战过（每日 1 次），心魔也需要喘息。"
-        if await self.db.ext.get_system_config(self._chukao_pass_key(uid)) == "1":
-            await self.db.ext.syscfg_adjust_number(self._chukao_cnt_key(uid), -1)
-            return False, "✅ 你已通过出师考！请师父直接 /出师 @你 领取翻倍大礼。"
 
-        # 心魔 = 弟子自身的镜像（攻 ×1.15 / 血 ×1.25）——战胜自己方能出师
-        from .combat_manager import CombatManager, CombatStats
-        cm = CombatManager()
-        hp, mp = cm.calculate_hp_mp(disciple.experience)
-        atk = cm.calculate_atk(
-            disciple.experience, disciple.atkpractice, 0,
-            disciple.physical_damage, disciple.magic_damage, disciple.cultivation_type
-        )
-        p_stats = CombatStats(
-            user_id=uid, name=disciple.user_name or f"道友{uid[:6]}",
-            hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
-            exp=disciple.experience,
-            element=cm.get_element_from_name(disciple.main_technique) or cm.get_element_from_name(disciple.weapon),
-        )
-        mirror = CombatStats(
-            user_id="inner_demon", name="心魔·另一个自己",
-            hp=int(hp * 1.25), max_hp=int(hp * 1.25), mp=mp, max_mp=mp,
-            atk=int(atk * 1.15), defense=10, crit_rate=10,
-        )
-        result = cm.player_vs_boss(p_stats, mirror)
-        win = result.get("winner") == uid
+        await self.db.ext.ensure_system_config_table()
+        try:
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[师徒] 开启出师考事务失败: {e}")
+            return False, "❌ 心魔试炼暂时无法开启，请稍后再试。"
+        try:
+            pass_key = self._chukao_pass_key(uid)
+            if await self.db.ext.get_system_config(pass_key) == "1":
+                await self.db.conn.rollback()
+                return False, "✅ 你已通过出师考！请师父直接 /出师 @你 领取翻倍大礼。"
+            cnt_key = self._chukao_cnt_key(uid)
+            raw_cnt = await self.db.ext.get_system_config(cnt_key)
+            used = int(raw_cnt) if raw_cnt and str(raw_cnt).lstrip("-").isdigit() else 0
+            if used >= 1:
+                await self.db.conn.rollback()
+                return False, "❌ 今日心魔试炼已挑战过（每日 1 次），心魔也需要喘息。"
+            fresh = await self.db.get_player_by_id(uid) or disciple
+            if int(fresh.level_index or 0) < 2:
+                await self.db.conn.rollback()
+                return False, "❌ 心魔试炼需至少达到境界 2（练气后期）——根基太浅，心魔难防。"
+
+            # 心魔 = 弟子自身的镜像（攻 ×1.15 / 血 ×1.25）——战胜自己方能出师
+            from .combat_manager import CombatManager, CombatStats
+            cm = CombatManager()
+            hp, mp = cm.calculate_hp_mp(fresh.experience)
+            atk = cm.calculate_atk(
+                fresh.experience, fresh.atkpractice, 0,
+                fresh.physical_damage, fresh.magic_damage, fresh.cultivation_type
+            )
+            p_stats = CombatStats(
+                user_id=uid, name=fresh.user_name or f"道友{uid[:6]}",
+                hp=hp, max_hp=hp, mp=mp, max_mp=mp, atk=atk,
+                exp=fresh.experience,
+                element=cm.get_element_from_name(fresh.main_technique) or cm.get_element_from_name(fresh.weapon),
+            )
+            mirror = CombatStats(
+                user_id="inner_demon", name="心魔·另一个自己",
+                hp=int(hp * 1.25), max_hp=int(hp * 1.25), mp=mp, max_mp=mp,
+                atk=int(atk * 1.15), defense=10, crit_rate=10,
+            )
+            result = cm.player_vs_boss(p_stats, mirror)
+            win = result.get("winner") == uid
+            await self.db.ext.set_system_config(cnt_key, str(used + 1), commit=False)
+            if win:
+                await self.db.ext.set_system_config(pass_key, "1", commit=False)
+            await self.db.conn.commit()
+        except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"[师徒] 出师考异常: {e}")
+            return False, "❌ 心魔试炼异常，请稍后再试。"
         if win:
-            await self.db.ext.set_system_config(self._chukao_pass_key(uid), "1")
             return True, (
                 "🪞【心魔试炼】通过！\n"
                 "━━━━━━━━━━━━━━━\n"
@@ -433,44 +461,87 @@ class SocialManager:
         )
 
     async def graduate_disciple(self, master: Player, disciple_id: str) -> Tuple[bool, str]:
-        """出师（师父操作，徒弟需境界≥3）"""
+        """出师（师父操作，徒弟需境界≥3）
+        v3.82.0：关系置位、双方奖励、仙缘点、翻倍标记消费与师门威望全部合并单事务。"""
         rel = await self.get_master_of(disciple_id)
         if not rel or rel["master_id"] != master.user_id:
             return False, "❌ 对方不是你的在学弟子。"
         d = await self.db.get_player_by_id(disciple_id)
         if not d:
             return False, "❌ 弟子数据异常。"
-        if d.level_index < 3:
+        if int(d.level_index or 0) < 3:
             dn = d.user_name or disciple_id[:8]
             return False, f"❌ 弟子【{dn}】尚未达到筑基期（境界3），尚需打磨。"
-        # v3.41.0：出师考通过 → 奖励翻倍并消费标记
-        passed = await self.db.ext.get_system_config(self._chukao_pass_key(disciple_id)) == "1"
-        mult = 2 if passed else 1
-        # 奖励双方（v3.25.5：改原子记账，不再整行覆写快照）
-        d_reward_gold, d_reward_exp = 30000 * mult, 20000 * mult
-        m_reward_gold = 20000 * mult
-        d_fate = 20 * mult
-        # v3.56.0 修复：先用条件更新原子抢占"出师"状态，只有置位成功者才发奖
-        # （原实现先发奖最后才置 graduated=1，并发 /出师 可双领、发奖后崩溃可重领）
-        cursor = await self.db.conn.execute(
-            "UPDATE master_relations SET graduated = 1 WHERE id = ? AND graduated = 0",
-            (rel["id"],)
-        )
-        if cursor.rowcount == 0:
-            await self.db.conn.rollback()
-            return False, "❌ 该弟子已经出师，请勿重复操作。"
-        await self.db.conn.commit()
-        await self.db.add_player_gold(d.user_id, d_reward_gold)
-        await self.db.add_player_exp(d.user_id, d_reward_exp)
-        await self.db.conn.execute(
-            "UPDATE players SET fate_points = fate_points + ? WHERE user_id = ?", (d_fate, d.user_id)
-        )
-        await self.db.add_player_gold(master.user_id, m_reward_gold)
-        if passed:
-            await self.db.ext.delete_system_config(self._chukao_pass_key(disciple_id))
-        # v3.44.0：出师反哺师父威望 +10
-        prestige = await self.db.ext.syscfg_adjust_number(self._prestige_key(master.user_id), 10)
-        dn = d.user_name or disciple_id[:8]
+
+        await self.db.ext.ensure_system_config_table()
+        try:
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[师徒] 开启出师事务失败: {e}")
+            return False, "❌ 出师系统正忙，请稍后再试。"
+        try:
+            rel2 = await self.get_master_of(disciple_id)
+            if not rel2 or rel2["master_id"] != master.user_id:
+                await self.db.conn.rollback()
+                return False, "❌ 对方不是你的在学弟子。"
+            d2 = await self.db.get_player_by_id(disciple_id)
+            if not d2:
+                await self.db.conn.rollback()
+                return False, "❌ 弟子数据异常。"
+            if int(d2.level_index or 0) < 3:
+                dn2 = d2.user_name or disciple_id[:8]
+                await self.db.conn.rollback()
+                return False, f"❌ 弟子【{dn2}】尚未达到筑基期（境界3），尚需打磨。"
+            passed = await self.db.ext.get_system_config(self._chukao_pass_key(disciple_id)) == "1"
+            mult = 2 if passed else 1
+            d_reward_gold, d_reward_exp = 30000 * mult, 20000 * mult
+            m_reward_gold = 20000 * mult
+            d_fate = 20 * mult
+            cursor = await self.db.conn.execute(
+                "UPDATE master_relations SET graduated = 1 WHERE id = ? AND graduated = 0",
+                (rel2["id"],)
+            )
+            if cursor.rowcount == 0:
+                await self.db.conn.rollback()
+                return False, "❌ 该弟子已经出师，请勿重复操作。"
+            await self.db.add_player_gold(d2.user_id, d_reward_gold, commit=False)
+            await self.db.add_player_exp(d2.user_id, d_reward_exp, commit=False)
+            await self.db.conn.execute(
+                "UPDATE players SET fate_points = fate_points + ? WHERE user_id = ?", (d_fate, d2.user_id)
+            )
+            await self.db.add_player_gold(master.user_id, m_reward_gold, commit=False)
+            if passed:
+                await self.db.conn.execute(
+                    "DELETE FROM system_config WHERE key = ?", (self._chukao_pass_key(disciple_id),)
+                )
+            prestige_key = self._prestige_key(master.user_id)
+            now = int(time.time())
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, '10', ?) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value = CAST(MAX(0, CAST(system_config.value AS INTEGER) + 10) AS TEXT), "
+                "updated_at = ?",
+                (prestige_key, now, now),
+            )
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (prestige_key,)
+            ) as cur:
+                row = await cur.fetchone()
+            prestige = int(row[0]) if row and str(row[0]).lstrip("-").isdigit() else 0
+            await self.db.conn.commit()
+        except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"[师徒] 出师结算失败: {e}")
+            return False, "❌ 出师结算失败，请稍后再试。"
+
+        fresh_master = await self.db.get_player_by_id(master.user_id)
+        if fresh_master:
+            master.gold = int(fresh_master.gold or 0)
+            master.experience = int(fresh_master.experience or 0)
+        dn = d2.user_name or disciple_id[:8]
         bonus_note = "\n🪞 心魔试炼加成：全部奖励翻倍！" if passed else "\n💡 通过 /出师考 可让出师奖励翻倍（弟子每日可挑战）"
         prestige_note = f"\n🏛️ 师门威望 +10（当前 {prestige}）—— /师门威望 查看里程碑"
         return True, (
@@ -532,29 +603,56 @@ class SocialManager:
         return "\n".join(lines)
 
     async def claim_prestige_milestone(self, master: Player) -> Tuple[bool, str]:
-        """领取已达威望里程碑（从高到低找第一个未领的）"""
+        """领取已达威望里程碑（从高到低找第一个未领的）
+        v3.82.0：威望读取、领奖标记占用与灵石发放合并单事务并同步调用方。"""
         uid = master.user_id
-        pts = await self.get_prestige(uid)
-        for th in sorted(self.PRESTIGE_TIERS.keys(), reverse=True):
-            if pts < th:
-                continue
-            if await self.db.ext.get_system_config(f"prestige_claim_{uid}_{th}"):
-                continue
-            if not await self.db.ext.syscfg_claim_slot(f"prestige_claim_{uid}_{th}", 1):
-                continue
-            gold, title = self.PRESTIGE_TIERS[th]
-            await self.db.add_player_gold(uid, gold)
-            title_note = ""
-            if title:
-                try:
-                    from .title_hooks import TitleHooks
-                    msg = await TitleHooks(self.db).grant_manual(master, title)
-                    if msg:
-                        title_note = f"\n{msg.strip()}"
-                except Exception as e:
-                    logger.warning(f"[师门威望] 称号授予失败: {e}")
-            return True, f"🏛️ 威望里程碑（{th} 点）奖励已领取！\n💰 灵石 +{gold:,}{title_note}"
-        return False, "❌ 暂无可领取的威望里程碑奖励。"
+        await self.db.ext.ensure_system_config_table()
+        try:
+            await self.db.begin_immediate()
+        except Exception as e:
+            logger.error(f"[师门威望] 开启领奖事务失败: {e}")
+            return False, "❌ 领奖系统正忙，请稍后再试。"
+        chosen = None
+        try:
+            raw_pts = await self.db.ext.get_system_config(self._prestige_key(uid))
+            pts = int(raw_pts) if raw_pts and str(raw_pts).lstrip("-").isdigit() else 0
+            for th in sorted(self.PRESTIGE_TIERS.keys(), reverse=True):
+                if pts < th:
+                    continue
+                claim_key = f"prestige_claim_{uid}_{th}"
+                if await self.db.ext.get_system_config(claim_key):
+                    continue
+                chosen = (th, claim_key, self.PRESTIGE_TIERS[th])
+                break
+            if not chosen:
+                await self.db.conn.rollback()
+                return False, "❌ 暂无可领取的威望里程碑奖励。"
+            th, claim_key, (gold, title) = chosen
+            await self.db.ext.set_system_config(claim_key, "1", commit=False)
+            await self.db.add_player_gold(uid, gold, commit=False)
+            await self.db.conn.commit()
+        except Exception as e:
+            try:
+                await self.db.conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"[师门威望] 领奖失败: {e}")
+            return False, "❌ 领取威望奖励失败，请稍后再试。"
+
+        fresh = await self.db.get_player_by_id(uid)
+        if fresh:
+            master.gold = int(fresh.gold or 0)
+            master.experience = int(fresh.experience or 0)
+        title_note = ""
+        if title:
+            try:
+                from .title_hooks import TitleHooks
+                msg = await TitleHooks(self.db).grant_manual(master, title)
+                if msg:
+                    title_note = f"\n{msg.strip()}"
+            except Exception as e:
+                logger.warning(f"[师门威望] 称号授予失败: {e}")
+        return True, f"🏛️ 威望里程碑（{th} 点）奖励已领取！\n💰 灵石 +{gold:,}{title_note}"
 
     async def dismiss_disciple(self, master: Player, disciple_id: str) -> Tuple[bool, str]:
         """逐出师门"""
