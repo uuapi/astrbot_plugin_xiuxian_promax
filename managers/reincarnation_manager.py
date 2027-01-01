@@ -236,7 +236,7 @@ class ReincarnationManager:
 
         player.permanent_bonus = fresh.permanent_bonus
         try:
-            player.set_storage_ring_items(fresh.storage_ring_items)
+            player.set_storage_ring_items(fresh.get_storage_ring_items())
         except Exception:
             pass
         return True, f"✨ 传家宝解封成功！【{heirloom_name}】已存入你的储物戒。"

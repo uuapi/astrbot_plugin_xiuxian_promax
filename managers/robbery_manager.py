@@ -99,7 +99,7 @@ class RobberyManager:
         await self.db.update_player_fields(
             fresh.user_id, storage_ring_items=fresh.storage_ring_items, commit=False
         )
-        attacker.set_storage_ring_items(fresh.storage_ring_items)
+        attacker.set_storage_ring_items(fresh.get_storage_ring_items())
         return True
 
     async def rob_player(self, attacker: Player, target_id: str) -> Tuple[bool, str, bool]:

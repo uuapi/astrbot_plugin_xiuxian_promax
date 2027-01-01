@@ -26,16 +26,6 @@ class AuctionManager:
         if price > 1_000_000_000 or price * count > 1_000_000_000_000:
             return False, "❌ 上架单价/总价过高（单价上限 10 亿灵石）。"
             
-        # 检查物品是否真实存在于配置中（防止上架幽灵物品）
-        if not self.storage_ring_mgr.has_item(player, item_name, count):
-            return False, f"❌ 你的储物戒中没有足够的【{item_name}】。"
-   
-         # ===== 修复点：检查物品是否绑定 =====
-        items_data = player.get_storage_ring_items()
-        item_info = items_data.get(item_name)
-        if isinstance(item_info, dict) and item_info.get("bound"):
-            return False, f"❌【{item_name}】是角色绑定物品，无法上架坊市交易！"
-
         # v3.56.0 修复：扣物与写坊市表放进同一事务（原实现先独立提交扣物再 INSERT，
         # 中途异常/并发会丢物或凭空多出上架记录）
         await self.db.begin_immediate()
@@ -44,6 +34,15 @@ class AuctionManager:
             if not seller_fresh:
                 await self.db.conn.rollback()
                 return False, "❌ 玩家不存在或已被删除。"
+            # 事务内按最新储物戒校验绑定与数量，避免过期快照误拒/误放行
+            items_data = seller_fresh.get_storage_ring_items()
+            item_info = items_data.get(item_name)
+            if isinstance(item_info, dict) and item_info.get("bound"):
+                await self.db.conn.rollback()
+                return False, f"❌【{item_name}】是角色绑定物品，无法上架坊市交易！"
+            if not self.storage_ring_mgr.has_item(seller_fresh, item_name, count):
+                await self.db.conn.rollback()
+                return False, f"❌ 你的储物戒中没有足够的【{item_name}】。"
             # 从储物戒扣除物品（事务内挂账，不单独提交）
             success, msg = await self.storage_ring_mgr.retrieve_item(
                 seller_fresh, item_name, count, external_transaction=True
@@ -70,7 +69,7 @@ class AuctionManager:
 
         # 同步调用方快照（供后续飘字/日志使用）
         try:
-            player.set_storage_ring_items(seller_fresh.storage_ring_items)
+            player.set_storage_ring_items(seller_fresh.get_storage_ring_items())
         except Exception:
             pass
 
@@ -194,6 +193,10 @@ class AuctionManager:
             await self.db.conn.execute("DELETE FROM auction_items WHERE id = ?", (auction_id,))
             await self.db.conn.commit()
 
+            fresh_buyer = await self.db.get_player_by_id(buyer.user_id)
+            if fresh_buyer:
+                buyer.gold = fresh_buyer.gold
+                buyer.storage_ring_items = fresh_buyer.storage_ring_items
             return True, f"✅ 购买成功！\n花费：{total_price:,} 灵石\n获得：【{item_data['item_name']}】x{item_data['count']}（已存入储物戒）"
 
         except Exception as e:
@@ -234,13 +237,13 @@ class AuctionManager:
             # v3.52.7 修复(下架蒸发)：同 buy_item，返还物品必须在本事务内落库
             await self.db.update_player_fields(
                 seller_fresh.user_id, storage_ring_items=seller_fresh.storage_ring_items, commit=False)
-            try:
-                player.set_storage_ring_items(seller_fresh.storage_ring_items)
-            except Exception:
-                pass
 
             await self.db.conn.execute("DELETE FROM auction_items WHERE id = ?", (auction_id,))
             await self.db.conn.commit()
+            try:
+                player.set_storage_ring_items(seller_fresh.get_storage_ring_items())
+            except Exception:
+                pass
             
             return True, f"✅ 下架成功！\n【{item_data['item_name']}】x{item_data['count']} 已退回到你的储物戒。"
         except Exception as e:

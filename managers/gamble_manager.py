@@ -33,14 +33,25 @@ class GambleManager:
         self.config_manager = config_manager
         self.storage_ring_mgr = storage_ring_mgr
 
+    async def _sync_caller(self, player: Player) -> None:
+        """把事务实际落库结果同步回调用方快照（余额/气血/修为/五维/储物戒）"""
+        fresh = await self.db.get_player_by_id(player.user_id)
+        if not fresh:
+            return
+        for field in (
+            "gold", "hp", "experience", "physical_damage", "magic_damage",
+            "physical_defense", "magic_defense", "mental_power",
+            "storage_ring_items",
+        ):
+            if hasattr(fresh, field):
+                setattr(player, field, getattr(fresh, field))
+
     async def cut_stone(self, player: Player, count: int) -> Tuple[bool, str]:
         """切原石"""
         if count <= 0 or count > 10:
             return False, "❌ 一次最多切 10 块原石。"
             
         total_cost = 10000 * count
-        if player.gold < total_cost:
-            return False, f"❌ 灵石不足！切 {count} 块原石需要 {total_cost:,} 灵石。"
 
         # ===== 修复点：动态获取可用物品池，防止出现配置里没有的“幽灵物品” =====
         # v3.57.2：过滤不可入储物戒的条目（丹药/储物戒），避免切出即被 store_item 拒绝
@@ -70,7 +81,10 @@ class GambleManager:
                 (total_cost, player.user_id, total_cost)
             )
             if cursor.rowcount == 0:
+                fail_player = await self.db.get_player_by_id(player.user_id)
                 await self.db.conn.rollback()
+                if fail_player:
+                    return False, f"❌ 灵石不足！切 {count} 块原石需要 {total_cost:,} 灵石（当前 {int(fail_player.gold or 0):,}）。"
                 return False, f"❌ 灵石不足！切 {count} 块原石需要 {total_cost:,} 灵石。"
 
             fresh = await self.db.get_player_by_id(player.user_id)
@@ -121,11 +135,7 @@ class GambleManager:
         except Exception:
             await self.db.conn.rollback()
             raise
-        try:
-            player.set_storage_ring_items(fresh.storage_ring_items)
-        except Exception:
-            pass
-        player.gold = max(0, getattr(player, "gold", 0) - total_cost)
+        await self._sync_caller(player)
 
         msg = [
             f"⛏️ 你花费了 {total_cost:,} 灵石，切开了 {count} 块原石：",
@@ -165,8 +175,6 @@ class GambleManager:
             return False, "❌ 无效的商品编号。"
 
         target = items[index - 1]
-        if player.gold < target["price"]:
-            return False, f"❌ 灵石不足！需要 {target['price']}。"
 
         # v3.56.0 修复：扣款与交付放进同一事务（原实现先扣款提交，假货惩罚/属性增量/
         # 入库各自提交，入库失败再单独退款：中途失败或并发下可能吞钱，退款也可能丢失）
@@ -177,7 +185,10 @@ class GambleManager:
                 (target["price"], player.user_id, target["price"])
             )
             if cursor.rowcount == 0:
+                fail_player = await self.db.get_player_by_id(player.user_id)
                 await self.db.conn.rollback()
+                if fail_player:
+                    return False, f"❌ 灵石不足！需要 {target['price']:,}（当前 {int(fail_player.gold or 0):,}）。"
                 return False, f"❌ 灵石不足！需要 {target['price']}。"
             fresh = await self.db.get_player_by_id(player.user_id)
             if not fresh:
@@ -191,8 +202,7 @@ class GambleManager:
                     (penalty_hp, player.user_id)
                 )
                 await self.db.conn.commit()
-                player.gold = max(0, getattr(player, "gold", 0) - target["price"])
-                player.hp = max(1, fresh.hp - penalty_hp)
+                await self._sync_caller(player)
                 return True, f"🤢 你买下了【{target['name']}】，结果发现是个假货！你被毒气所伤，损失了 {penalty_hp} 点气血。"
 
             effect = target.get("effect")
@@ -201,11 +211,10 @@ class GambleManager:
                 gain = 80000
                 await self.db.add_player_exp(player.user_id, gain, commit=False)
                 await self.db.conn.commit()
-                player.gold = max(0, getattr(player, "gold", 0) - target["price"])
-                player.experience = getattr(fresh, "experience", 0) + gain
+                await self._sync_caller(player)
                 return True, (
                     f"✅ 交易成功！你当场吞下【{target['name']}】——\n"
-                    f"🌌 修为暴涨 +{gain:,}！（当前累计修为 {fresh.experience + gain:,}）"
+                    f"🌌 修为暴涨 +{gain:,}！（当前累计修为 {int(fresh.experience or 0) + gain:,}）"
                 )
             if effect == "perm_attrs":
                 # 洗髓丹：购买即服，永久小幅强化五维（SQL 原子增量，免快照覆盖）
@@ -216,7 +225,7 @@ class GambleManager:
                     (player.user_id,)
                 )
                 await self.db.conn.commit()
-                player.gold = max(0, getattr(player, "gold", 0) - target["price"])
+                await self._sync_caller(player)
                 return True, (
                     f"✅ 交易成功！你当场服下【{target['name']}】——\n"
                     f"💪 洗髓换骨：物伤+2 法伤+2 物防+2 法防+2 精神力+5（永久生效）"
@@ -237,9 +246,5 @@ class GambleManager:
         except Exception:
             await self.db.conn.rollback()
             raise
-        try:
-            player.set_storage_ring_items(fresh.storage_ring_items)
-        except Exception:
-            pass
-        player.gold = max(0, getattr(player, "gold", 0) - target["price"])
+        await self._sync_caller(player)
         return True, f"✅ 交易成功！你获得了【{target['name']}】，已存入储物戒。"

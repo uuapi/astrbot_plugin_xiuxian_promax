@@ -178,7 +178,7 @@ class TreasureMapManager:
                                 uid, storage_ring_items=fresh.storage_ring_items, commit=False
                             )
                             try:
-                                player.set_storage_ring_items(fresh.storage_ring_items)
+                                player.set_storage_ring_items(fresh.get_storage_ring_items())
                             except Exception:
                                 pass
                             stored = True

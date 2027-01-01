@@ -212,7 +212,7 @@ class SpiritFarmManager:
                     storage_ring_items=fresh_player.storage_ring_items,
                     commit=False,
                 )
-                player.set_storage_ring_items(fresh_player.storage_ring_items)
+                player.set_storage_ring_items(fresh_player.get_storage_ring_items())
 
             # 批量种植（成熟时间受季节影响）
             herb_config = SPIRIT_HERBS[herb_name]
@@ -373,7 +373,7 @@ class SpiritFarmManager:
                         storage_ring_items=fresh_player.storage_ring_items,
                         commit=False,
                     )
-                    player.set_storage_ring_items(fresh_player.storage_ring_items)
+                    player.set_storage_ring_items(fresh_player.get_storage_ring_items())
 
             await self.db.conn.commit()
         except Exception:
@@ -520,7 +520,7 @@ class SpiritFarmManager:
                     commit=False,
                 )
                 await self.db.conn.commit()
-                player.set_storage_ring_items(fresh_player.storage_ring_items)
+                player.set_storage_ring_items(fresh_player.get_storage_ring_items())
                 return True, (
                     f"🧬 杂交成功！\n"
                     f"━━━━━━━━━━━━━━━\n"
@@ -537,7 +537,7 @@ class SpiritFarmManager:
                 )
                 await self.db.add_player_gold(player.user_id, compensation, commit=False)
                 await self.db.conn.commit()
-                player.set_storage_ring_items(fresh_player.storage_ring_items)
+                player.set_storage_ring_items(fresh_player.get_storage_ring_items())
                 player.gold = max(0, int(fresh_player.gold or 0) + compensation)
                 return False, (
                     f"💔 杂交失败...两株灵草灵气相斥枯萎了。\n"

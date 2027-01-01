@@ -483,8 +483,8 @@ class MarriageManager:
             await self.db.ext.syscfg_adjust_number(self._gift_key(me), -1)
             raise
         try:
-            player.set_storage_ring_items(fresh_me.storage_ring_items)
-            partner.set_storage_ring_items(fresh_partner.storage_ring_items)
+            player.set_storage_ring_items(fresh_me.get_storage_ring_items())
+            partner.set_storage_ring_items(fresh_partner.get_storage_ring_items())
         except Exception:
             pass
 
