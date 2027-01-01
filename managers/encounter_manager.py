@@ -73,6 +73,11 @@ class EncounterManager:
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            # v3.101.0：事务内校验玩家真实存在，幽灵玩家不再生成奇遇
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return None
             # 已有未结算的奇遇则不再叠加（过期残留在同一事务内被新事件覆盖）
             existing = await self.db.ext.get_system_config(key)
             if existing:
@@ -83,8 +88,8 @@ class EncounterManager:
                         return None  # 真正未结算且未过期
                 except Exception:
                     pass
-            # 按境界筛选可用事件
-            eligible = [ev for ev in EVENT_POOL if player.level_index >= ev.get("min_level", 0)]
+            # 按境界筛选可用事件（使用事务内最新玩家境界）
+            eligible = [ev for ev in EVENT_POOL if fresh.level_index >= ev.get("min_level", 0)]
             if not eligible:
                 await self.db.conn.rollback()
                 return None
@@ -151,6 +156,12 @@ class EncounterManager:
                 await self.db.conn.rollback()
                 return False, f"❌ 请输入 1-{len(event['options'])} 的编号。"
 
+            # v3.101.0：事务内校验玩家真实存在，玩家缺失时保留奇遇不结算
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+
             # 事务内 CAS 认领：仅当值仍为本次读到的 raw 才清空，
             # 并发两次选择只有一次成功，杜绝重复领奖；失败时也不覆盖新触发的奇遇
             cur = await self.db.conn.execute(
@@ -184,8 +195,7 @@ class EncounterManager:
                 await self.db.conn.commit()
                 return True, "🤔 你尝试了一番，却一无所获……"
 
-            fresh = await self.db.get_player_by_id(uid)
-            snapshot = fresh or player
+            snapshot = fresh
             lines = [f"🎲【{event['title']}】你选择了「{option['label']}」", "━━━━━━━━━━━━━━━"]
 
             if fail:
@@ -234,7 +244,7 @@ class EncounterManager:
             if item and self.storage_ring_mgr and not fail:
                 item_name = item.get("name", "")
                 item_count = int(item.get("count", 1))
-                ring_owner = fresh or player
+                ring_owner = fresh
                 success, _ = await self.storage_ring_mgr.store_item(
                     ring_owner, item_name, item_count, silent=True, external_transaction=True
                 )

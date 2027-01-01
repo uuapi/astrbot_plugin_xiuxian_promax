@@ -120,6 +120,11 @@ class CoupleQuestManager:
             await self.db.ext.ensure_system_config_table()
             await self.db.begin_immediate()
             try:
+                # v3.101.0：事务内校验玩家真实存在，防幽灵玩家推进道侣任务
+                fresh_player = await self.db.get_player_by_id(uid)
+                if not fresh_player:
+                    await self.db.conn.rollback()
+                    return
                 async with self.db.conn.execute(
                     "SELECT npc_id FROM npc_partners WHERE user_id = ?", (uid,)
                 ) as cur:
@@ -196,6 +201,11 @@ class CoupleQuestManager:
             now = int(time.time())
             await self.db.begin_immediate()
             try:
+                # v3.101.0：事务内校验玩家真实存在，玩家缺失时不占领取标记
+                fresh_player = await self.db.get_player_by_id(uid)
+                if not fresh_player:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 async with self.db.conn.execute(
                     "SELECT value FROM system_config WHERE key = ?", (key,)
                 ) as cursor:

@@ -203,6 +203,10 @@ class PlayerBountyManager:
 
     async def take(self, player: Player, bounty_id: int) -> Tuple[bool, str]:
         """/接玩家悬赏 <编号>"""
+        # v3.101.0：接单前校验玩家真实存在，防幽灵玩家占坑/接单
+        fresh_player = await self.db.get_player_by_id(player.user_id)
+        if not fresh_player:
+            return False, "❌ 玩家数据不存在，请重新踏入仙途。"
         for _ in range(self.CAS_RETRIES):
             raw, pool = await self._load_pool_raw()
             target = next((b for b in pool if b["id"] == bounty_id), None)
@@ -222,7 +226,7 @@ class PlayerBountyManager:
                 if b["id"] == bounty_id:
                     b = dict(b)
                     b["taken_by"] = player.user_id
-                    b["taken_name"] = player.user_name or player.user_id[:8]
+                    b["taken_name"] = fresh_player.user_name or player.user_id[:8]
                     b["taken_at"] = int(time.time())
                 new_pool.append(b)
             # CAS：同一时刻仅一人能抢占接单位
@@ -241,6 +245,11 @@ class PlayerBountyManager:
         for _ in range(self.CAS_RETRIES):
             await self.db.begin_immediate()
             try:
+                # v3.101.0：事务内校验接单者真实存在，幽灵玩家不摘单/不吞托管赏金
+                fresh_taker = await self.db.get_player_by_id(taker.user_id)
+                if not fresh_taker:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 raw, pool = await self._load_pool_raw()
                 target = next((b for b in pool if b["id"] == bounty_id), None)
                 if target is None:

@@ -196,6 +196,11 @@ class QuizManager:
             return False, "❌ 科举考场故障，请稍后再试。"
 
         try:
+            # v3.101.0：事务内校验玩家真实存在，防幽灵玩家占用开考次数/会话
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             now = int(time.time())
             session_key = self._session_key(uid)
             session_raw = await self.db.ext.get_system_config(session_key)
@@ -286,6 +291,11 @@ class QuizManager:
         correct = False
         gained = 0
         try:
+            # v3.101.0：事务内校验玩家真实存在，玩家缺失时不推进作答/不发奖
+            fresh = await self.db.get_player_by_id(uid)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             now = int(time.time())
             session_key = self._session_key(uid)
             raw = await self.db.ext.get_system_config(session_key)

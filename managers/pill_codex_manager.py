@@ -73,6 +73,11 @@ class PillCodexManager:
         key = f"{self.KEY_PREFIX}{player.user_id}"
         await self.db.begin_immediate()
         try:
+            # v3.101.0：事务内校验玩家真实存在，幽灵玩家不写图鉴档案
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False
             raw = await self.db.ext.get_system_config(key)
             try:
                 taken = json.loads(raw) if raw else []
@@ -123,6 +128,11 @@ class PillCodexManager:
         awarded_exp = 0
         await self.db.begin_immediate()
         try:
+            # v3.101.0：事务内校验玩家真实存在，玩家缺失时不占档位领取标记
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return ""
             for tier in reached:
                 p = tier["percent"]
                 claim_key = f"{self.CLAIM_PREFIX}{player.user_id}_{p}"
