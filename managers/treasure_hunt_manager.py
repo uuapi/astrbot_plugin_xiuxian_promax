@@ -54,49 +54,69 @@ class TreasureHuntManager:
             return {}
 
     async def try_spawn(self) -> Tuple[bool, str]:
-        """定时调用：30% 概率刷新宝物（有活跃未过期的不刷新）。返回播报文本（空=无事发生）"""
+        """定时调用：30% 概率刷新宝物（有活跃未过期的不刷新）。返回播报文本（空=无事发生）
+        v3.95.0：读状态/清理旧宝物/判定与写入新宝物合并单事务，并发刷新只成功一次，
+        不会覆盖刚被其他协程抢到或刚刷新的宝物状态。"""
         try:
             now = int(time.time())
-            active = await self._load_active()
-            if active and active.get("spawn_ts", 0) + self.EXPIRE_SECONDS > now and not active.get("claimed"):
-                return False, ""
-            if active and (active.get("claimed") or active.get("spawn_ts", 0) + self.EXPIRE_SECONDS <= now):
-                # 消散已被抢/过期的旧宝物（v3.23.0 修复：必须清空状态键，否则永久卡死刷新）
-                if not active.get("claimed") and active.get("spawn_ts", 0) + self.EXPIRE_SECONDS <= now:
-                    gone_name = active.get("name", "?")
-                    await self.db.ext.set_system_config(self._active_key(), "")
-                    return False, f"💨 天材地宝【{gone_name}】无人问津，已随风消散。"
-                await self.db.ext.set_system_config(self._active_key(), "")
+            key = self._active_key()
+            await self.db.ext.ensure_system_config_table()
+            await self.db.begin_immediate()
+            try:
+                active = await self._load_active()
+                if active and active.get("spawn_ts", 0) + self.EXPIRE_SECONDS > now and not active.get("claimed"):
+                    await self.db.conn.rollback()
+                    return False, ""
+                cleared = False
+                if active and (active.get("claimed") or active.get("spawn_ts", 0) + self.EXPIRE_SECONDS <= now):
+                    # 消散已被抢/过期的旧宝物（v3.23.0 修复：必须清空状态键，否则永久卡死刷新）
+                    if not active.get("claimed") and active.get("spawn_ts", 0) + self.EXPIRE_SECONDS <= now:
+                        gone_name = active.get("name", "?")
+                        await self.db.ext.set_system_config(key, "", commit=False)
+                        await self.db.conn.commit()
+                        return False, f"💨 天材地宝【{gone_name}】无人问津，已随风消散。"
+                    await self.db.ext.set_system_config(key, "", commit=False)
+                    cleared = True
 
-            if random.random() > self.SPAWN_CHANCE:
-                return False, ""
+                if random.random() > self.SPAWN_CHANCE:
+                    if cleared:
+                        await self.db.conn.commit()
+                    else:
+                        await self.db.conn.rollback()
+                    return False, ""
 
-            total = sum(t["weight"] for t in self.TREASURES)
-            roll = random.randint(1, total)
-            upto = 0
-            chosen = self.TREASURES[0]
-            for t in self.TREASURES:
-                upto += t["weight"]
-                if roll <= upto:
-                    chosen = t
-                    break
-            data = {
-                "name": chosen["name"],
-                "desc": chosen["desc"],
-                "exp": chosen["exp"],
-                "gold": chosen["gold"],
-                "spawn_ts": now,
-                "expire_ts": now + self.EXPIRE_SECONDS,
-                "claimed": False,
-            }
-            await self.db.ext.set_system_config(self._active_key(), json.dumps(data, ensure_ascii=False))
-            return True, (
-                f"🌈【天道异象】天材地宝【{chosen['name']}】现世！\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"{chosen['desc']}\n"
-                f"⏳ 24 小时内先到先得，全服仅此一份！\n"
-                f"💡 手快有手慢无：/夺宝"
-            )
+                total = sum(t["weight"] for t in self.TREASURES)
+                roll = random.randint(1, total)
+                upto = 0
+                chosen = self.TREASURES[0]
+                for t in self.TREASURES:
+                    upto += t["weight"]
+                    if roll <= upto:
+                        chosen = t
+                        break
+                data = {
+                    "name": chosen["name"],
+                    "desc": chosen["desc"],
+                    "exp": chosen["exp"],
+                    "gold": chosen["gold"],
+                    "spawn_ts": now,
+                    "expire_ts": now + self.EXPIRE_SECONDS,
+                    "claimed": False,
+                }
+                await self.db.ext.set_system_config(
+                    key, json.dumps(data, ensure_ascii=False), commit=False
+                )
+                await self.db.conn.commit()
+                return True, (
+                    f"🌈【天道异象】天材地宝【{chosen['name']}】现世！\n"
+                    f"━━━━━━━━━━━━━━━\n"
+                    f"{chosen['desc']}\n"
+                    f"⏳ 24 小时内先到先得，全服仅此一份！\n"
+                    f"💡 手快有手慢无：/夺宝"
+                )
+            except Exception:
+                await self.db.conn.rollback()
+                raise
         except Exception as e:
             logger.error(f"天材地宝刷新异常: {e}")
             return False, ""
@@ -123,8 +143,18 @@ class TreasureHuntManager:
                 await self.db.conn.rollback()
                 return False, "💨 宝物灵光已散（已过期消散）。"
 
+            # v3.95.0：事务内确认玩家档案存在，避免幽灵玩家把宝物标记已抢却无人领奖
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+
             # 事务内 CAS 抢占：仅当活动宝物 JSON 未被改写时才写入已领取状态
-            new_active = {**active, "claimed": True, "claimed_by": player.user_name or player.user_id[:8]}
+            new_active = {
+                **active,
+                "claimed": True,
+                "claimed_by": fresh.user_name or fresh.user_id[:8],
+            }
             cur = await self.db.conn.execute(
                 "UPDATE system_config SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
                 (json.dumps(new_active, ensure_ascii=False), now, key, old_raw)
@@ -144,10 +174,10 @@ class TreasureHuntManager:
             await self.db.conn.rollback()
             raise
 
-        fresh = await self.db.get_player_by_id(player.user_id)
-        if fresh:
-            player.gold = fresh.gold
-            player.experience = fresh.experience
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        if fresh_after:
+            player.gold = fresh_after.gold
+            player.experience = fresh_after.experience
 
         lines = [f"🌈 你赶在所有道友之前，夺得了【{new_active['name']}】！"]
         if exp_gain:

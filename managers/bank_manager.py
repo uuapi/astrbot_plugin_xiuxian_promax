@@ -151,12 +151,17 @@ class BankManager:
                 )
 
             await self.db.conn.commit()
-            caller.gold = fresh.gold - amount
-            interest_note = f"\n📈 已结转原存款利息：{accrued:,} 灵石" if accrued > 0 else ""
-            return True, f"成功存入 {amount:,} 灵石！\n当前余额：{new_balance:,} 灵石{interest_note}"
         except Exception:
             await self.db.conn.rollback()
             raise
+
+        latest = await self.db.get_player_by_id(caller.user_id)
+        if latest:
+            caller.gold = int(latest.gold or 0)
+        else:
+            caller.gold = max(0, int(fresh.gold or 0) - amount)
+        interest_note = f"\n📈 已结转原存款利息：{accrued:,} 灵石" if accrued > 0 else ""
+        return True, f"成功存入 {amount:,} 灵石！\n当前余额：{new_balance:,} 灵石{interest_note}"
     
     async def withdraw(self, player: Player, amount: int) -> Tuple[bool, str]:
         """取出灵石（先结转待领利息，避免取款吞掉已产生的复利）"""
@@ -208,15 +213,20 @@ class BankManager:
                 )
 
             await self.db.conn.commit()
-            caller.gold = fresh.gold + amount
-            interest_note = f"\n📈 已结转原存款利息：{accrued:,} 灵石" if accrued > 0 else ""
-            return True, (
-                f"成功取出 {amount:,} 灵石！\n当前余额：{new_balance:,} 灵石"
-                f"{interest_note}\n当前持有：{caller.gold:,} 灵石"
-            )
         except Exception:
             await self.db.conn.rollback()
             raise
+
+        latest = await self.db.get_player_by_id(caller.user_id)
+        if latest:
+            caller.gold = int(latest.gold or 0)
+        else:
+            caller.gold = max(0, int(fresh.gold or 0) + amount)
+        interest_note = f"\n📈 已结转原存款利息：{accrued:,} 灵石" if accrued > 0 else ""
+        return True, (
+            f"成功取出 {amount:,} 灵石！\n当前余额：{new_balance:,} 灵石"
+            f"{interest_note}\n当前持有：{caller.gold:,} 灵石"
+        )
     
     async def claim_interest(self, player: Player) -> Tuple[bool, str]:
         """领取利息（事务化，防止并发双领）"""
@@ -345,21 +355,26 @@ class BankManager:
             total_due = amount + total_interest
 
             await self.db.conn.commit()
-            caller.gold = fresh.gold + amount
-            return True, (
-                f"💰 {type_name}成功！\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"借入金额：{amount:,} 灵石\n"
-                f"日利率：{interest_rate:.1%}\n"
-                f"还款期限：{duration_days} 天\n"
-                f"到期应还：约 {total_due:,} 灵石\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"当前持有：{caller.gold:,} 灵石\n"
-                f"💀 逾期将被银行追杀致死！"
-            )
         except Exception:
             await self.db.conn.rollback()
             raise
+
+        latest = await self.db.get_player_by_id(caller.user_id)
+        if latest:
+            caller.gold = int(latest.gold or 0)
+        else:
+            caller.gold = max(0, int(fresh.gold or 0) + amount)
+        return True, (
+            f"💰 {type_name}成功！\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"借入金额：{amount:,} 灵石\n"
+            f"日利率：{interest_rate:.1%}\n"
+            f"还款期限：{duration_days} 天\n"
+            f"到期应还：约 {total_due:,} 灵石\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"当前持有：{caller.gold:,} 灵石\n"
+            f"💀 逾期将被银行追杀致死！"
+        )
     
     async def repay(self, player: Player) -> Tuple[bool, str]:
         """还款"""
@@ -408,20 +423,25 @@ class BankManager:
             loan_type_name = "突破贷款" if loan_info["loan_type"] == "breakthrough" else "普通贷款"
 
             await self.db.conn.commit()
-            caller.gold = fresh.gold - total_due
-            return True, (
-                f"✅ 还款成功！\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"贷款类型：{loan_type_name}\n"
-                f"已还本金：{loan_info['principal']:,} 灵石\n"
-                f"已还利息：{loan_info['current_interest']:,} 灵石\n"
-                f"合计支付：{total_due:,} 灵石\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"当前持有：{caller.gold:,} 灵石"
-            )
         except Exception:
             await self.db.conn.rollback()
             raise
+
+        latest = await self.db.get_player_by_id(caller.user_id)
+        if latest:
+            caller.gold = int(latest.gold or 0)
+        else:
+            caller.gold = max(0, int(fresh.gold or 0) - total_due)
+        return True, (
+            f"✅ 还款成功！\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"贷款类型：{loan_type_name}\n"
+            f"已还本金：{loan_info['principal']:,} 灵石\n"
+            f"已还利息：{loan_info['current_interest']:,} 灵石\n"
+            f"合计支付：{total_due:,} 灵石\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"当前持有：{caller.gold:,} 灵石"
+        )
     
     GRACE_PERIOD = 7 * 86400  # 逾期宽限期 7 天，宽限期内只催收不删号
 

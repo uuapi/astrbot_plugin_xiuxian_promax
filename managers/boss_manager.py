@@ -260,7 +260,9 @@ ATK：{atk}
         reward = battle_result["reward"]
         
         if winner == user_id:
-            # 单事务：CAS 抢占击杀权 + 发放灵石奖励 + 写回战斗后气血/真元
+            # 单事务：CAS 抢占击杀权 + 发放灵石奖励 + 掉落入库 + 写回战斗后气血/真元
+            item_msg = ""
+            dropped_items = []
             await self.db.begin_immediate()
             try:
                 cursor = await self.db.conn.execute(
@@ -279,6 +281,33 @@ ATK：{atk}
                     "UPDATE players SET gold = gold + ?, hp = ?, mp = ? WHERE user_id = ?",
                     (reward, battle_result["player_final_hp"], battle_result["player_final_mp"], user_id)
                 )
+                # v3.95.0：掉落骰取与储物戒入库并入击杀事务，任何异常整体回滚，
+                # 不再出现 Boss 已死/奖励已发但掉落只入一半或丢失。
+                if self.storage_ring_manager:
+                    dropped_items = await self._roll_boss_drops(player, boss)
+                    if dropped_items:
+                        fresh_drop = await self.db.get_player_by_id(user_id)
+                        if fresh_drop:
+                            item_lines = []
+                            ring_changed = False
+                            for item_name, count in dropped_items:
+                                success, _ = await self.storage_ring_manager.store_item(
+                                    fresh_drop, item_name, count, silent=True,
+                                    external_transaction=True
+                                )
+                                if success:
+                                    ring_changed = True
+                                    item_lines.append(f"  · {item_name} x{count}")
+                                else:
+                                    item_lines.append(f"  · {item_name} x{count}（储物戒已满，丢失）")
+                            if ring_changed:
+                                await self.db.update_player_fields(
+                                    user_id,
+                                    storage_ring_items=fresh_drop.storage_ring_items,
+                                    commit=False,
+                                )
+                            if item_lines:
+                                item_msg = "\n\n📦 获得物品：\n" + "\n".join(item_lines)
                 await self.db.conn.commit()
             except Exception:
                 await self.db.conn.rollback()
@@ -291,23 +320,12 @@ ATK：{atk}
                 player.gold = fresh_after.gold
                 player.hp = fresh_after.hp
                 player.mp = fresh_after.mp
+                try:
+                    player.set_storage_ring_items(fresh_after.get_storage_ring_items())
+                except Exception:
+                    pass
             else:
                 player.gold += reward
-
-            item_msg = ""
-            dropped_items = []
-            if self.storage_ring_manager:
-                dropped_items = await self._roll_boss_drops(player, boss)
-                if dropped_items:
-                    item_lines = []
-                    for item_name, count in dropped_items:
-                        success, _ = await self.storage_ring_manager.store_item(player, item_name, count, silent=True)
-                        if success:
-                            item_lines.append(f"  · {item_name} x{count}")
-                        else:
-                            item_lines.append(f"  · {item_name} x{count}（储物戒已满，丢失）")
-                    if item_lines:
-                        item_msg = "\n\n📦 获得物品：\n" + "\n".join(item_lines)
             
             result_msg = f"""
 🎉 挑战成功！

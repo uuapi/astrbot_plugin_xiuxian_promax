@@ -264,7 +264,7 @@ class AdventureManager:
         return True, "\n".join(hint)
 
     async def finish_adventure(self, user_id: str) -> Tuple[bool, str, Optional[Dict]]:
-        """结算历练"""
+        """结算历练（v3.95.0：事务内按最新玩家与最新历练记录重算奖励并防止误清并发新历练）"""
         player = await self.db.get_player_by_id(user_id)
         if not player:
             return False, "❌ 你还未踏入修仙之路！", None
@@ -280,26 +280,9 @@ class AdventureManager:
             seconds = remaining % 60
             return False, f"❌ 历练尚未完成！还需 {minutes}分{seconds}秒。", None
 
-        extra = {}
-        if hasattr(user_cd, "get_extra_data"):
-            extra = user_cd.get_extra_data()
-        else:
-            try:
-                extra = json.loads(getattr(user_cd, "extra_data", "{}") or "{}")
-            except Exception:
-                extra = {}
+        orig_create_time = int(user_cd.create_time or 0)
+        orig_scheduled_time = int(user_cd.scheduled_time or 0)
 
-        route = self.routes.get(extra.get("route_key", self.default_route_key)) or self.routes.get(self.default_route_key)
-        if not route:
-            return False, "❌ 未找到历练路线配置，请联系管理员。", None
-
-        adventure_duration = now - user_cd.create_time
-        scheduled_duration = max(1, user_cd.scheduled_time - user_cd.create_time)
-        effective_duration = min(adventure_duration, scheduled_duration)
-        event = self._trigger_route_event(route)
-
-        rewards = self._calculate_rewards(player, route, effective_duration, event)
-        
         # 开始事务
         await self.db.begin_immediate()
         try:
@@ -309,11 +292,37 @@ class AdventureManager:
                 await self.db.conn.rollback()
                 return False, "❌ 你还未踏入修仙之路！", None
 
-            # 事务内重查历练状态：并发双开 /完成历练 时，第二个会因状态已被置回 IDLE 而被拦下
+            # 事务内重查历练状态：并发双开 /完成历练 时，第二个会因状态已被置回 IDLE 而被拦下；
+            # 同时校验起止时间，防止旧结算请求误清并发新开的另一趟历练
             recheck_cd = await self.db.ext.get_user_cd(user_id)
-            if not recheck_cd or recheck_cd.type != UserStatus.ADVENTURING:
+            if (
+                not recheck_cd
+                or recheck_cd.type != UserStatus.ADVENTURING
+                or int(recheck_cd.create_time or 0) != orig_create_time
+                or int(recheck_cd.scheduled_time or 0) != orig_scheduled_time
+            ):
                 await self.db.conn.rollback()
                 return False, "❌ 你当前不在历练中！", None
+
+            extra = {}
+            if hasattr(recheck_cd, "get_extra_data"):
+                extra = recheck_cd.get_extra_data()
+            else:
+                try:
+                    extra = json.loads(getattr(recheck_cd, "extra_data", "{}") or "{}")
+                except Exception:
+                    extra = {}
+
+            route = self.routes.get(extra.get("route_key", self.default_route_key)) or self.routes.get(self.default_route_key)
+            if not route:
+                await self.db.conn.rollback()
+                return False, "❌ 未找到历练路线配置，请联系管理员。", None
+
+            adventure_duration = now - orig_create_time
+            scheduled_duration = max(1, orig_scheduled_time - orig_create_time)
+            effective_duration = min(adventure_duration, scheduled_duration)
+            event = self._trigger_route_event(route)
+            rewards = self._calculate_rewards(player, route, effective_duration, event)
 
             # 事务内把状态置回空闲（先占位防并发）。同连接可见未提交数据，并发方重查即被拦下；
             # 用裸 SQL 而非 ext.set_user_free()，后者内部 commit 会击穿本事务的原子性
