@@ -144,12 +144,21 @@ class ForgeManager:
             await self.db.conn.rollback()
             raise
 
-        player.gold = max(0, int(getattr(player, "gold", 0) or 0) - cost_sword)
-        player.permanent_bonus = fresh.permanent_bonus
-        try:
-            player.set_storage_ring_items(fresh.get_storage_ring_items())
-        except Exception:
-            pass
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        if fresh_after:
+            player.gold = fresh_after.gold
+            player.permanent_bonus = fresh_after.permanent_bonus
+            try:
+                player.set_storage_ring_items(fresh_after.get_storage_ring_items())
+            except Exception:
+                pass
+        else:
+            player.gold = max(0, int(fresh.gold or 0) - cost_sword)
+            player.permanent_bonus = fresh.permanent_bonus
+            try:
+                player.set_storage_ring_items(fresh.get_storage_ring_items())
+            except Exception:
+                pass
         try:
             from .title_hooks import TitleHooks
             th = TitleHooks(self.db)

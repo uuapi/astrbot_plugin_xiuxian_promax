@@ -78,8 +78,13 @@ class LifeSkillManager:
         except Exception:
             await self.db.conn.rollback()
             raise
-        player.gold = max(0, int(getattr(player, "gold", 0) or 0) - cost)
-        player.life_skill = skill_name
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        if fresh_after:
+            player.gold = fresh_after.gold
+            player.life_skill = fresh_after.life_skill
+        else:
+            player.gold = max(0, int(fresh.gold or 0) - cost)
+            player.life_skill = skill_name
 
         info = LIFE_SKILLS[skill_name]
         return True, (
@@ -92,33 +97,57 @@ class LifeSkillManager:
         )
 
     async def daily_talisman(self, player: Player) -> Tuple[bool, str]:
-        """符箓师专属：每日免费绘制一张引雷符"""
-        if self.get_skill(player) != "符箓师":
-            return False, "❌ 只有【符箓师】才能制符。发送 /选择生活职业 符箓师 转职。"
-
-        today = time.strftime("%Y-%m-%d")
-        key = f"talisman_{player.user_id}"
-        last_day = await self.db.ext.get_system_config(key)
-        if last_day == today:
-            return False, "❌ 你今日已经绘制过符箓了，明日再来。"
-
+        """符箓师专属：每日免费绘制一张引雷符（事务内校验职业/日限并入库）"""
         if not self.storage_ring_mgr:
             return False, "❌ 系统异常：储物戒管理器未加载。"
-
-        # v3.56.0 修复：先用 CAS 抢占今日名额，再入库；入库失败则回滚日期标记
-        # （原实现先入库后写日期，并发 /制符 可多领、写标记失败可无限重复领）
-        expect_old = last_day if last_day else None
-        if not await self.db.ext.syscfg_cas(key, today, expect_old):
-            return False, "❌ 你今日已经绘制过符箓了，明日再来。"
-
-        success, msg = await self.storage_ring_mgr.store_item(player, "引雷符", 1, silent=True)
-        if not success:
-            # 回滚今日名额标记（仅当标记仍是本次写入的 today）
+        today = time.strftime("%Y-%m-%d")
+        key = f"talisman_{player.user_id}"
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 未找到你的修仙档案。"
+            if self.get_skill(fresh) != "符箓师":
+                await self.db.conn.rollback()
+                return False, "❌ 只有【符箓师】才能制符。发送 /选择生活职业 符箓师 转职。"
+            async with self.db.conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (key,)
+            ) as cur:
+                row = await cur.fetchone()
+            last_day = row[0] if row else None
+            if last_day == today:
+                await self.db.conn.rollback()
+                return False, "❌ 你今日已经绘制过符箓了，明日再来。"
             try:
-                await self.db.ext.syscfg_cas(key, last_day or "", today)
-            except Exception:
-                pass
-            return False, f"❌ 绘制成功但存入储物戒失败：{msg}"
+                success, msg = await self.storage_ring_mgr.store_item(
+                    fresh, "引雷符", 1, silent=True, external_transaction=True
+                )
+            except TypeError:
+                success, msg = await self.storage_ring_mgr.store_item(fresh, "引雷符", 1, silent=True)
+            if not success:
+                await self.db.conn.rollback()
+                return False, f"❌ 绘制成功但存入储物戒失败：{msg}"
+            await self.db.update_player_fields(
+                fresh.user_id,
+                storage_ring_items=fresh.storage_ring_items,
+                commit=False,
+            )
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (key, today, int(time.time())),
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        player.life_skill = fresh.life_skill
+        try:
+            player.set_storage_ring_items(fresh.get_storage_ring_items())
+        except Exception:
+            pass
         return True, (
             "🖌️ 符箓绘制成功！\n"
             "━━━━━━━━━━━━━━━\n"

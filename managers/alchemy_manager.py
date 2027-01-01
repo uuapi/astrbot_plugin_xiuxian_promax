@@ -168,8 +168,13 @@ class AlchemyManager:
         except Exception:
             await self.db.conn.rollback()
             raise
-        player.gold = max(0, int(getattr(player, "gold", 0) or 0) - cost)
-        player.permanent_bonus = fresh.permanent_bonus
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        if fresh_after:
+            player.gold = fresh_after.gold
+            player.permanent_bonus = fresh_after.permanent_bonus
+        else:
+            player.gold = max(0, int(fresh.gold or 0) - cost)
+            player.permanent_bonus = fresh.permanent_bonus
 
         furnace_names = ["凡铁炉", "青石炉", "紫金炉", "灵纹炉", "八卦炉", "五品玄天炉"]
         return True, (
@@ -217,37 +222,71 @@ class AlchemyManager:
     async def pop_fire_state(self, user_id: str) -> Tuple[Optional[int], Optional[str]]:
         """取出火候状态（一次性），返回 (pill_id, choice)。无状态返回 (None, None)"""
         import json as _json
-        raw = await self.db.ext.get_system_config(self.FIRE_STATE_PREFIX + user_id)
-        if not raw:
-            return None, None
-        await self.db.ext.set_system_config(self.FIRE_STATE_PREFIX + user_id, "")  # 一次性消费
+        key = self.FIRE_STATE_PREFIX + user_id
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            raw = await self.db.ext.get_system_config(key)
+            if not raw:
+                await self.db.conn.rollback()
+                return None, None
+            await self.db.conn.execute(
+                "UPDATE system_config SET value = '', updated_at = ? WHERE key = ?",
+                (int(time.time()), key),
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         try:
             state = _json.loads(raw)
         except Exception:
+            return None, None
+        if not isinstance(state, dict):
             return None, None
         if int(time.time()) > int(state.get("expire", 0)):
             return state.get("pill_id"), "3"  # 超时视为守中
         return state.get("pill_id"), state.get("choice", "3")
 
     async def set_fire_choice(self, user_id: str, choice: str) -> Tuple[bool, str]:
-        """玩家选择火候（写回状态）"""
+        """玩家选择火候（事务内读改写，避免与开炉互相覆盖）"""
         import json as _json
-        raw = await self.db.ext.get_system_config(self.FIRE_STATE_PREFIX + user_id)
-        if not raw:
-            return False, "❌ 你当前没有正在炼制的丹药。先发送 /炼制丹药 <ID>。"
-        try:
-            state = _json.loads(raw)
-        except Exception:
-            return False, "❌ 火候数据异常，请重新 /炼制丹药 <ID>。"
         if choice not in self.FIRE_OPTIONS:
             return False, "❌ 请输入 1-3 的编号选择火候。"
-        if int(time.time()) > int(state.get("expire", 0)):
-            await self.db.ext.set_system_config(self.FIRE_STATE_PREFIX + user_id, "")
-            return False, "⌛ 炉火已熄（超时），请重新 /炼制丹药 <ID>。"
-        state["choice"] = choice
-        await self.db.ext.set_system_config(
-            self.FIRE_STATE_PREFIX + user_id, _json.dumps(state, ensure_ascii=False)
-        )
+        key = self.FIRE_STATE_PREFIX + user_id
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            raw = await self.db.ext.get_system_config(key)
+            if not raw:
+                await self.db.conn.rollback()
+                return False, "❌ 你当前没有正在炼制的丹药。先发送 /炼制丹药 <ID>。"
+            try:
+                state = _json.loads(raw)
+            except Exception:
+                await self.db.conn.rollback()
+                return False, "❌ 火候数据异常，请重新 /炼制丹药 <ID>。"
+            if not isinstance(state, dict):
+                await self.db.conn.rollback()
+                return False, "❌ 火候数据异常，请重新 /炼制丹药 <ID>。"
+            now = int(time.time())
+            if now > int(state.get("expire", 0)):
+                await self.db.conn.execute(
+                    "UPDATE system_config SET value = '', updated_at = ? WHERE key = ?",
+                    (now, key),
+                )
+                await self.db.conn.commit()
+                return False, "⌛ 炉火已熄（超时），请重新 /炼制丹药 <ID>。"
+            state["choice"] = choice
+            await self.db.conn.execute(
+                "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (key, _json.dumps(state, ensure_ascii=False), now),
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         opt = self.FIRE_OPTIONS[choice]
         return True, f"🔥 你以「{opt['label']}」掌控丹炉！（{opt['desc']}）\n💡 现在发送 /炼制丹药 <同一ID> 开炉成丹！"
 
@@ -293,13 +332,8 @@ class AlchemyManager:
 
     async def craft_pill(self, user_id: str, pill_id: int) -> Tuple[bool, str, Optional[Dict]]:
         """炼制丹药（加入事务防并发；含火候加成与极品判定）"""
-        # 取出火候选择（3分钟内 /火候 选的档位）
-        fire_pill_id, fire_choice = await self.pop_fire_state(user_id)
-        fire_cfg = self.FIRE_OPTIONS.get(fire_choice or "3", self.FIRE_OPTIONS["3"])
-        fire_matched = (fire_pill_id is not None and int(fire_pill_id) == int(pill_id))
-        if not fire_matched:
-            fire_cfg = self.FIRE_OPTIONS["3"]  # 未选火候或不匹配，按守中处理
-
+        fire_key = self.FIRE_STATE_PREFIX + user_id
+        await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
             # 事务内重新获取玩家对象，确保数据是最新的
@@ -337,6 +371,33 @@ class AlchemyManager:
             if missing_materials:
                 await self.db.conn.rollback()
                 return False, "❌ 材料不足！\n" + "\n".join(f"  · {m}" for m in missing_materials), None
+
+            # 校验通过后再读取并消费火候状态（同事务提交；材料不足回滚时保留火候）
+            raw_fire = await self.db.ext.get_system_config(fire_key)
+            fire_choice = "3"
+            fire_matched = False
+            if raw_fire:
+                try:
+                    fire_state = json.loads(raw_fire)
+                    if isinstance(fire_state, dict):
+                        try:
+                            fire_pill_id_int = int(fire_state.get("pill_id"))
+                        except (TypeError, ValueError):
+                            fire_pill_id_int = None
+                        fire_matched = fire_pill_id_int == int(pill_id)
+                        if int(time.time()) > int(fire_state.get("expire", 0)):
+                            fire_choice = "3"
+                        else:
+                            choice_val = str(fire_state.get("choice", "3") or "3")
+                            fire_choice = choice_val if choice_val in self.FIRE_OPTIONS else "3"
+                except Exception:
+                    fire_matched = False
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, '', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = '', updated_at = excluded.updated_at",
+                    (fire_key, int(time.time())),
+                )
+            fire_cfg = self.FIRE_OPTIONS.get(fire_choice, self.FIRE_OPTIONS["3"]) if fire_matched else self.FIRE_OPTIONS["3"]
             
             # 扣除材料（灵石和储物戒物品）
             player.gold -= required_gold

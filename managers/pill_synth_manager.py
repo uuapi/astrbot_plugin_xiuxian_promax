@@ -8,8 +8,6 @@
 
 from typing import Tuple
 
-from astrbot.api import logger
-
 from ..data.data_manager import DataBase
 from ..models import Player
 
@@ -95,11 +93,19 @@ class PillSynthManager:
             await self.db.conn.rollback()
             raise
 
-        player.gold = max(0, int(getattr(player, "gold", 0) or 0) - self.SYNTH_FEE)
-        try:
-            player.set_pills_inventory(fresh.get_pills_inventory())
-        except Exception:
-            pass
+        fresh_after = await self.db.get_player_by_id(player.user_id)
+        if fresh_after:
+            player.gold = fresh_after.gold
+            try:
+                player.set_pills_inventory(fresh_after.get_pills_inventory())
+            except Exception:
+                pass
+        else:
+            player.gold = max(0, int(fresh.gold or 0) - self.SYNTH_FEE)
+            try:
+                player.set_pills_inventory(fresh.get_pills_inventory())
+            except Exception:
+                pass
 
         return True, (
             f"⚗️ 合成成功！{material}×{need} → 【{product}】×1\n"
