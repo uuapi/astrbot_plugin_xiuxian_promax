@@ -7,6 +7,7 @@
 - 状态存 system_config 数值键（ladder_pts_* / ladder_win_* / ladder_claim_*），无新表
 """
 
+import time
 from typing import Tuple, List
 
 from astrbot.api import logger
@@ -122,20 +123,46 @@ class LadderManager:
         return "\n".join(lines)
 
     async def claim_milestone(self, player) -> Tuple[bool, str]:
-        """领取当前最高已达且未领的段位奖励（从高到低找第一个可领的）"""
+        """领取当前最高已达且未领的段位奖励（事务内认领并发奖，防占坑丢奖）"""
         uid = player.user_id
-        pts = await self.get_points(uid)
+        await self.db.ext.ensure_system_config_table()
         for t in sorted(self.MILESTONE_GOLD.keys(), reverse=True):
             th, tname = self.TIERS[t]
-            if pts < th:
-                continue
-            if await self.db.ext.get_system_config(self._claim_key(uid, t)):
-                continue
-            # 原子认领
-            if not await self.db.ext.syscfg_claim_slot(self._claim_key(uid, t), 1):
-                continue
             gold = self.MILESTONE_GOLD[t]
-            await self.db.add_player_gold(uid, gold)
+            await self.db.begin_immediate()
+            try:
+                pts = await self.get_points(uid)
+                if pts < th:
+                    await self.db.conn.rollback()
+                    continue
+                claim_key = self._claim_key(uid, t)
+                if await self.db.ext.get_system_config(claim_key):
+                    await self.db.conn.rollback()
+                    continue
+                now = int(time.time())
+                cur = await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, '1', ?) "
+                    "ON CONFLICT(key) DO NOTHING",
+                    (claim_key, now),
+                )
+                if cur.rowcount == 0:
+                    await self.db.conn.rollback()
+                    continue
+                updated = await self.db.conn.execute(
+                    "UPDATE players SET gold = gold + ? WHERE user_id = ?",
+                    (gold, uid),
+                )
+                if updated.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, "❌ 未找到你的修仙档案，奖励未发放。"
+                await self.db.conn.commit()
+            except Exception:
+                await self.db.conn.rollback()
+                raise
+
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh:
+                player.gold = fresh.gold
             return True, (
                 f"🎁【{tname}】段位奖励已领取！\n💰 灵石 +{gold:,}\n"
                 f"⚔️ 继续征战天梯，向更高段位进发！"

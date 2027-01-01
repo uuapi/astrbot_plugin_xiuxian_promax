@@ -124,7 +124,7 @@ class CombatHandlers:
                 bonus["atk"] += (data.get("atk", 0) or 0) + (data.get("physical_damage", 0) or 0) + (data.get("magic_damage", 0) or 0)
         return bonus
 
-    async def _prepare_combat_stats(self, user_id: str) -> CombatStats:
+    async def _prepare_combat_stats(self, user_id: str, include_sect_tech: bool = True) -> CombatStats:
         player = await self.db.get_player_by_id(user_id)
         if not player: return None
         
@@ -201,7 +201,17 @@ class CombatHandlers:
         final_defense = int(equip_bonus["defense"] * max(0.0, def_pill_mult))
         final_defense += title_def_bonus
         final_atk += title_magic
-        
+
+        # 宗门科技·玄壁阵：宗门成员 PVP 防御 +2%/级（满 10%）
+        if include_sect_tech and getattr(player, "sect_id", 0):
+            try:
+                from ..managers.sect_tech_manager import SectTechManager
+                sect_def_bonus = await SectTechManager(self.db).get_defense_bonus(int(player.sect_id))
+                if sect_def_bonus > 0:
+                    final_defense += int(final_defense * sect_def_bonus)
+            except Exception:
+                pass
+
         player.hp = hp
         player.mp = mp
         player.atk = final_atk
@@ -366,7 +376,7 @@ class CombatHandlers:
             yield event.plain_result("🧠 心魔挑战暂未开启。")
             return
 
-        stats = await self._prepare_combat_stats(user_id)
+        stats = await self._prepare_combat_stats(user_id, include_sect_tech=False)
         if not stats:
             yield event.plain_result("❌ 道友尚未踏入仙途，请先发送 /我要修仙。")
             return

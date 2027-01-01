@@ -130,20 +130,21 @@ class StrongholdManager:
             if amount < ATTACK_MIN or amount > ATTACK_MAX:
                 return False, f"❌ 单次投入须在 {ATTACK_MIN:,} ~ {ATTACK_MAX:,} 灵石之间。"
 
-            sect_id = getattr(player, "sect_id", 0) or 0
-            if sect_id <= 0:
-                return False, "🚫 散修无法参与灵脉之争。先 /创建宗门 或 /加入宗门，为本宗而战！"
-            if player.gold < amount:
-                return False, f"❌ 灵石不足（持有 {player.gold:,}，需 {amount:,}）。"
-
-            # v3.56.0 修复：重读据点数据、资格校验、条件扣款、写入积分放进同一事务
-            # （原实现先扣款提交再 CAS 写回，CAS 失败再单独退款：退款失败/中途崩溃则灵石
-            #  已扣积分未加；且扣款与写回之间并发进攻会互相覆盖）
+            # 重读据点数据、资格校验、条件扣款、写入积分放进同一事务
             await self.db.ext.ensure_system_config_table()
             data_key = self._data_key(current_week())
             fresh_player = None
             await self.db.begin_immediate()
             try:
+                fresh_player = await self.db.get_player_by_id(player.user_id)
+                if not fresh_player:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+                sect_id = int(getattr(fresh_player, "sect_id", 0) or 0)
+                if sect_id <= 0:
+                    await self.db.conn.rollback()
+                    return False, "🚫 散修无法参与灵脉之争。先 /创建宗门 或 /加入宗门，为本宗而战！"
+
                 raw = await self.db.ext.get_system_config(data_key)
                 try:
                     data = json.loads(raw) if raw else None
@@ -184,17 +185,13 @@ class StrongholdManager:
                     changed = True
 
                 # 条件原子扣款（防透支）
-                fresh_player = await self.db.get_player_by_id(player.user_id)
-                if not fresh_player:
-                    await self.db.conn.rollback()
-                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 cursor = await self.db.conn.execute(
                     "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-                    (amount, player.user_id, amount)
+                    (amount, fresh_player.user_id, amount)
                 )
                 if cursor.rowcount == 0:
                     await self.db.conn.rollback()
-                    return False, f"❌ 灵石不足（需 {amount:,}）。"
+                    return False, f"❌ 灵石不足（持有 {int(fresh_player.gold or 0):,}，需 {amount:,}）。"
                 await self.db.ext.set_system_config(
                     data_key, json.dumps(data, ensure_ascii=False), commit=False
                 )

@@ -8,11 +8,11 @@
 - 三大科技各 5 级：
   · 聚灵阵：全宗成员修炼/历练修为 +1%/级（满 5%）
   · 生财阵：全宗成员灵石收益 +1%/级（满 5%）
-  · 玄壁阵：宗门成员 PVP 防御 +2%/级（展示性，暂只在面板显示，不接战斗——
-    战斗结算尚未接入宗门科技钩子，后续可在 PVP 计算处按 get_defense_bonus 挂点）
+  · 玄壁阵：宗门成员 PVP 防御 +2%/级（已接入决斗/切磋战斗属性计算，满 10%）
 """
 
 import json
+import time
 from typing import Tuple, Dict
 
 from astrbot.api import logger
@@ -28,7 +28,7 @@ __all__ = ["SectTechManager", "TECHS", "MAX_LEVEL", "KEY_PREFIX"]
 TECHS: Dict[str, dict] = {
     "聚灵阵": {"cost_base": 20000, "per_level": 0.01, "desc": "全宗修炼/历练修为 +{pct}/级"},
     "生财阵": {"cost_base": 25000, "per_level": 0.01, "desc": "全宗灵石收益 +{pct}/级"},
-    "玄壁阵": {"cost_base": 15000, "per_level": 0.02, "desc": "宗门成员 PVP 防御 +{pct}/级（展示性）"},
+    "玄壁阵": {"cost_base": 15000, "per_level": 0.02, "desc": "宗门成员 PVP 防御 +{pct}/级"},
 }
 
 MAX_LEVEL = 5
@@ -81,7 +81,7 @@ class SectTechManager:
     # ===== 公开方法 =====
 
     async def research(self, player: Player, tech_name: str, amount: int) -> Tuple[bool, str]:
-        """/宗门研科技 <名称> <灵石>：一次捐足下一级费用即升一级（amount 取 min，不足拒绝）"""
+        """/宗门研科技 <名称> <灵石>：一次捐足下一级费用即升一级（事务内扣款并写等级）"""
         try:
             tech_name = (tech_name or "").strip()
             if tech_name not in TECHS:
@@ -94,69 +94,73 @@ class SectTechManager:
             if amount <= 0:
                 return False, "❌ 捐资灵石须为正整数。"
 
-            sect_id = getattr(player, "sect_id", 0) or 0
-            if sect_id <= 0:
-                return False, "🚫 散修无宗可研科技。先 /创建宗门 或 /加入宗门 吧！"
-            position = getattr(player, "sect_position", 99)
-            if position not in (0, 1):
-                return False, "⚖️ 只有宗主或副宗主可为宗门研习科技。"
+            await self.db.ext.ensure_system_config_table()
+            await self.db.begin_immediate()
+            try:
+                fresh = await self.db.get_player_by_id(player.user_id)
+                if not fresh:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+                sect_id = int(getattr(fresh, "sect_id", 0) or 0)
+                if sect_id <= 0:
+                    await self.db.conn.rollback()
+                    return False, "🚫 散修无宗可研科技。先 /创建宗门 或 /加入宗门 吧！"
+                position = getattr(fresh, "sect_position", 99)
+                if position not in (0, 1):
+                    await self.db.conn.rollback()
+                    return False, "⚖️ 只有宗主或副宗主可为宗门研习科技。"
 
-            # v3.25.5 并发加固：等级 JSON 读-改-写改走 CAS（原实现两人并发研读会
-            # 按同一级计费重复扣款，或后写者覆盖先写者的科技等级——钱扣了科技没了）
-            levels = await self._load_levels(sect_id)
-            cur_lv = int(levels.get(tech_name, 0))
-            if cur_lv >= MAX_LEVEL:
-                return False, f"✨【{tech_name}】已臻大成（{MAX_LEVEL} 级），无需再研。"
-
-            cost = self._next_cost(tech_name, cur_lv)
-            if amount < cost:
-                return False, (
-                    f"❌ 灵石不足。【{tech_name}】升至 {cur_lv + 1} 级需一次捐足 "
-                    f"{cost:,} 灵石（你欲捐 {amount:,}）。"
-                )
-            if player.gold < cost:
-                return False, f"❌ 灵石不足（持有 {player.gold:,}，需 {cost:,}）。"
-
-            for _ in range(3):
-                raw = await self.db.ext.get_system_config(self._data_key(sect_id))
+                data_key = self._data_key(sect_id)
+                raw = await self.db.ext.get_system_config(data_key)
                 levels = self._parse_levels(raw)
                 cur_lv = int(levels.get(tech_name, 0))
                 if cur_lv >= MAX_LEVEL:
+                    await self.db.conn.rollback()
                     return False, f"✨【{tech_name}】已臻大成（{MAX_LEVEL} 级），无需再研。"
+
                 cost = self._next_cost(tech_name, cur_lv)
                 if amount < cost:
+                    await self.db.conn.rollback()
                     return False, (
                         f"❌ 灵石不足。【{tech_name}】升至 {cur_lv + 1} 级需一次捐足 "
                         f"{cost:,} 灵石（你欲捐 {amount:,}）。"
                     )
-                # 条件原子扣款（防透支），CAS 失败则退款重试
+
                 cursor = await self.db.conn.execute(
                     "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
-                    (cost, player.user_id, cost)
+                    (cost, fresh.user_id, cost),
+                )
+                if cursor.rowcount == 0:
+                    await self.db.conn.rollback()
+                    return False, f"❌ 灵石不足（持有 {int(fresh.gold or 0):,}，需 {cost:,}）。"
+
+                new_levels = dict(levels)
+                new_lv = cur_lv + 1
+                new_levels[tech_name] = new_lv
+                now = int(time.time())
+                await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (data_key, json.dumps(new_levels, ensure_ascii=False), now),
                 )
                 await self.db.conn.commit()
-                if cursor.rowcount == 0:
-                    return False, f"❌ 灵石不足（需 {cost:,}）。"
-                new_levels = dict(levels)
-                new_levels[tech_name] = cur_lv + 1
-                if await self.db.ext.syscfg_cas(
-                    self._data_key(sect_id), json.dumps(new_levels, ensure_ascii=False), raw or None
-                ):
-                    sect_name = await self._sect_name(sect_id)
-                    per = TECHS[tech_name]["per_level"]
-                    new_lv = cur_lv + 1
-                    bonus = per * new_lv
-                    bonus_txt = f"{bonus * 100:.0f}%"
-                    return True, (
-                        f"🔭 【{sect_name}】科技研习成功！\n"
-                        f"━━━━━━━━━━━━━━━\n"
-                        f"⭐ {tech_name} 升至 {new_lv}/{MAX_LEVEL} 级\n"
-                        f"💰 捐资 {cost:,} 灵石（由 {player.user_name or player.user_id[:8]} 慷慨解囊）\n"
-                        f"🎁 当前全宗加成：+{bonus_txt}\n"
-                        f"💡 /宗门科技 查看科技总览"
-                    )
-                await self.db.add_player_gold(player.user_id, cost)  # CAS 失败回滚扣款
-            return False, "⚠️ 科技研习当前繁忙，请稍后再试。"
+            except Exception:
+                await self.db.conn.rollback()
+                raise
+
+            player.gold = max(0, int(fresh.gold or 0) - cost)
+            sect_name = await self._sect_name(sect_id)
+            per = TECHS[tech_name]["per_level"]
+            bonus = per * new_lv
+            bonus_txt = f"{bonus * 100:.0f}%"
+            return True, (
+                f"🔭 【{sect_name}】科技研习成功！\n"
+                f"━━━━━━━━━━━━━━━\n"
+                f"⭐ {tech_name} 升至 {new_lv}/{MAX_LEVEL} 级\n"
+                f"💰 捐资 {cost:,} 灵石（由 {player.user_name or player.user_id[:8]} 慷慨解囊）\n"
+                f"🎁 当前全宗加成：+{bonus_txt}\n"
+                f"💡 /宗门科技 查看科技总览"
+            )
         except Exception as e:
             logger.error(f"[宗门科技] 研习失败: {e}")
             return False, "❌ 研习失败，请稍后再试。"
@@ -235,7 +239,7 @@ class SectTechManager:
                 lines.append(f"   💰 {cost_txt}")
             lines.append("━━━━━━━━━━━━━━━")
             lines.append("💡 /宗门研科技 <科技名> <灵石> 由宗主/副宗主一次捐足下一级费用即升级")
-            lines.append("⚠️ 玄壁阵为展示性科技（PVP 防御），暂未接入战斗结算")
+            lines.append("⚔️ 玄壁阵加成已接入决斗/切磋 PVP 防御结算")
             return "\n".join(lines)
         except Exception as e:
             logger.error(f"[宗门科技] 查看面板失败: {e}")

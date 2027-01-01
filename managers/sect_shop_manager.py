@@ -193,6 +193,13 @@ class SectShopManager:
                     await TitleHooks(self.db).grant_manual(fresh, title_name)
                 except Exception as te:
                     logger.warning(f"[贡献商店] 称号录入失败: {te}")
+                try:
+                    owned_after = json.loads(fresh.permanent_bonus or "{}").get("titles", {}) if fresh.permanent_bonus else {}
+                except Exception:
+                    owned_after = {}
+                if not isinstance(owned_after, dict) or title_name not in owned_after:
+                    await self.db.conn.rollback()
+                    return False, "❌ 称号录入失败，贡献已退还，请稍后再试。"
                 await self.db.update_player_fields(player.user_id, title=title_name, commit=False)
                 result_msg = f"🏪 兑换成功！获得称号【{title_name}】（消耗 {cost:,} 贡献，已录入称号图鉴，可用 /佩戴称号 佩戴）"
             else:
