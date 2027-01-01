@@ -161,22 +161,13 @@ class SectManager:
         )
 
     async def create_sect(self, user_id: str, sect_name: str, required_stone: int = None, required_level: int = None) -> Tuple[bool, str]:
-        """创建宗门"""
+        """创建宗门（事务内重读玩家境界/余额/宗门状态，条件扣款并建宗）"""
         if required_stone is None: required_stone = self.config.get("create_cost", 10000)
         if required_level is None: required_level = self.config.get("create_level_required", 3)
-            
+
         valid, error = self._validate_sect_name(sect_name)
         if not valid: return False, error
 
-        player = await self.db.get_player_by_id(user_id)
-        if not player: return False, "❌ 你还未踏入修仙之路！"
-        if player.sect_id != 0: return False, "❌ 你已经加入了宗门，无法创建新宗门！"
-        if player.level_index < required_level: return False, f"❌ 创建宗门需要达到境界等级 {required_level}！"
-        if player.gold < required_stone: return False, f"❌ 创建宗门需要 {required_stone} 灵石！"
-        if await self.db.ext.get_sect_by_name(sect_name): return False, f"❌ 宗门名称『{sect_name}』已被使用！"
-
-        # v3.56.0 修复：扣款、建宗、入宗放进同一事务（原实现扣款先提交，
-        # 建宗/入宗失败则灵石白扣；并发同名创建也可同时成功）
         await self.db.begin_immediate()
         try:
             fresh = await self.db.get_player_by_id(user_id)
@@ -186,7 +177,10 @@ class SectManager:
             if fresh.sect_id != 0:
                 await self.db.conn.rollback()
                 return False, "❌ 你已经加入了宗门，无法创建新宗门！"
-            if fresh.gold < required_stone:
+            if int(fresh.level_index or 0) < required_level:
+                await self.db.conn.rollback()
+                return False, f"❌ 创建宗门需要达到境界等级 {required_level}！"
+            if int(fresh.gold or 0) < required_stone:
                 await self.db.conn.rollback()
                 return False, f"❌ 创建宗门需要 {required_stone} 灵石！"
             if await self.db.ext.get_sect_by_name(sect_name):
@@ -194,8 +188,9 @@ class SectManager:
                 return False, f"❌ 宗门名称『{sect_name}』已被使用！"
 
             cursor = await self.db.conn.execute(
-                "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ? AND sect_id = 0",
-                (required_stone, user_id, required_stone)
+                "UPDATE players SET gold = gold - ? "
+                "WHERE user_id = ? AND gold >= ? AND sect_id = 0 AND level_index >= ?",
+                (required_stone, user_id, required_stone, required_level)
             )
             if cursor.rowcount == 0:
                 await self.db.conn.rollback()
@@ -232,13 +227,9 @@ class SectManager:
             return False, "❌ 创建宗门失败（灵石未扣除），请稍后再试。"
 
         return True, f"✨ 恭喜！你成功创建了宗门『{sect_name}』，成为一代宗主！"
-    
-    async def join_sect(self, user_id: str, sect_name: str) -> Tuple[bool, str]:
-        """加入宗门（v3.56.0：事务内复核无宗门 + 条件更新，防并发重复入宗/加入已解散宗门）"""
-        player = await self.db.get_player_by_id(user_id)
-        if not player: return False, "❌ 你还未踏入修仙之路！"
-        if player.sect_id != 0: return False, "❌ 你已经加入了宗门！请先退出当前宗门。"
 
+    async def join_sect(self, user_id: str, sect_name: str) -> Tuple[bool, str]:
+        """加入宗门（事务内复核无宗门 + 条件更新，防并发重复入宗/加入已解散宗门）"""
         await self.db.begin_immediate()
         try:
             fresh = await self.db.get_player_by_id(user_id)

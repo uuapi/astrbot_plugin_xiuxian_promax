@@ -9,6 +9,7 @@
 - 记录点：PillManager.use_pill 成功路径（丹药锁内调用，天然串行防并发覆盖）
 """
 import json
+import time
 from typing import List
 
 from astrbot.api import logger
@@ -67,12 +68,29 @@ class PillCodexManager:
         )
 
     async def record(self, player: Player, pill_name: str) -> bool:
-        """服用成功后收录（use_pill 丹药锁内调用）。返回是否为新收录。"""
-        taken = await self._load_taken(player.user_id)
-        if pill_name in taken:
-            return False
-        taken.append(pill_name)
-        await self._save_taken(player.user_id, taken)
+        """服用成功后收录（事务内重读档案并追加，防并发覆盖）。返回是否为新收录。"""
+        await self.db.ext.ensure_system_config_table()
+        key = f"{self.KEY_PREFIX}{player.user_id}"
+        await self.db.begin_immediate()
+        try:
+            raw = await self.db.ext.get_system_config(key)
+            try:
+                taken = json.loads(raw) if raw else []
+            except (json.JSONDecodeError, TypeError, ValueError):
+                taken = []
+            if not isinstance(taken, list):
+                taken = []
+            if pill_name in taken:
+                await self.db.conn.rollback()
+                return False
+            taken.append(pill_name)
+            await self.db.ext.set_system_config(
+                key, json.dumps(taken, ensure_ascii=False), commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True
 
     # ================= 档位奖励 =================
@@ -95,28 +113,54 @@ class PillCodexManager:
         return min(100, int(count * 100 / total)) if total > 0 else 0
 
     async def _claim_reached_tiers(self, player: Player, pct: int) -> str:
-        """自动发放已达未领档位。领取标记 syscfg_cas 占坑（幂等，防双领）：
-        占坑成功才发奖，中途崩溃奖励暂扣（安全方向），绝不双发。"""
+        """自动发放已达未领档位（单事务内认领并发放灵石/修为，失败整体回滚并同步调用方）"""
+        reached = [t for t in self._tiers() if pct >= t["percent"]]
+        if not reached:
+            return ""
+        await self.db.ext.ensure_system_config_table()
         msgs = []
-        for tier in self._tiers():
-            p = tier["percent"]
-            if pct < p:
-                continue
-            claim_key = f"{self.CLAIM_PREFIX}{player.user_id}_{p}"
-            if not await self.db.ext.syscfg_cas(claim_key, "1", None):
-                continue  # 已领取过
-            try:
-                if tier["gold"] > 0:
-                    await self.db.add_player_gold(player.user_id, tier["gold"])
-                if tier["exp"] > 0:
-                    await self.db.add_player_exp(player.user_id, tier["exp"])
-            except Exception as e:
-                # 占坑已成功、发放失败：奖励暂扣（安全方向不双发），留痕供对账补发
-                logger.error(f"【丹药图鉴】{p}% 档奖励发放失败（uid={player.user_id}）: {e}")
-                continue
-            msgs.append(
-                f"🏆 丹药图鉴 {p}% 档达成！奖励灵石 {tier['gold']:,} + 修为 {tier['exp']:,}（已发放）"
-            )
+        awarded_gold = 0
+        awarded_exp = 0
+        await self.db.begin_immediate()
+        try:
+            for tier in reached:
+                p = tier["percent"]
+                claim_key = f"{self.CLAIM_PREFIX}{player.user_id}_{p}"
+                raw = await self.db.ext.get_system_config(claim_key)
+                if raw:
+                    continue
+                now = int(time.time())
+                cur = await self.db.conn.execute(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES (?, '1', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = ? "
+                    "WHERE system_config.value = '' OR system_config.value IS NULL",
+                    (claim_key, now, now)
+                )
+                if cur.rowcount == 0:
+                    continue
+                gold = max(0, int(tier["gold"] or 0))
+                exp = max(0, int(tier["exp"] or 0))
+                if gold > 0:
+                    await self.db.add_player_gold(player.user_id, gold, commit=False)
+                if exp > 0:
+                    await self.db.add_player_exp(player.user_id, exp, commit=False)
+                awarded_gold += gold
+                awarded_exp += exp
+                msgs.append(
+                    f"🏆 丹药图鉴 {p}% 档达成！奖励灵石 {tier['gold']:,} + 修为 {tier['exp']:,}（已发放）"
+                )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        if msgs:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh:
+                player.gold = int(fresh.gold or 0)
+                player.experience = int(fresh.experience or 0)
+            else:
+                player.gold = int(getattr(player, "gold", 0) or 0) + awarded_gold
+                player.experience = int(getattr(player, "experience", 0) or 0) + awarded_exp
         return "\n".join(msgs)
 
     # ================= 视图 =================

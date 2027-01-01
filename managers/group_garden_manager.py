@@ -268,6 +268,9 @@ class GroupGardenManager:
             except Exception:
                 await self.db.conn.rollback()
                 raise
+            fresh_self = await self.db.get_player_by_id(player.user_id)
+            if fresh_self:
+                player.gold = int(fresh_self.gold or 0)
             lines.append("━━━━━━━━━━━━━━━")
             lines.append(f"倡议人：{garden.get('planted_name', '匿名道友')} · 本次共 {total} 人次协力 🙌")
             return True, "\n".join(lines)
