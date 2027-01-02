@@ -91,6 +91,10 @@ class DualCultivationManager:
         """发起双修请求"""
         if initiator.user_id == target_id:
             return False, "❌ 不能与自己双修。"
+        fresh_initiator = await self.db.get_player_by_id(initiator.user_id)
+        if fresh_initiator is None:
+            return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+        initiator = fresh_initiator
 
         # 仙灵道侣互斥：已结缘仙灵者不可与真人双修（防收益叠加）
         try:

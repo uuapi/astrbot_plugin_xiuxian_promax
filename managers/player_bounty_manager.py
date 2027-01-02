@@ -143,6 +143,9 @@ class PlayerBountyManager:
         if not (self.MIN_REWARD <= reward <= self.MAX_REWARD):
             return False, f"❌ 赏金需在 {self.MIN_REWARD:,} - {self.MAX_REWARD:,} 灵石之间。"
 
+        fresh_poster = await self.db.get_player_by_id(player.user_id)
+        if fresh_poster is None:
+            return False, "❌ 玩家数据不存在，请重新踏入仙途。"
         pool, _ = await self._cleanup_expired()
         await self._sync_gold(player)
         if player.gold < reward:
@@ -157,6 +160,10 @@ class PlayerBountyManager:
         for _ in range(self.CAS_RETRIES):
             await self.db.begin_immediate()
             try:
+                fresh = await self.db.get_player_by_id(player.user_id)
+                if fresh is None:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 raw, pool = await self._load_pool_raw()
                 if len(pool) >= self.MAX_ACTIVE:
                     await self.db.conn.rollback()
@@ -169,7 +176,7 @@ class PlayerBountyManager:
                 new_pool = pool + [{
                     "id": next_id,
                     "poster_id": player.user_id,
-                    "poster_name": player.user_name or player.user_id[:8],
+                    "poster_name": fresh.user_name or fresh.user_id[:8],
                     "desc": desc,
                     "reward": reward,
                     "taken_by": None,
@@ -306,6 +313,10 @@ class PlayerBountyManager:
         for _ in range(self.CAS_RETRIES):
             await self.db.begin_immediate()
             try:
+                fresh = await self.db.get_player_by_id(player.user_id)
+                if fresh is None:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 raw, pool = await self._load_pool_raw()
                 target = next((b for b in pool if b["id"] == bounty_id), None)
                 if target is None:

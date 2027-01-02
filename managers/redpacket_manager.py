@@ -84,10 +84,12 @@ class RedPacketManager:
         await self.db.begin_immediate()
         try:
             fresh = await self.db.get_player_by_id(player.user_id)
-            if fresh is not None:
-                fresh_gold = int(getattr(fresh, "gold", 0) or 0)
-                if fresh.user_name:
-                    sender_name = fresh.user_name
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            fresh_gold = int(getattr(fresh, "gold", 0) or 0)
+            if fresh.user_name:
+                sender_name = fresh.user_name
             cursor = await self.db.conn.execute(
                 "UPDATE players SET gold = gold - ? WHERE user_id = ? AND gold >= ?",
                 (total, player.user_id, total)
@@ -146,6 +148,7 @@ class RedPacketManager:
         # 重读红包原文（原实现 CAS 先提交，再单独退款/删键：退款失败则未领灵石永久蒸发，
         # 且基于调用方传入的旧快照做 CAS 期望值，并发下可能与最新内容不匹配）
         key = self._key(packet_id)
+        sender_exists = False
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
@@ -170,7 +173,8 @@ class RedPacketManager:
                 return True, "🧧 该红包已过期。"
             unclaimed_idx = [i for i in range(fresh_state["count"]) if str(i) not in (fresh_state.get("claimed") or {})]
             refund = sum(fresh_state["shares"][i] for i in unclaimed_idx)
-            if refund > 0:
+            sender_exists = await self.db.get_player_by_id(fresh_state["sender"]) is not None
+            if refund > 0 and sender_exists:
                 await self.db.add_player_gold(fresh_state["sender"], refund, commit=False)
             # v3.52.8：清理份额占坑键（rp_{pid}_{i}）——过期红包的坑位键不再残留，
             # system_config 不因红包玩法无限膨胀（红包主键保留作领取记录展示）
@@ -182,6 +186,11 @@ class RedPacketManager:
             await self.db.conn.rollback()
             raise
         # 保留展示（领取记录），标记 expired
+        if refund > 0 and not sender_exists:
+            return True, (
+                f"🧧 红包（{fresh_state.get('sender_name', '?')}发出）已过期，"
+                f"发送者已不存在，未领的 {len(unclaimed_idx)} 份（{refund:,} 灵石）无法退回。"
+            )
         return True, (
             f"🧧 红包（{fresh_state.get('sender_name', '?')}发出）已过期，"
             f"未领的 {len(unclaimed_idx)} 份（{refund:,} 灵石）已退回发送者。"
