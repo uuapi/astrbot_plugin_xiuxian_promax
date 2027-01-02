@@ -55,6 +55,9 @@ class TreasureMapManager:
 
     async def drop_fragment(self, uid: str) -> bool:
         """掉落一张碎片（原子累加）"""
+        fresh = await self.db.get_player_by_id(uid)
+        if fresh is None:
+            return False
         new = await self.db.ext.syscfg_adjust_number(self._frag_key(uid), 1)
         return new > 0
 

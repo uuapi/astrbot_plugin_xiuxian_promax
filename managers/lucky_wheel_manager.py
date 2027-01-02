@@ -77,6 +77,10 @@ class LuckyWheelManager:
             return False, "❌ 罗盘正忙，请稍后再试。"
 
         try:
+            fresh_player = await self.db.get_player_by_id(uid)
+            if fresh_player is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             raw_cnt = await self.db.ext.get_system_config(key)
             cnt = int(raw_cnt) if raw_cnt and str(raw_cnt).lstrip("-").isdigit() else 0
             if cnt >= limit:

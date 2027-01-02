@@ -22,14 +22,18 @@ class SectCoopManager:
             return
         if points <= 0:
             return
-        week = time.strftime("%G-W%V")
-        key = f"sect_coop_{player.sect_id}_{week}"
-        pkey = f"sect_coop_p_{player.sect_id}_{week}_{player.user_id}"
         # v3.78.0：宗门分与个人分合并为单事务原子累加
         await self.db.ext.ensure_system_config_table()
         now = int(time.time())
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if not fresh or not getattr(fresh, "sect_id", 0):
+                await self.db.conn.rollback()
+                return
+            week = time.strftime("%G-W%V")
+            key = f"sect_coop_{fresh.sect_id}_{week}"
+            pkey = f"sect_coop_p_{fresh.sect_id}_{week}_{player.user_id}"
             for cfg_key in (key, pkey):
                 await self.db.conn.execute(
                     "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) "

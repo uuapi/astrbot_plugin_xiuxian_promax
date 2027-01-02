@@ -268,6 +268,10 @@ class PetBreedManager:
         now = int(time.time())
         await self.db.begin_immediate()
         try:
+            sender_fresh = await self.db.get_player_by_id(uid)
+            if not sender_fresh:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             sender_pet = await self.pet_mgr.get_pet(uid)
             ok, msg = self._pet_check(sender_pet, "你")
             if not ok:
@@ -293,7 +297,7 @@ class PetBreedManager:
             reqs = self._clean_reqs(self._parse_reqs(raw), now)
             reqs[uid] = {
                 "from": uid,
-                "from_name": player.user_name or uid[:8],
+                "from_name": sender_fresh.user_name or uid[:8],
                 "target_name": target_fresh.user_name or target_id[:8],
                 "pet_name": sender_pet["pet_name"],
                 "target_pet": target_pet["pet_name"],

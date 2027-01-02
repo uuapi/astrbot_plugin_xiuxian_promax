@@ -91,6 +91,9 @@ class FirstWeekManager:
 
     async def record_action(self, player: Player, key: str):
         """各玩法调用：记录行为（幂等计数）"""
+        fresh = await self.db.get_player_by_id(player.user_id)
+        if fresh is None:
+            return
         # v3.56.0 修复：改 CAS 重试写入（原读-改-写整段覆写，并发行为记录会互相覆盖丢计数）
         cfg_key = self._key(player.user_id)
         for _ in range(5):

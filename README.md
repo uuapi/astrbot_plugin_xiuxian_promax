@@ -8,16 +8,16 @@
 
 <br>
 
-<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/releases"><img src="https://img.shields.io/badge/Version-v3.109.0-D4AF37?style=flat-square&labelColor=1a1a2e" alt="Version"/></a>
+<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/releases"><img src="https://img.shields.io/badge/Version-v3.110.0-D4AF37?style=flat-square&labelColor=1a1a2e" alt="Version"/></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python"/></a>
 <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-3.4+-FF6B35?style=flat-square" alt="AstrBot"/></a>
-<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/actions"><img src="https://img.shields.io/badge/Tests-715%20Passing-2EA043?style=flat-square&logo=githubactions&logoColor=white" alt="Tests"/></a>
+<a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/actions"><img src="https://img.shields.io/badge/Tests-725%20Passing-2EA043?style=flat-square&logo=githubactions&logoColor=white" alt="Tests"/></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-1F6FEB?style=flat-square" alt="License"/></a>
 <a href="https://github.com/uuapi/astrbot_plugin_xiuxian_promax/stargazers"><img src="https://img.shields.io/github/stars/uuapi/astrbot_plugin_xiuxian_promax?style=flat-square&color=gold" alt="Stars"/></a>
 
 <br>
 
-**292 指令** · **52 管理器** · **35+ 玩法系统** · **715 项自动化测试** · **并发加固**
+**292 指令** · **52 管理器** · **35+ 玩法系统** · **725 项自动化测试** · **并发加固**
 
 [功能特色](#-功能特色) · [快速上手](#-快速上手) · [指令大全](#-指令大全) · [架构设计](#-架构设计) · [测试](#-测试) · [版本历程](#-版本历程) · [配置](#%EF%B8%8F-配置) · [贡献](#-贡献)
 
@@ -385,7 +385,7 @@ astrbot_plugin_xiuxian_promax/
 │
 ├── config/                        # 游戏数值配置（17 个 JSON）
 ├── resources/                     # 图片资源（字体+背景）
-├── tests/                         # 测试套件（715 项，含指令 E2E）
+├── tests/                         # 测试套件（725 项，含指令 E2E）
 └── scripts/                       # 开发脚本
 ```
 
@@ -426,7 +426,7 @@ astrbot_plugin_xiuxian_promax/
 | 编译（165 个 .py） | ✅ 0 错误 |
 | AST 语法检查 | ✅ ALL SYNTAX OK |
 | 静态 12 类规则 | ✅ 0 残留 |
-| 单元 + 集成 + 并发回归 + 指令 E2E | ✅ **715/715 OK** |
+| 单元 + 集成 + 并发回归 + 指令 E2E | ✅ **725/725 OK** |
 | 指令覆盖 | ✅ 292 条 · 缺失 0 |
 | 导入烟测（30 模块） | ✅ 30/30 |
 
@@ -509,6 +509,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 | `test_new_gameplay_v3_107_0.py` | 10 | 玩家悬赏发布/取消 · 双修发起/最新道号 · 结义同心/升级礼 · 红包发送/过期退款 · 炼丹火候选择/取出 幽灵玩家防护 |
 | `test_new_gameplay_v3_108_0.py` | 10 | 炼丹火候开始 · 灵眼释放 · 仙灵解除 · 灵脉零成员宗门结算 · 渡劫观礼下注 幽灵玩家防护 |
 | `test_new_gameplay_v3_109_0.py` | 10 | 宗主死亡传位/解散 · 双修拒绝 · 每日求签 · 灵宠出战/休战 · 新手七日领奖 幽灵玩家与幽灵宗门防护 |
+| `test_new_gameplay_v3_110_0.py` | 10 | 幸运罗盘免费/付费抽 · 藏宝图碎片掉落 · 宗门协作分 · 新手行为记录 · 灵兽繁育发起/最新道号 幽灵玩家防护 |
 
 测试环境：**真实临时 SQLite 数据库**（migration v30 全量建表），
 验证完整业务闭环而非 mock。覆盖单元/集成/边界/并发四种测试类型。
@@ -570,7 +571,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 ## 📋 版本历程
 
 <details open>
-<summary><b>📖 96 个版本迭代 · 35+ 玩法系统</b></summary>
+<summary><b>📖 97 个版本迭代 · 35+ 玩法系统</b></summary>
 
 | 版本 | 主题 | 新增系统 |
 |:---|:---|:---|
@@ -670,6 +671,7 @@ ruff check . --select F821,F823,F401,F841,B007,E722,E711,E712,E731,E741,F541,E40
 | **v3.107.0** | 🔧 玩法深化与修正（第四十五批） | **玩家悬赏**：发布/取消事务内校验玩家存在并使用最新道号，幽灵发布者不发布悬赏、不取消悬赏或触发违约金；**双修**：发起请求校验玩家存在并使用最新道号，幽灵玩家不创建双修请求；**结义**：同心事务内校验玩家存在，幽灵成员不累积义气、不领奖励、不触发结义升级礼；**红包**：发送校验玩家存在，幽灵玩家不创建红包；过期退款检测发送者是否仍存在，已删号时不再虚报“已退回发送者”；**炼丹火候**：选择与取出火候事务内校验玩家存在，幽灵玩家不改写/不消费火候状态；无表结构变更；新增 10 项回归测试（累计 695 项） |
 | **v3.108.0** | 🔧 玩法深化与修正（第四十六批） | **炼丹火候**：开始火候小游戏事务内校验玩家存在，幽灵玩家不创建/不覆盖火候状态；**灵眼**：释放灵眼事务内校验玩家存在，幽灵玩家不释放已占灵眼、无灵眼时也返回玩家不存在；**仙灵道侣**：解除仙灵关系事务内校验玩家存在，幽灵玩家不删除道侣记录；**灵脉据点战**：周结算跳过零成员宗门，不再虚报“全宗 0 人各得”奖励并明确提示无人领取，正常宗门照常领奖；**渡劫观礼**：下注事务内校验玩家存在，幽灵玩家不写入注单且不污染奖池；无表结构变更；新增 10 项回归测试（累计 705 项） |
 | **v3.109.0** | 🔧 玩法深化与修正（第四十七批） | **宗主死亡**：`handle_owner_death` 事务内先校验宗门存在，幽灵宗门不再虚报“宗门已解散”或传位成功；**双修拒绝**：拒绝请求事务内校验接收者存在，幽灵玩家不删除待处理请求；**每日求签**：求签事务内校验玩家存在，幽灵玩家不写入/不覆盖当日签文，且保留并发防重语义；**灵宠出战**：出战/休战事务内校验玩家存在，幽灵玩家不开启/不收回协修状态；**新手七日**：领奖事务内校验玩家存在，幽灵玩家不消耗领奖标记、不推进部分已领状态；无表结构变更；新增 10 项回归测试（累计 715 项） |
+| **v3.110.0** | 🔧 玩法深化与修正（第四十八批） | **幸运罗盘**：免费/付费转动事务内校验玩家存在，幽灵玩家不占用次数、不触发扣款或发奖；**藏宝图碎片**：掉落前校验玩家存在，幽灵玩家不写入/不累加碎片；**宗门协作分**：累加事务内校验玩家存在并使用最新宗门归属，幽灵玩家与已退宗过期快照不为旧宗门加分；**新手行为记录**：记录前校验玩家存在，幽灵玩家不创建/不推进行为计数；**灵兽繁育发起**：事务内校验发起者存在并使用最新道号，幽灵玩家不创建繁育请求、请求不再写过期旧名；无表结构变更；新增 10 项回归测试（累计 725 项） |
 
 </details>
 
@@ -686,7 +688,7 @@ cd astrbot_plugin_xiuxian_promax
 pip install ruff pyflakes
 
 # 提交前必须通过
-python -m unittest discover -s tests         # 715 项测试
+python -m unittest discover -s tests         # 725 项测试
 python scripts/check_syntax.py               # 语法检查
 ruff check . --select F821,F823,F401,F841,B007,E722  # Lint
 python scripts/_final_check.py               # 指令覆盖审计
