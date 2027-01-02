@@ -235,6 +235,10 @@ class DailyTaskManager:
         now = int(time.time())
         await self.db.begin_immediate()
         try:
+            fresh_player = await self.db.get_player_by_id(player.user_id)
+            if not fresh_player:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。", []
             # 事务内重新查询任务状态，确保是最新的；过期任务不可领取
             async with self.db.conn.execute(
                 "SELECT * FROM daily_tasks WHERE user_id = ? AND status = 2 AND expire_time > ?",
@@ -266,12 +270,6 @@ class DailyTaskManager:
                 total_gold += rewards.get("gold", 0)
                 total_items.extend(rewards.get("materials", []))
                 
-            # 事务内重新获取玩家数据，防止并发覆盖
-            fresh_player = await self.db.get_player_by_id(player.user_id)
-            if not fresh_player:
-                await self.db.conn.rollback()
-                return False, "❌ 玩家不存在。", []
-
             # 发放基础奖励（原子增减，防并发覆盖）
             await self.db.add_player_exp(player.user_id, total_exp, commit=False)
             await self.db.add_player_gold(player.user_id, total_gold, commit=False)

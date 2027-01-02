@@ -206,10 +206,11 @@ class DualCultivationManager:
                 )
                 await self.db.conn.commit()
                 return False, "❌ 请求发起者数据异常。"
+            request["from_name"] = initiator.user_name or request["from_name"]
             fresh_acceptor = await self.db.get_player_by_id(acceptor.user_id)
             if not fresh_acceptor:
                 await self.db.conn.rollback()
-                return False, "❌ 你的修仙档案不存在。"
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
 
             exp_ratio = max(initiator.experience, fresh_acceptor.experience) / max(
                 min(initiator.experience, fresh_acceptor.experience), 1

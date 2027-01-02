@@ -117,6 +117,10 @@ class BountyAssist:
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            fresh_player = await self.db.get_player_by_id(player.user_id)
+            if not fresh_player:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             fresh_raw = await self.db.ext.get_active_bounty(target_id)
             if not fresh_raw:
                 await self.db.conn.rollback()
@@ -180,7 +184,7 @@ class BountyAssist:
             from .enhance_systems import MailboxManager
             await MailboxManager(self.db).send(
                 target_id, "悬赏助力",
-                f"【{player.user_name or player.user_id[:8]}】为你的悬赏助力，为你加油打气！"
+                f"【{fresh_player.user_name or player.user_id[:8]}】为你的悬赏助力，为你加油打气！"
             )
         except Exception:
             pass

@@ -86,6 +86,9 @@ class SamsaraManager:
         try:
             if not user_id or lifetime_exp <= 0:
                 return 0
+            fresh = await self.db.get_player_by_id(user_id)
+            if fresh is None:
+                return 0
             jade = max(0, int(lifetime_exp * 0.01))
             if jade <= 0:
                 return 0

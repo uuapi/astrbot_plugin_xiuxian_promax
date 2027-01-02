@@ -101,6 +101,8 @@ class MailboxManager:
 
     async def send(self, user_id: str, sender: str, content: str):
         """投递信件（事件发生点调用）"""
+        if await self.db.get_player_by_id(user_id) is None:
+            return
         # v3.56.0 修复：改 CAS 重试写入（原实现读-改-写 mailbox JSON，并发投递/同时
         # 查看标已读时会互相覆盖，信件丢失或已读状态回退）
         key = self._key(user_id)
@@ -126,6 +128,9 @@ class MailboxManager:
                 return
 
     async def view(self, player: Player) -> str:
+        fresh = await self.db.get_player_by_id(player.user_id)
+        if fresh is None:
+            return "❌ 玩家数据不存在，请重新踏入仙途。"
         raw = await self.db.ext.get_system_config(self._key(player.user_id))
         mails = []
         if raw:
