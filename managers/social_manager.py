@@ -225,11 +225,23 @@ class SocialManager:
 
 
     async def break_companion(self, player: Player) -> Tuple[bool, str]:
-        comp = await self.get_companion(player.user_id)
-        if not comp:
-            return False, "❌ 你没有仙灵道侣。"
-        await self.db.conn.execute("DELETE FROM npc_partners WHERE user_id = ?", (player.user_id,))
-        await self.db.conn.commit()
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            comp = await self.get_companion(player.user_id)
+            if not comp:
+                await self.db.conn.rollback()
+                return False, "❌ 你没有仙灵道侣。"
+            await self.db.conn.execute(
+                "DELETE FROM npc_partners WHERE user_id = ?", (player.user_id,)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, (
             f"💔 你与【{comp['npc_id']}】的缘分散了。\n"
             f"情缘值已清零，结缘礼金不退。\n"

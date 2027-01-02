@@ -183,6 +183,10 @@ class SpiritEyeManager:
         """释放灵眼（事务内条件释放，避免并发重复释放/覆盖新占用）"""
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             eye = await self.get_user_spirit_eye(user_id)
             if not eye:
                 await self.db.conn.rollback()

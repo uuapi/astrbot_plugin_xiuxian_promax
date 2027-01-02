@@ -230,6 +230,10 @@ class TribulationBetManager:
             key = self._pool_key(pool_uid)
             await self.db.begin_immediate()
             try:
+                fresh_better = await self.db.get_player_by_id(better.user_id)
+                if fresh_better is None:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 raw = await self.db.ext.get_system_config(key)
                 try:
                     cur = json.loads(raw) if raw else None

@@ -304,12 +304,18 @@ class StrongholdManager:
                         except Exception as e:
                             logger.error(f"[灵脉据点战] 获取宗门成员失败: {e}")
                             member_count = 0
+                        shown_score = (spot.get("scores") or {}).get(str(occupant), spot.get("score", 0))
+                        if member_count <= 0:
+                            lines.append(
+                                f"⛰️ {spot_name}：【{sect_name}】已无成员"
+                                f"（{shown_score:,} 分）→ 无人领取奖励"
+                            )
+                            continue
                         # v3.24.0 批量 SQL 发放（不再逐成员 UPDATE），事务内挂账
                         await self.db.conn.execute(
                             "UPDATE players SET gold = gold + ?, experience = experience + ? WHERE sect_id = ?",
                             (SETTLE_GOLD, SETTLE_EXP, int(occupant))
                         )
-                        shown_score = (spot.get("scores") or {}).get(str(occupant), spot.get("score", 0))
                         lines.append(
                             f"⛰️ {spot_name}：【{sect_name}】守土成功"
                             f"（{shown_score:,} 分）→ 全宗 {member_count} 人各得 {SETTLE_GOLD:,} 灵石 + {SETTLE_EXP:,} 修为"
