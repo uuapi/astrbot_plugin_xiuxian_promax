@@ -393,6 +393,10 @@ class MarriageManager:
         try:
             if n <= 0 or uid_a == uid_b:
                 return
+            if await self.db.get_player_by_id(uid_a) is None:
+                return
+            if await self.db.get_player_by_id(uid_b) is None:
+                return
             for uid, other in ((uid_a, uid_b), (uid_b, uid_a)):
                 # v3.56.0 修复：羁绊值改 CAS 重试累加（原实现读-改-写整段覆写，
                 # 双修/送礼/共同历练并发时会互相覆盖丢羁绊）

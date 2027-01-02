@@ -228,6 +228,9 @@ class SeasonManager:
         try:
             if not user_id or not amount or amount <= 0:
                 return
+            fresh = await self.db.get_player_by_id(user_id)
+            if fresh is None:
+                return
             state = await self._load_state()
             if not state:
                 return

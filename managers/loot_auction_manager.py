@@ -300,14 +300,24 @@ class LootAuctionManager:
             if winner:
                 await self.db.add_player_exp(win_uid, int(loot.get("exp", 0)), commit=False)
                 await self.db.add_player_gold(win_uid, int(loot.get("gold", 0)), commit=False)
+                winner_line = f"👑 得主：【{win_name}】"
+                reward_line = (
+                    f"💎 获得拍品奖励：修为 {loot.get('exp', 0):,} + "
+                    f"灵石 {loot.get('gold', 0):,}（已发放）"
+                )
             else:
                 logger.warning(f"拍卖落槌：赢家 {win_uid} 不存在，拍品奖励未发放（托管款 {win_amt:,} 已收取）")
+                winner_line = f"👑 得主：【{win_name}】（已不存在）"
+                reward_line = (
+                    f"💎 拍品奖励：修为 {loot.get('exp', 0):,} + "
+                    f"灵石 {loot.get('gold', 0):,}（得主已不存在，未发放）"
+                )
 
             lines = [
                 "🔔【天机阁拍卖会】落槌！\n━━━━━━━━━━━━━━━",
                 f"✨ 拍品：【{loot_name}】以 {win_amt:,} 灵石成交！",
-                f"👑 得主：【{win_name}】",
-                f"💎 获得拍品奖励：修为 {loot.get('exp', 0):,} + 灵石 {loot.get('gold', 0):,}（已发放）",
+                winner_line,
+                reward_line,
                 f"💸 托管竞价款 {win_amt:,} 灵石已被天机阁收讫（不退还）",
             ]
             if len(ranking) > 1:

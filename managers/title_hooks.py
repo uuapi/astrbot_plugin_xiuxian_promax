@@ -60,6 +60,8 @@ class TitleHooks:
     async def bump(self, player: Player, key: str, count: int = 1) -> str:
         """行为计数 +1 并检查颁发。返回提示文本"""
         try:
+            if await self.db.get_player_by_id(player.user_id) is None:
+                return ""
             ck = f"title_cnt_{key}_{player.user_id}"
             # v3.25.5：计数改原子累加（原读-改-写并发下丢计数）
             val = await self.db.ext.syscfg_adjust_number(ck, count)

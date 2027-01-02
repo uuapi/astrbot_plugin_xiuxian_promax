@@ -198,6 +198,8 @@ class RedPacketManager:
 
     async def grab(self, player: Player, packet_id: str) -> Tuple[bool, str]:
         """/抢红包 <编号>"""
+        if await self.db.get_player_by_id(player.user_id) is None:
+            return False, "❌ 未找到你的修仙档案，无法领取红包。"
         packet_id = (packet_id or "").strip()
         state = await self._load(packet_id)
         if not state:
