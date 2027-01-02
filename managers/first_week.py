@@ -125,6 +125,10 @@ class FirstWeekManager:
             title_granted = False
             await self.db.begin_immediate()
             try:
+                fresh_claim = await self.db.get_player_by_id(player.user_id)
+                if fresh_claim is None:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 raw = await self.db.ext.get_system_config(cfg_key)
                 state = None
                 if raw:

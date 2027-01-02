@@ -73,25 +73,45 @@ class FortuneStickManager:
         """/求签：每日 1 次"""
         # v3.56.0 修复：改 CAS 原子抢占当日签位（原实现先查后写，并发连点会覆盖
         # 已求得的签，可反复求签刷出好签）
-        tier = self._roll_tier()
-        name, _, text, exp_m, gold_m, adv_add = self.STICKS[tier]
+        await self.db.ext.ensure_system_config_table()
         key = self._key(player.user_id)
-        payload = json.dumps(
-            {"tier": tier, "name": name, "text": text, "date": self._date_str()},
-            ensure_ascii=False,
-        )
-        if not await self.db.ext.syscfg_cas(key, payload, None):
-            exist = await self._load_today(player.user_id)
-            if exist:
-                return False, (
-                    f"🪧 你今日已求过签了。\n"
-                    f"━━━━━━━━━━━━━━━\n"
-                    f"【{exist.get('name', '？')}】\n"
-                    f"{exist.get('text', '')}\n"
-                    f"━━━━━━━━━━━━━━━\n"
-                    f"💡 /今日运势 可随时查看，明日再来。"
-                )
-            return False, "🪧 你今日已求过签了。明日再来。"
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            raw = await self.db.ext.get_system_config(key)
+            if raw:
+                await self.db.conn.rollback()
+                exist = None
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict) and parsed.get("tier"):
+                        exist = parsed
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    exist = None
+                if exist:
+                    return False, (
+                        f"🪧 你今日已求过签了。\n"
+                        f"━━━━━━━━━━━━━━━\n"
+                        f"【{exist.get('name', '？')}】\n"
+                        f"{exist.get('text', '')}\n"
+                        f"━━━━━━━━━━━━━━━\n"
+                        f"💡 /今日运势 可随时查看，明日再来。"
+                    )
+                return False, "🪧 你今日已求过签了。明日再来。"
+            tier = self._roll_tier()
+            name, _, text, exp_m, gold_m, adv_add = self.STICKS[tier]
+            payload = json.dumps(
+                {"tier": tier, "name": name, "text": text, "date": self._date_str()},
+                ensure_ascii=False,
+            )
+            await self.db.ext.set_system_config(key, payload, commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
 
         effect = []
         if exp_m != 1.0:

@@ -617,6 +617,10 @@ class SectManager:
         """处理宗主死亡，自动传位或解散宗门（v3.78.0：单事务原子完成）"""
         await self.db.begin_immediate()
         try:
+            sect = await self.db.ext.get_sect_by_id(sect_id)
+            if not sect:
+                await self.db.conn.rollback()
+                return False, "❌ 宗门不存在或已解散。"
             members = await self.db.ext.get_sect_members(sect_id)
             remaining = [m for m in members if m.user_id != dead_owner_id]
 
@@ -628,16 +632,14 @@ class SectManager:
             remaining.sort(key=lambda m: (m.sect_position, -m.sect_contribution))
             new_owner = remaining[0]
 
-            sect = await self.db.ext.get_sect_by_id(sect_id)
-            if sect:
-                await self.db.conn.execute(
-                    "UPDATE sects SET sect_owner = ? WHERE sect_id = ?",
-                    (new_owner.user_id, sect_id)
-                )
-                await self.db.conn.execute(
-                    "UPDATE players SET sect_position = 0 WHERE user_id = ? AND sect_id = ?",
-                    (new_owner.user_id, sect_id)
-                )
+            await self.db.conn.execute(
+                "UPDATE sects SET sect_owner = ? WHERE sect_id = ?",
+                (new_owner.user_id, sect_id)
+            )
+            await self.db.conn.execute(
+                "UPDATE players SET sect_position = 0 WHERE user_id = ? AND sect_id = ?",
+                (new_owner.user_id, sect_id)
+            )
             await self.db.conn.commit()
         except Exception:
             await self.db.conn.rollback()

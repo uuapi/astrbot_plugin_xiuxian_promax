@@ -30,20 +30,35 @@ class PetBattleManager:
 
     async def set_battle_pet(self, player: Player) -> Tuple[bool, str]:
         """/灵兽出战：让契约灵兽进入出战位协修"""
-        async with self.db.conn.execute(
-            "SELECT pet_name, level FROM player_pets WHERE user_id = ?",
-            (player.user_id,)
-        ) as cursor:
-            row = await cursor.fetchone()
-        if not row:
-            return False, "❌ 你还没有契约灵兽。/孵化灵兽 <名> 先契约一只吧。"
-        pet_name, level = row[0], int(row[1] or 1)
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            async with self.db.conn.execute(
+                "SELECT pet_name, level FROM player_pets WHERE user_id = ?",
+                (player.user_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+            if not row:
+                await self.db.conn.rollback()
+                return False, "❌ 你还没有契约灵兽。/孵化灵兽 <名> 先契约一只吧。"
+            pet_name, level = row[0], int(row[1] or 1)
 
-        raw = await self.db.ext.get_system_config(self._key(player.user_id))
-        if raw == str(pet_name):
-            return False, f"❌ 【{pet_name}】已经在出战协修中了。"
+            raw = await self.db.ext.get_system_config(self._key(player.user_id))
+            if raw == str(pet_name):
+                await self.db.conn.rollback()
+                return False, f"❌ 【{pet_name}】已经在出战协修中了。"
 
-        await self.db.ext.set_system_config(self._key(player.user_id), str(pet_name))
+            await self.db.ext.set_system_config(
+                self._key(player.user_id), str(pet_name), commit=False
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         bonus = min(self.MAX_BONUS, level * self.RATE_PER_LEVEL)
         return True, (
             f"🐾【{pet_name}】进入出战位，灵光缠绕周身！\n"
@@ -55,10 +70,22 @@ class PetBattleManager:
 
     async def unset(self, player: Player) -> Tuple[bool, str]:
         """/灵兽休战"""
-        raw = await self.db.ext.get_system_config(self._key(player.user_id))
-        if not raw:
-            return False, "❌ 你当前没有出战的灵兽。"
-        await self.db.ext.set_system_config(self._key(player.user_id), "")
+        await self.db.ext.ensure_system_config_table()
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            raw = await self.db.ext.get_system_config(self._key(player.user_id))
+            if not raw:
+                await self.db.conn.rollback()
+                return False, "❌ 你当前没有出战的灵兽。"
+            await self.db.ext.set_system_config(self._key(player.user_id), "", commit=False)
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
         return True, f"🕊️ 出战灵兽【{raw}】已收回休战，协修加成暂停。"
 
     async def get_exp_bonus(self, user_id: str) -> float:

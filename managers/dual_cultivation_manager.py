@@ -321,14 +321,34 @@ class DualCultivationManager:
     
     async def reject_request(self, rejecter_id: str) -> Tuple[bool, str]:
         """拒绝双修请求"""
-        request = await self._get_pending_request(rejecter_id)
-        if not request:
-            return False, "❌ 没有待处理的双修请求。"
-        
-        from_name = request["from_name"]
-        await self._delete_request(request["id"])
-        
-        return True, f"已拒绝【{from_name}】的双修请求。"
+        now = int(time.time())
+        await self.db.begin_immediate()
+        try:
+            fresh = await self.db.get_player_by_id(rejecter_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            await self.db.conn.execute(
+                "DELETE FROM dual_cultivation_requests WHERE expires_at < ?", (now,)
+            )
+            async with self.db.conn.execute(
+                "SELECT id, from_name FROM dual_cultivation_requests "
+                "WHERE target_id = ? AND expires_at > ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (rejecter_id, now),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if not row:
+                await self.db.conn.rollback()
+                return False, "❌ 没有待处理的双修请求。"
+            await self.db.conn.execute(
+                "DELETE FROM dual_cultivation_requests WHERE id = ?", (row[0],)
+            )
+            await self.db.conn.commit()
+        except Exception:
+            await self.db.conn.rollback()
+            raise
+        return True, f"已拒绝【{row[1]}】的双修请求。"
     
     async def _get_last_dual_time(self, user_id: str) -> Optional[int]:
         """获取上次双修时间"""
