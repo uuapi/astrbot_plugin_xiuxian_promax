@@ -84,16 +84,20 @@ class TitleAuctionManager:
             return False, "❌ 无效编号。可选 1-3，/封号台 查看。"
 
         owner_key = self._owner_key(month, idx)
-        record = json.dumps({
-            "buyer": player.user_id,
-            "buyer_name": player.user_name or player.user_id[:8],
-            "title": target["name"],
-            "month": month,
-        }, ensure_ascii=False)
         # v3.57.2：检查占坑 + 条件扣款 + 写封号放进同一事务，避免并发双卖/扣款后失败
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(player.user_id)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            record = json.dumps({
+                "buyer": player.user_id,
+                "buyer_name": fresh.user_name or player.user_id[:8],
+                "title": target["name"],
+                "month": month,
+            }, ensure_ascii=False)
             async with self.db.conn.execute(
                 "SELECT value FROM system_config WHERE key = ?", (owner_key,)
             ) as cur:
@@ -125,7 +129,6 @@ class TitleAuctionManager:
                 await self.db.conn.rollback()
                 return False, f"❌ 「{target['name']}」刚刚被他人抢先竞得，灵石已退还。"
 
-            fresh = await self.db.get_player_by_id(player.user_id) or player
             try:
                 data = json.loads(fresh.permanent_bonus) if fresh.permanent_bonus else {}
                 if not isinstance(data, dict):

@@ -141,6 +141,10 @@ class BrotherhoodManager:
 
             await self.db.begin_immediate()
             try:
+                fresh_player = await self.db.get_player_by_id(uid)
+                if fresh_player is None:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 if await self._get(f"{self.OF_PREFIX}{uid}"):
                     await self.db.conn.rollback()
                     return False, "❌ 你已有结义兄弟，先 /结义退出 再另立门户。"
@@ -158,7 +162,7 @@ class BrotherhoodManager:
                     "name": name,
                     "leader": uid,
                     "yixi": 0,
-                    "members": {uid: {"name": player.user_name or uid[:8], "joined": now}},
+                    "members": {uid: {"name": fresh_player.user_name or uid[:8], "joined": now}},
                     "created": now,
                 }
                 cur = await self.db.conn.execute(
@@ -179,7 +183,7 @@ class BrotherhoodManager:
             return True, (
                 f"🤝【义结金兰】结义「{name}」创立！\n"
                 f"━━━━━━━━━━━━━━━\n"
-                f"👑 大哥：{player.user_name or uid[:8]}\n"
+                f"👑 大哥：{fresh_player.user_name or uid[:8]}\n"
                 f"💸 创立耗费：{self.CREATE_COST:,} 灵石\n"
                 f"👥 成员：1/{self.MAX_MEMBERS}（同道可发送 /结义加入 {name} 加入）\n"
                 f"💡 每日 /结义同心 积累义气值，升级全体现有成员同得奖励；/结义信息 查看详情。"
@@ -202,6 +206,10 @@ class BrotherhoodManager:
 
             await self.db.begin_immediate()
             try:
+                fresh_player = await self.db.get_player_by_id(uid)
+                if fresh_player is None:
+                    await self.db.conn.rollback()
+                    return False, "❌ 玩家数据不存在，请重新踏入仙途。"
                 if await self._get(f"{self.OF_PREFIX}{uid}"):
                     await self.db.conn.rollback()
                     return False, "❌ 你已身在结义之中，不可脚踏两条船（/结义信息 查看）。"
@@ -217,7 +225,7 @@ class BrotherhoodManager:
                 if len(members) >= self.MAX_MEMBERS:
                     await self.db.conn.rollback()
                     return False, f"❌ 结义「{data.get('name', name)}」已满员（{self.MAX_MEMBERS}/{self.MAX_MEMBERS}）。"
-                members[uid] = {"name": player.user_name or uid[:8], "joined": now}
+                members[uid] = {"name": fresh_player.user_name or uid[:8], "joined": now}
                 data["members"] = members
                 await self._put(f"{self.DATA_PREFIX}{bh_id}", json.dumps(data, ensure_ascii=False), now)
                 await self._put(f"{self.OF_PREFIX}{uid}", bh_id, now)

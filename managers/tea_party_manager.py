@@ -479,6 +479,10 @@ class TeaPartyManager:
         now = int(time.time())
         await self.db.begin_immediate()
         try:
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
             party = await self._load_party_in_tx(group_id, now)
             if not party:
                 await self.db.conn.rollback()

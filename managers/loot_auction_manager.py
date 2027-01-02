@@ -170,6 +170,11 @@ class LootAuctionManager:
         await self.db.ext.ensure_system_config_table()
         await self.db.begin_immediate()
         try:
+            fresh_player = await self.db.get_player_by_id(player.user_id)
+            if fresh_player is None:
+                await self.db.conn.rollback()
+                return False, "❌ 玩家数据不存在，请重新踏入仙途。"
+            bidder_name = fresh_player.user_name or player.user_id[:8]
             raw = await self.db.ext.get_system_config(self.STATE_KEY)
             state = self._parse_state(raw)
             now = int(time.time())
@@ -205,7 +210,7 @@ class LootAuctionManager:
                     + (f"（退回旧出价 {refund:,} 后需再扣 {net:,}）。" if refund else "。")
                 )
 
-            bids[player.user_id] = {"amount": amount, "name": player.user_name or player.user_id[:8]}
+            bids[player.user_id] = {"amount": amount, "name": bidder_name}
             new_state = {**state, "bids": bids}
             await self.db.ext.set_system_config(
                 self.STATE_KEY, json.dumps(new_state, ensure_ascii=False), commit=False
@@ -223,7 +228,7 @@ class LootAuctionManager:
         remain = max(0, state["end_ts"] - now)
         rank = 1 + sum(1 for u, i in bids.items() if u != player.user_id and i.get("amount", 0) > amount)
         lines = [
-            f"🔨 竞价成功！【{player.user_name or player.user_id[:8]}】出价 {amount:,} 灵石"
+            f"🔨 竞价成功！【{bidder_name}】出价 {amount:,} 灵石"
             f"（已托管{'，退回旧出价 ' + format(refund, ',') + ' 灵石' if refund else ''}）",
             f"📊 当前排名：第 {rank} 名 · 剩余 {remain // 60} 分 {remain % 60} 秒",
         ]

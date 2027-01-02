@@ -61,6 +61,10 @@ class EnlightenManager:
             logger.error(f"[顿悟] 开启结算事务失败: {e}")
             return 1.0, ""
         try:
+            fresh = await self.db.get_player_by_id(uid)
+            if fresh is None:
+                await self.db.conn.rollback()
+                return 1.0, ""
             daily_key = self._daily_key(uid)
             raw_daily = await self.db.ext.get_system_config(daily_key)
             used = int(raw_daily) if raw_daily and str(raw_daily).lstrip("-").isdigit() else 0
